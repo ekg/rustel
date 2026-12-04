@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Studio: set up an llm provider from one settings row and paste the key once.
+  The key is never shown again, and a provider on your own machine needs none.
+
 ## v0.1.13
 
 - Native `tidal` and `mondo` notation frontends with live event highlighting in Studio.

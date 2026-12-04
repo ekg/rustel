@@ -94,6 +94,10 @@ pub struct StudioPrefs {
     /// `/chat/completions`. Absent or empty leaves llm pods refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_endpoint: Option<String>,
+    /// The provider the endpoint and model rows start from: `custom`, or the
+    /// id of one of the pod client's presets. Absent is custom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_provider: Option<String>,
     /// The model the llm pod names in its request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_model: Option<String>,
@@ -1062,6 +1066,11 @@ impl StudioPrefs {
                 .map(super::settings::PodKind::parse)
                 .unwrap_or_default(),
             llm_endpoint: self.llm_endpoint.clone().unwrap_or_default(),
+            llm_provider: self
+                .llm_provider
+                .as_deref()
+                .map(super::settings::LlmProvider::parse)
+                .unwrap_or_default(),
             llm_model: self.llm_model.clone().unwrap_or_default(),
             llm_api_key: self.llm_api_key.clone().unwrap_or_default(),
             llm_context: self
@@ -1295,6 +1304,7 @@ impl StudioPrefs {
         self.pod_command = Some(settings.pod_command.clone());
         self.pod_kind = Some(settings.pod_kind.key().to_owned());
         self.llm_endpoint = Some(settings.llm_endpoint.clone());
+        self.llm_provider = Some(settings.llm_provider.key().to_owned());
         self.llm_model = Some(settings.llm_model.clone());
         self.llm_api_key = Some(settings.llm_api_key.clone());
         self.llm_context = Some(settings.llm_context.key().to_owned());

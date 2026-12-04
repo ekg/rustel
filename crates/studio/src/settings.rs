@@ -9,6 +9,7 @@ mod view;
 #[cfg(test)]
 use view::render_keybind_rows;
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use ratatui::buffer::Buffer;
@@ -751,6 +752,91 @@ impl LlmContext {
     }
 }
 
+/// The `custom` rung of the llm provider row: what the row says when no
+/// preset is chosen.
+const CUSTOM_PROVIDER_EXPLAIN: &str =
+    "custom: the endpoint and model rows exactly as typed \u{b7} the arrows pick a provider";
+
+/// The reminder every preset rung carries: a preset fills the rows below it,
+/// and those rows are the request.
+const PRESET_ROWS_WIN_EXPLAIN: &str = "the endpoint and model rows are what the pod reads";
+
+/// Which provider the llm endpoint and model rows start from: `custom`, where
+/// they say exactly what the player typed, or one entry of
+/// [`rustel_pod_llm::presets`].
+///
+/// Picking a preset writes its endpoint and model into those rows and leaves
+/// them editable, so a preset is a starting point rather than a lock. The
+/// rows are what the pod reads, and editing them by hand does not move this
+/// row: a preset named here can be stale, and the rows still win.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LlmProvider {
+    /// The endpoint and model rows as they are, whatever spelled them.
+    #[default]
+    Custom,
+    /// One preset, by the id its table entry carries.
+    Preset(&'static str),
+}
+
+impl LlmProvider {
+    /// The rung ahead of the presets.
+    const CUSTOM: &'static str = "custom";
+
+    /// The name the player sees.
+    pub fn label(self) -> &'static str {
+        self.preset().map_or(Self::CUSTOM, |preset| preset.label)
+    }
+
+    /// The name the preferences file keeps; [`Self::parse`] reads it back.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Custom => Self::CUSTOM,
+            Self::Preset(id) => id,
+        }
+    }
+
+    /// The provider a stored key names. A name this build does not know
+    /// reads as [`Self::Custom`], the way every other row's spelling does.
+    pub fn parse(text: &str) -> Self {
+        rustel_pod_llm::preset(text).map_or(Self::Custom, |preset| Self::Preset(preset.id))
+    }
+
+    /// The table entry this choice names, when it names one.
+    pub fn preset(self) -> Option<&'static rustel_pod_llm::ProviderPreset> {
+        match self {
+            Self::Custom => None,
+            Self::Preset(id) => rustel_pod_llm::preset(id),
+        }
+    }
+
+    /// The row's explanation: the preset's own note, then the reminder that
+    /// the rows below are what the pod reads.
+    fn explain(self) -> Cow<'static, str> {
+        match self.preset() {
+            Some(preset) if preset.note.is_empty() => Cow::Borrowed(PRESET_ROWS_WIN_EXPLAIN),
+            Some(preset) => Cow::Owned(format!("{} \u{b7} {PRESET_ROWS_WIN_EXPLAIN}", preset.note)),
+            None => Cow::Borrowed(CUSTOM_PROVIDER_EXPLAIN),
+        }
+    }
+
+    /// One press of the arrows, round the table: `custom` first, then the
+    /// presets in the order the table lists them.
+    fn step(self, forwards: bool) -> Self {
+        let ids = || {
+            std::iter::once(Self::CUSTOM)
+                .chain(rustel_pod_llm::presets().iter().map(|preset| preset.id))
+        };
+        let len = 1 + rustel_pod_llm::presets().len();
+        let at = ids().position(|id| id == self.key()).unwrap_or(0);
+        let next = if forwards {
+            (at + 1) % len
+        } else {
+            (at + len - 1) % len
+        };
+        ids().nth(next).map_or(Self::Custom, Self::parse)
+    }
+}
+
 /// The agent command template's default: `pi`, the coding agent whose
 /// RPC mode this pod speaks, with no session file, so a fresh agent's
 /// context lasts exactly as long as the studio does. The row is
@@ -761,29 +847,18 @@ impl LlmContext {
 /// remember earlier nights can be configured to.
 pub const AGENT_COMMAND_DEFAULT: &str = "pi --mode rpc --no-session";
 
-/// The llm key row's value: never the whole key, because a settings
-/// sheet is read over shoulders. `environment` when [`LLM_KEY_ENV`]
-/// holds a non-empty key, which wins over the stored row and makes it
-/// inert; otherwise enough of the stored key to recognise it - `set`
-/// when it is too short to show a piece of, `not set` when there is
-/// none.
+/// The llm key row's value: whether there is a key, never any part of one,
+/// because a settings sheet is read over shoulders. `environment` when
+/// [`LLM_KEY_ENV`] holds a non-empty key, which wins over the stored row and
+/// makes it inert, `set` for a stored key, and `not set` when there is none.
 pub fn llm_key_readout(stored: &str) -> String {
     if std::env::var(LLM_KEY_ENV).is_ok_and(|key| !key.trim().is_empty()) {
         return "environment".to_owned();
     }
-    let stored = stored.trim();
-    if stored.is_empty() {
+    if stored.trim().is_empty() {
         return "not set".to_owned();
     }
-    // Keys are long random strings; showing the head and tail is a
-    // convention for telling two of them apart without giving one away.
-    let characters: Vec<char> = stored.chars().collect();
-    if characters.len() <= 8 {
-        return "set".to_owned();
-    }
-    let head: String = characters[..3].iter().collect();
-    let tail: String = characters[characters.len() - 4..].iter().collect();
-    format!("{head}\u{2026}{tail}")
+    "set".to_owned()
 }
 
 /// How long a sounding mark lingers after its event ends.
@@ -2034,6 +2109,10 @@ pub struct UiSettings {
     /// Which pod the prompt runs: the command template, an llm rewrite,
     /// or the agent pod the `agent command` row names.
     pub pod_kind: PodKind,
+    /// The provider the endpoint and model rows start from. Custom by
+    /// default: a preset fills those rows in, and they are what the pod
+    /// reads, so nobody's existing setup changes under them.
+    pub llm_provider: LlmProvider,
     /// The base URL the llm pod posts to: the part ahead of
     /// `/chat/completions`, for example `https://api.openai.com/v1`.
     /// Empty by default, which leaves llm pods refused rather than
@@ -2254,6 +2333,7 @@ impl Default for UiSettings {
             external_changes: ExternalChanges::Off,
             pod_command: String::new(),
             pod_kind: PodKind::Command,
+            llm_provider: LlmProvider::default(),
             llm_endpoint: String::new(),
             llm_model: String::new(),
             llm_api_key: String::new(),
@@ -2361,11 +2441,23 @@ impl UiSettings {
     /// when it holds a non-empty one, the stored row otherwise. The
     /// environment wins, so a key a shell already holds does not have to
     /// be typed into the preferences file, which keeps it as plain text.
+    /// Empty is a real answer: a local provider needs no key.
     pub fn llm_key(&self) -> String {
         std::env::var(LLM_KEY_ENV)
             .ok()
             .filter(|key| !key.trim().is_empty())
             .unwrap_or_else(|| self.llm_api_key.clone())
+    }
+
+    /// Fill the endpoint and model rows from the provider row's preset.
+    /// `custom` writes nothing: the rows are then the only answer, and a
+    /// preset is a starting point rather than a lock.
+    fn adopt_llm_preset(&mut self) {
+        let Some(preset) = self.llm_provider.preset() else {
+            return;
+        };
+        self.llm_endpoint = preset.endpoint.to_owned();
+        self.llm_model = preset.model.to_owned();
     }
 
     /// Make the switches current; the tier is set by the caller, who knows
@@ -2403,6 +2495,11 @@ enum Row {
     /// `command`. Empty hides the feature; Enter edits the template. See
     /// `app/pod.rs`.
     PodCommand,
+    /// The provider the llm endpoint and model rows start from, as a
+    /// ladder: `custom`, which takes them as typed, then the presets. A
+    /// preset writes its endpoint and model into those rows; the rows stay
+    /// editable and are what the pod reads.
+    LlmProvider,
     /// The base URL the llm pod posts to; Enter edits it.
     LlmEndpoint,
     /// The model the llm pod names; Enter edits it.
@@ -2647,6 +2744,7 @@ const ROWS: &[Row] = &[
     Row::ExternalChanges,
     Row::PodKind,
     Row::PodCommand,
+    Row::LlmProvider,
     Row::LlmEndpoint,
     Row::LlmModel,
     Row::LlmApiKey,
@@ -2804,6 +2902,14 @@ pub fn pod_kind_row() -> usize {
         .expect("the pod kind row is on the first page")
 }
 
+/// The llm provider row's place on the General page, for the tests that walk
+/// the sheet to it.
+pub fn llm_provider_row() -> usize {
+    ROWS.iter()
+        .position(|row| matches!(row, Row::LlmProvider))
+        .expect("the llm provider row is on the first page")
+}
+
 /// The llm endpoint row's place on the General page, for the tests that
 /// walk the sheet to it.
 pub fn llm_endpoint_row() -> usize {
@@ -2930,6 +3036,7 @@ impl Row {
             | Self::ExternalChanges
             | Self::PodKind
             | Self::PodCommand
+            | Self::LlmProvider
             | Self::LlmEndpoint
             | Self::LlmModel
             | Self::LlmApiKey
@@ -3010,6 +3117,7 @@ impl Row {
             Self::ExternalChanges => "watch external changes",
             Self::PodKind => "pod kind",
             Self::PodCommand => "pod command",
+            Self::LlmProvider => "llm provider",
             Self::LlmEndpoint => "llm endpoint",
             Self::LlmModel => "llm model",
             Self::LlmApiKey => "llm key",
@@ -3112,10 +3220,11 @@ impl Row {
             Self::PodCommand => {
                 "the agent the pod prompt runs \u{b7} {prompt} {set} {file} \u{b7} Enter edits it"
             }
+            Self::LlmProvider => CUSTOM_PROVIDER_EXPLAIN,
             Self::LlmEndpoint => "base URL ahead of /chat/completions \u{b7} Enter edits it",
             Self::LlmModel => "the model the rewrite request names \u{b7} Enter edits it",
             Self::LlmApiKey => {
-                "stored as plain text in the preferences \u{b7} RUSTEL_LLM_KEY in the environment wins over it"
+                "stored as plain text \u{b7} never shown again \u{b7} Enter on an empty prompt clears it \u{b7} RUSTEL_LLM_KEY wins over it"
             }
             Self::LlmContext => {
                 "the language reference the model is told \u{b7} off sends the instructions alone"
@@ -3221,6 +3330,16 @@ impl Row {
             Self::ReferenceCategory(Category::Hydra) => {
                 "Hydra names, offered only in Hydra code · tag:hydra lists them there"
             }
+        }
+    }
+
+    /// The row's explanation as this build and these settings give it: the
+    /// llm provider row names the preset's note, and every other row its own
+    /// fixed sentence.
+    fn explain_for(self, settings: &UiSettings) -> Cow<'static, str> {
+        match self {
+            Self::LlmProvider => settings.llm_provider.explain(),
+            _ => Cow::Borrowed(self.explain()),
         }
     }
 }
@@ -4246,6 +4365,10 @@ impl SettingsSheet {
                     settings.external_changes = settings.external_changes.step(forwards);
                 }
                 Row::PodKind => settings.pod_kind = settings.pod_kind.step(forwards),
+                Row::LlmProvider => {
+                    settings.llm_provider = settings.llm_provider.step(forwards);
+                    settings.adopt_llm_preset();
+                }
                 Row::LlmContext => settings.llm_context = settings.llm_context.step(forwards),
                 Row::LoadMode => settings.load_mode = settings.load_mode.step(),
                 Row::Animation => set_switch(&mut settings.animation),
@@ -9126,27 +9249,92 @@ mod tests {
         assert!(text.contains("▸ Kick"), "{text}");
     }
 
-    /// The llm key row never shows the whole key: a settings sheet is
-    /// read over shoulders. The environment's key wins over the stored
-    /// row and the row says so, so a typed key that is not the one in
-    /// effect does not read as a mystery.
+    /// The llm key row says whether there is a key and nothing else about
+    /// it: a settings sheet is read over shoulders, and a part shown is a
+    /// part someone else now holds. The environment's key wins over the
+    /// stored row and the row says so, so a stored key that is not the one
+    /// in effect does not read as a mystery.
     #[test]
-    fn the_llm_key_row_never_shows_the_whole_key() {
+    fn the_llm_key_row_says_only_whether_a_key_is_set() {
         assert_eq!(llm_key_readout(""), "not set");
         assert_eq!(llm_key_readout("  \n"), "not set");
-        assert_eq!(
-            llm_key_readout("short"),
-            "set",
-            "too short to show a piece of"
+        // Whatever the key is, the row reads the same: no character of it
+        // can reach the sheet, there being no place for one to land.
+        for key in [
+            "short",
+            "sk-abcdef123456",
+            "sk-live-0123456789abcdef",
+            "a key with spaces and \u{dc}n\u{ef}code",
+        ] {
+            let readout = llm_key_readout(key);
+            assert_eq!(readout, "set", "key {key:?} reads as {readout:?}");
+        }
+        let key = "sk-live-0123456789abcdef";
+        assert!(
+            !llm_key_readout(key).contains(&key[8..12]),
+            "a run of the key reached the row"
         );
-        assert_eq!(llm_key_readout("sk-abcdef123456"), "sk-\u{2026}3456");
         // SAFETY: process-global environment, mutated only here, while
         // this test holds it; the suite runs one test at a time unless
         // told otherwise, and no other test reads this variable.
         unsafe { std::env::set_var(LLM_KEY_ENV, "env-key") };
         assert_eq!(llm_key_readout("sk-abcdef123456"), "environment");
+        assert_eq!(llm_key_readout(""), "environment");
         unsafe { std::env::remove_var(LLM_KEY_ENV) };
-        assert_eq!(llm_key_readout("sk-abcdef123456"), "sk-\u{2026}3456");
+        assert_eq!(llm_key_readout("sk-abcdef123456"), "set");
+    }
+
+    /// Every preset's id survives a trip through the preferences file, and a
+    /// name this build does not know reads as `custom`.
+    #[test]
+    fn the_provider_row_keeps_the_id_it_was_given() {
+        assert_eq!(LlmProvider::default(), LlmProvider::Custom);
+        assert_eq!(LlmProvider::Custom.key(), "custom");
+        assert_eq!(LlmProvider::parse("custom"), LlmProvider::Custom);
+        assert_eq!(
+            LlmProvider::parse("nonsense"),
+            LlmProvider::Custom,
+            "an unreadable spelling reads as the default"
+        );
+        for preset in rustel_pod_llm::presets() {
+            let chosen = LlmProvider::parse(preset.id);
+            assert_eq!(chosen.key(), preset.id);
+            assert_eq!(chosen.label(), preset.label);
+            assert_eq!(chosen.preset().map(|preset| preset.id), Some(preset.id));
+        }
+    }
+
+    /// The provider row reads `custom` until a preset is chosen, and a preset
+    /// puts its own note on the row and its endpoint in the row the pod reads.
+    #[test]
+    fn the_provider_row_reads_the_preset_it_names() {
+        let features = TerminalFeatures::default();
+        let area = Rect::new(0, 0, 190, 48);
+        let mut settings = UiSettings::default();
+        let text = sheet_text(SettingsSheet::default(), &settings, &features, area);
+        let row = text
+            .lines()
+            .find(|line| line.contains("llm provider"))
+            .expect("the provider row is on the first page");
+        assert!(row.contains("custom"), "{row}");
+        assert!(row.contains("the arrows pick a provider"), "{row}");
+
+        settings.llm_provider = LlmProvider::parse("lunaroute");
+        settings.adopt_llm_preset();
+        let text = sheet_text(SettingsSheet::default(), &settings, &features, area);
+        let row = text
+            .lines()
+            .find(|line| line.contains("llm provider"))
+            .expect("the provider row");
+        assert!(row.contains("Lunaroute"), "{row}");
+        assert!(
+            row.contains("glm-5.3-flash"),
+            "the preset's own note is on the row: {row}"
+        );
+        assert!(
+            text.lines().any(|line| line.contains("gw.lunaroute")),
+            "the endpoint row carries the preset's endpoint: {text}"
+        );
     }
 
     #[test]

@@ -65,6 +65,8 @@
 //! The llm key is a settings row or the `RUSTEL_LLM_KEY` environment
 //! variable; the environment wins, for players who would rather not
 //! keep the key in the preferences file, which stores it as plain text.
+//! The key is never shown once it is kept, and an empty key is a real
+//! answer: a provider on the player's own machine needs none.
 
 use super::*;
 use ratatui::style::Style;
@@ -108,6 +110,10 @@ const MAX_COMMAND_CHARS: usize = 500;
 /// long bearer token rather than a short string, so this is roomier
 /// than the command template's bound.
 const MAX_CONFIG_CHARS: usize = 2000;
+
+/// What the key prompt draws in place of each character it holds: a key is
+/// as readable over a shoulder while it is typed as after it is kept.
+const KEY_MASK: char = '\u{2022}';
 
 /// How long the agent's own orderly exit is waited for when the studio
 /// shuts it down, and how often it is looked for. Closing stdin is the
@@ -175,6 +181,11 @@ impl PodPromptKind {
             Self::Endpoint | Self::Model | Self::Key | Self::ContextFiles => MAX_CONFIG_CHARS,
         }
     }
+
+    /// Whether the prompt draws its text masked.
+    fn masked(self) -> bool {
+        matches!(self, Self::Key)
+    }
 }
 
 /// The pod prompt: one line of text over the studio, and what it is for.
@@ -197,7 +208,14 @@ impl PodPrompt {
     /// out rather than half-drawn.
     fn window(&self, width: usize) -> (String, u16) {
         let width = width.max(1);
-        let characters: Vec<char> = self.text.chars().collect();
+        // A masked prompt lays out the mask, not the text: one bullet a
+        // character, so the caret and the row agree and no character of the
+        // key reaches the screen.
+        let characters: Vec<char> = if self.kind.masked() {
+            vec![KEY_MASK; self.text.chars().count()]
+        } else {
+            self.text.chars().collect()
+        };
         let caret = self.text[..self.cursor].chars().count();
         // Walk back from the caret, keeping whole characters whose cells
         // still fit beside it.
@@ -283,23 +301,25 @@ pub(super) fn pod_arguments(
 /// Why a request prompt cannot open right now, in the words the footer
 /// says. `None`: the configured kind is ready and the slot is the only
 /// thing left to ask about.
+///
+/// The key is not checked: a local provider needs none, so an empty key is
+/// a real configuration and the service's own refusal is the answer.
 fn request_refusal(settings: &UiSettings) -> Option<String> {
     match settings.pod_kind {
         PodKind::Command if settings.pod_command.trim().is_empty() => Some(
-            "no pod command is set \u{b7} Settings \u{25b8} Live coding \u{25b8} pod command".into(),
-        ),
-        PodKind::Llm if settings.llm_endpoint.trim().is_empty() => Some(
-            "no llm endpoint is set \u{b7} Settings \u{25b8} Live coding \u{25b8} llm endpoint".into(),
-        ),
-        PodKind::Llm if settings.llm_model.trim().is_empty() => {
-            Some("no llm model is set \u{b7} Settings \u{25b8} Live coding \u{25b8} llm model".into())
-        }
-        PodKind::Llm if settings.llm_key().trim().is_empty() => Some(
-            "no llm key is set \u{b7} Settings \u{25b8} Live coding \u{25b8} llm key \u{b7} or the RUSTEL_LLM_KEY environment variable"
+            "no pod command is set \u{b7} Settings \u{25b8} Live coding \u{25b8} pod command"
                 .into(),
         ),
+        PodKind::Llm if settings.llm_endpoint.trim().is_empty() => Some(
+            "no llm endpoint is set \u{b7} Settings \u{25b8} Live coding \u{25b8} llm endpoint"
+                .into(),
+        ),
+        PodKind::Llm if settings.llm_model.trim().is_empty() => Some(
+            "no llm model is set \u{b7} Settings \u{25b8} Live coding \u{25b8} llm model".into(),
+        ),
         PodKind::Agent if settings.agent_command.trim().is_empty() => Some(
-            "no agent command is set \u{b7} Settings \u{25b8} Live coding \u{25b8} agent command".into(),
+            "no agent command is set \u{b7} Settings \u{25b8} Live coding \u{25b8} agent command"
+                .into(),
         ),
         _ => None,
     }
@@ -644,7 +664,10 @@ impl App {
             PodPromptKind::AgentCommand => self.ui_settings.agent_command.clone(),
             PodPromptKind::Endpoint => self.ui_settings.llm_endpoint.clone(),
             PodPromptKind::Model => self.ui_settings.llm_model.clone(),
-            PodPromptKind::Key => self.ui_settings.llm_api_key.clone(),
+            // The stored key is never shown, not even a piece of it: the
+            // prompt opens empty, and Enter on an empty prompt is what
+            // clears the key.
+            PodPromptKind::Key => String::new(),
             PodPromptKind::ContextFiles => self.ui_settings.llm_context_files.clone(),
             PodPromptKind::Request => String::new(),
         };
@@ -690,7 +713,7 @@ impl App {
                 "llm model - the name the request sends \u{b7} Enter keeps \u{b7} Esc closes".into()
             }
             PodPromptKind::Key => {
-                "llm key - Enter keeps \u{b7} RUSTEL_LLM_KEY in the environment wins over it \u{b7} Esc closes"
+                "llm key - paste it once \u{b7} Enter keeps it \u{b7} Enter on an empty prompt clears it \u{b7} RUSTEL_LLM_KEY in the environment wins over it \u{b7} Esc closes"
                     .into()
             }
             PodPromptKind::ContextFiles => {
@@ -1035,9 +1058,9 @@ impl App {
         let endpoint = self.ui_settings.llm_endpoint.trim().to_owned();
         let model = self.ui_settings.llm_model.trim().to_owned();
         let key = self.ui_settings.llm_key().trim().to_owned();
-        if endpoint.is_empty() || model.is_empty() || key.is_empty() {
+        if endpoint.is_empty() || model.is_empty() {
             self.status =
-                "the llm pod needs an endpoint, a model and a key \u{b7} Settings \u{25b8} Live coding"
+                "the llm pod needs an endpoint and a model \u{b7} Settings \u{25b8} Live coding"
                     .into();
             self.dirty_frame = true;
             return;
@@ -2371,7 +2394,8 @@ mod tests {
 
         /// The rows the llm pod needs are named one at a time, the way the
         /// command pod names its template; the agent rung refuses with
-        /// nothing to configure.
+        /// nothing to configure. The key is not one of them: a provider on
+        /// the player's own machine needs none.
         #[test]
         fn an_unconfigured_llm_pod_names_the_row_it_needs() {
             let (mut app, _directory) = llm_app();
@@ -2383,13 +2407,6 @@ mod tests {
             app.open_pod_prompt(PodPromptKind::Request);
             assert!(app.status.contains("no llm model"), "{}", app.status);
             app.ui_settings.llm_model = "test-model".into();
-            app.open_pod_prompt(PodPromptKind::Request);
-            assert!(app.status.contains("no llm key"), "{}", app.status);
-            assert!(
-                app.status.contains("RUSTEL_LLM_KEY"),
-                "the refusal also names the environment variable: {}",
-                app.status
-            );
             app.ui_settings.llm_api_key = "stored-key".into();
             app.open_pod_prompt(PodPromptKind::Request);
             let prompt = app.pod_prompt.as_ref().expect("everything is set");
@@ -2997,6 +3014,181 @@ mod tests {
                 app.prefs.llm_context_files.as_deref(),
                 Some("house.md:style.md"),
                 "the list reaches the preferences"
+            );
+        }
+
+        /// The provider row walks `custom` and the whole table round, and a
+        /// preset writes the endpoint and model its own entry names into the
+        /// rows the pod reads. Custom writes nothing, and a hand edit of the
+        /// rows leaves the provider row where it was: the rows win.
+        #[test]
+        fn the_provider_row_fills_the_endpoint_and_model_rows() {
+            use crate::settings::LlmProvider;
+
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, _) = plain_app(directory.path(), "$: s(\"bd\")\n");
+            app.toggle_settings_sheet();
+            let sheet = app.settings_sheet.as_mut().expect("the sheet");
+            sheet.selected = crate::settings::llm_provider_row();
+            // Custom is the default and writes nothing: an existing setup
+            // stays exactly as it was typed.
+            assert_eq!(app.ui_settings.llm_provider, LlmProvider::Custom);
+            app.ui_settings.llm_endpoint = "http://old.invalid/v1".into();
+            app.ui_settings.llm_model = "old-model".into();
+            app.handle_settings_key(KeyCode::Left, false, false);
+            let last = rustel_pod_llm::presets().last().expect("the table");
+            assert_eq!(
+                app.ui_settings.llm_provider.key(),
+                last.id,
+                "left of custom is the table's last preset"
+            );
+            app.handle_settings_key(KeyCode::Right, false, false);
+            assert_eq!(app.ui_settings.llm_provider, LlmProvider::Custom);
+            assert_eq!(
+                app.ui_settings.llm_endpoint, last.endpoint,
+                "custom leaves the rows the preset left behind"
+            );
+
+            let lunaroute = rustel_pod_llm::preset("lunaroute").expect("the first preset");
+            app.handle_settings_key(KeyCode::Right, false, false);
+            assert_eq!(app.ui_settings.llm_provider.key(), lunaroute.id);
+            assert_eq!(app.prefs.llm_provider.as_deref(), Some(lunaroute.id));
+            assert_eq!(app.ui_settings.llm_endpoint, lunaroute.endpoint);
+            assert_eq!(app.ui_settings.llm_model, lunaroute.model);
+            assert_eq!(
+                app.prefs.llm_endpoint.as_deref(),
+                Some(lunaroute.endpoint),
+                "the endpoint the pod reads is kept"
+            );
+            assert_eq!(app.prefs.llm_model.as_deref(), Some(lunaroute.model));
+            // Nothing holds a prompt back: those rows are a whole setup.
+            app.ui_settings.pod_kind = PodKind::Llm;
+            app.ui_settings.llm_api_key = "sk-secret".into();
+            assert!(
+                request_refusal(&app.ui_settings).is_none(),
+                "a preset fills enough to ask"
+            );
+            app.open_pod_prompt(PodPromptKind::Request);
+            assert!(app.pod_prompt.is_some(), "{}", app.status);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            app.toggle_settings_sheet();
+
+            // Editing the endpoint by hand keeps the preset's name on the
+            // provider row: the row says where the setup started.
+            let sheet = app.settings_sheet.as_mut().expect("the sheet");
+            sheet.selected = crate::settings::llm_endpoint_row();
+            app.handle_settings_key(KeyCode::Enter, false, false);
+            type_text(&mut app, "http://elsewhere.invalid/v1");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.ui_settings.llm_endpoint, "http://elsewhere.invalid/v1");
+            assert_eq!(app.ui_settings.llm_provider.key(), lunaroute.id);
+
+            // Round the rest of the table and back to custom.
+            assert_eq!(
+                rustel_pod_llm::presets().first().map(|preset| preset.id),
+                Some(lunaroute.id),
+                "lunaroute is the first rung after custom"
+            );
+            let sheet = app.settings_sheet.as_mut().expect("the sheet");
+            sheet.selected = crate::settings::llm_provider_row();
+            let mut walked = Vec::new();
+            for _ in 0..rustel_pod_llm::presets().len() {
+                app.handle_settings_key(KeyCode::Right, false, false);
+                walked.push(app.ui_settings.llm_provider.key());
+            }
+            let expected: Vec<&str> = rustel_pod_llm::presets()
+                .iter()
+                .skip(1)
+                .map(|preset| preset.id)
+                .chain(std::iter::once("custom"))
+                .collect();
+            assert_eq!(walked, expected, "every preset, then custom again");
+        }
+
+        /// The key is masked while it is typed, never shown once it is kept,
+        /// and an empty submit is the one way to clear it.
+        #[test]
+        fn the_key_prompt_masks_what_is_typed_and_an_empty_submit_clears_it() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, _) = plain_app(directory.path(), "$: s(\"bd\")\n");
+            app.ui_settings.llm_api_key = "sk-stored".into();
+            app.toggle_settings_sheet();
+            let sheet = app.settings_sheet.as_mut().expect("the sheet");
+            sheet.selected = crate::settings::llm_endpoint_row() + 2;
+            app.handle_settings_key(KeyCode::Enter, false, false);
+            let prompt = app.pod_prompt.as_ref().expect("the key prompt");
+            assert_eq!(prompt.kind, PodPromptKind::Key);
+            assert_eq!(
+                prompt.text, "",
+                "the stored key is not shown, not even masked"
+            );
+            type_text(&mut app, "sk-fresh");
+            let prompt = app.pod_prompt.as_ref().expect("the key prompt");
+            let (shown, caret) = prompt.window(24);
+            assert_eq!(
+                shown,
+                "\u{2022}".repeat("sk-fresh".len()),
+                "the draft reads as bullets, one a character"
+            );
+            assert_eq!(caret as usize, "sk-fresh".len());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.ui_settings.llm_api_key, "sk-fresh");
+            assert_eq!(app.prefs.llm_api_key.as_deref(), Some("sk-fresh"));
+            assert!(
+                !app.status.contains("fresh"),
+                "the kept line never echoes the key: {}",
+                app.status
+            );
+            assert_eq!(
+                crate::settings::llm_key_readout(&app.ui_settings.llm_api_key),
+                "set"
+            );
+
+            // Enter on the empty prompt is the way to take the key away.
+            let sheet = app.settings_sheet.as_mut().expect("the sheet");
+            sheet.selected = crate::settings::llm_endpoint_row() + 2;
+            app.handle_settings_key(KeyCode::Enter, false, false);
+            assert_eq!(app.pod_prompt.as_ref().expect("the key prompt").text, "");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.ui_settings.llm_api_key, "");
+            assert_eq!(app.prefs.llm_api_key.as_deref(), Some(""));
+            assert!(app.status.contains("cleared"), "{}", app.status);
+        }
+
+        /// A provider on the player's own machine needs no key: a prompt
+        /// opens with none, and the call goes out with the empty key rather
+        /// than being refused.
+        #[test]
+        fn a_provider_that_needs_no_key_is_not_refused() {
+            let (base, server) = serve_once(openai_reply("$: s(\"bd\")\n"));
+            let (mut app, _directory) = llm_app();
+            app.ui_settings.pod_kind = PodKind::Llm;
+            app.toggle_settings_sheet();
+            let sheet = app.settings_sheet.as_mut().expect("the sheet");
+            sheet.selected = crate::settings::llm_provider_row();
+            for _ in 0..rustel_pod_llm::presets().len() {
+                if app.ui_settings.llm_provider.key() == "ollama" {
+                    break;
+                }
+                app.handle_settings_key(KeyCode::Right, false, false);
+            }
+            assert_eq!(app.ui_settings.llm_provider.key(), "ollama");
+            assert_eq!(app.ui_settings.llm_model, "llama3.2");
+            assert_eq!(app.ui_settings.llm_key(), "", "the local server needs none");
+            assert!(
+                request_refusal(&app.ui_settings).is_none(),
+                "an empty key holds nothing back"
+            );
+            // The endpoint pointed at the canned server, the rewrite still
+            // goes out: the key is the only thing it does not carry.
+            app.ui_settings.llm_endpoint = base;
+            ask_and_finish(&mut app, "go");
+            let request = server.join().expect("the mock server thread ends");
+            assert!(
+                request
+                    .lines()
+                    .any(|line| line.trim_end() == "Authorization: Bearer"),
+                "the empty key went out as one: {request}"
             );
         }
     }

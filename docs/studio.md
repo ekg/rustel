@@ -477,17 +477,63 @@ my-agent --prompt {prompt} --file {file}
 The pod's stdout and stderr arrive line by line in the Log under `pod`, kept
 to a bounded tail (the last 200 lines and 64 KB).
 
+#### Setting up a provider
+
+Setting up a provider is one row and one paste. In Settings ▸ Live coding, step
+**llm provider** onto a provider, press Enter on **llm key**, paste the key and
+press Enter again. That is the whole setup: the provider row writes that
+provider's endpoint and model into the two rows below it, and the llm pod is
+ready to ask.
+
+The key is read once, when it is pasted, and never shown again: the row reads
+`set`, `not set` or `environment`, the prompt draws bullets while the key is
+typed, and no part of the stored key is printed anywhere. Press Enter on the
+key row and paste another to replace it. Press Enter on the empty prompt to
+take it away - clearing is the only way the stored key is removed - and Esc
+leaves it as it was.
+
+| Provider | Model | Notes |
+| --- | --- | --- |
+| `lunaroute` | `deepseek-4.1-flash` | other models are selectable, for example `glm-5.3-flash`; a deep reasoning model can spend the 2048-token reply budget on its reasoning and return no score |
+| `openai` | `gpt-4o-mini` | |
+| `deepseek` | `deepseek-chat` | |
+| `openrouter` | `deepseek/deepseek-chat` | the model is a full `vendor/model` id |
+| `groq` | `llama-3.3-70b-versatile` | |
+| `mistral` | `mistral-large-latest` | |
+| `together` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | |
+| `ollama` | `llama3.2` | a local server: no key is needed |
+| `lmstudio` | none | a local server: name the id of the model it has loaded |
+
+`custom`, the first rung and the default, is for anything else: it means the
+endpoint and model rows say exactly what you typed, and picks nothing. The two
+rows stay editable after a preset fills them, so a preset is a starting point
+rather than a lock. They are what the pod reads, so a hand edit wins: the
+provider row keeps naming the preset the setup started from, and the rows are
+the request.
+
+The stored key is plain text at rest: anything that can read `studio.json` can
+read it. `RUSTEL_LLM_KEY` in the environment wins over the stored row, which is
+the way to keep a key out of the preferences file. A provider on your own
+machine, such as `ollama` or `lmstudio`, needs no key at all: an empty key is a
+complete setup, and only a missing endpoint or model holds a prompt back.
+
 #### The llm pod
 
 The llm pod makes one OpenAI-compatible chat call and takes the reply as the
-complete rewritten score. Five rows configure it, beside the kind row:
+complete rewritten score. Six rows configure it, beside the kind row:
 
+- **llm provider** - which provider the endpoint and model rows start from:
+  `custom`, or one of the presets in
+  [Setting up a provider](#setting-up-a-provider). Left and right step it, and
+  a preset writes its endpoint and model into the rows below.
 - **llm endpoint** - the base URL ahead of `/chat/completions`, for example
   `https://api.openai.com/v1` or a local server's `http://127.0.0.1:8080/v1`.
   Enter on the row edits it.
 - **llm model** - the model the request names. Enter edits it.
 - **llm key** - the API key, sent only in the request's `Authorization`
-  header. Enter edits it; the row never shows the whole key.
+  header. Enter edits it; the prompt shows nothing of the stored key, and
+  Enter on the empty prompt clears it. The row never shows any part of the
+  key: `set`, `not set`, or `environment`.
 - **llm context** - how much of the language reference the model is told:
   `off` sends the instructions alone, `compact` (the default) sends one line
   per name the build installs, and `full` adds every parameter's type and
@@ -498,10 +544,8 @@ complete rewritten score. Five rows configure it, beside the kind row:
   (`:` on unix, `;` on Windows). A relative path is taken from the set
   folder, so a set can carry its own documentation. Enter edits the list.
 
-The key can also come from the `RUSTEL_LLM_KEY` environment variable, which
-wins over the stored row. That is the way to keep a key out of the
-preferences file, because the stored row is plain text at rest: anything
-that can read `studio.json` can read the key.
+[Setting up a provider](#setting-up-a-provider) covers the key: the stored row
+is plain text, and `RUSTEL_LLM_KEY` in the environment is the alternative.
 
 #### What the model is told
 

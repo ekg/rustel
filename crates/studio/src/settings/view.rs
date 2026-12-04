@@ -121,6 +121,7 @@ impl Widget for SettingsSheetView<'_> {
                     }
                 }
                 Row::PodKind => self.settings.pod_kind.label().to_owned(),
+                Row::LlmProvider => self.settings.llm_provider.label().to_owned(),
                 Row::LlmEndpoint => {
                     if self.settings.llm_endpoint.trim().is_empty() {
                         "not set".to_owned()
@@ -286,18 +287,18 @@ impl Widget for SettingsSheetView<'_> {
             } else {
                 "  ".to_owned()
             };
-            let default_explain = row.explain();
+            let default_explain = row.explain_for(self.settings);
             #[cfg(feature = "hydra")]
             let explain = if *row == Row::HydraWebcam {
                 self.hydra_webcam
                     .as_ref()
                     .map(|status| status.detail.as_str())
-                    .unwrap_or(default_explain)
+                    .unwrap_or(default_explain.as_ref())
             } else {
-                default_explain
+                default_explain.as_ref()
             };
             #[cfg(not(feature = "hydra"))]
-            let explain = default_explain;
+            let explain = default_explain.as_ref();
             // The value column is a column: a long value is trimmed to it,
             // never allowed to shove the explanation off its x and overlap
             // the copy drawn there.
@@ -352,7 +353,7 @@ impl Widget for SettingsSheetView<'_> {
         if !webcam_preview && let Some(row) = list.get(self.sheet.selected) {
             let top = rows.bottom().saturating_add(1);
             let height = panel.bottom().saturating_sub(2).saturating_sub(top);
-            for (offset, line) in wrap_words(row.explain(), width)
+            for (offset, line) in wrap_words(row.explain_for(self.settings).as_ref(), width)
                 .into_iter()
                 .take(usize::from(height))
                 .enumerate()
