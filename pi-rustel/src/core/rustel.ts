@@ -14,6 +14,7 @@ import { readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { BoundedLog } from "./bounded.ts";
+import { prebakeSource, scanSampleRoot, writePrebake, type PackScan } from "./samples.ts";
 import {
   parseEventLine,
   type LiveErrorEvent,
@@ -64,6 +65,14 @@ export type StartOptions = {
    * loading is allowed in a prebake, so this is how a set declares banks
    * once instead of in every score. */
   prebake?: string;
+  /** Folders to scan for sample banks. Each becomes an
+   * `--allow-local-samples` grant, and every folder inside it that holds
+   * audio is registered in a prebake this instance writes - so a score plays
+   * those banks without a `samples()` call of its own, and `rescanSamples`
+   * can re-read them while the set plays. */
+  sampleRoots?: string[];
+  /** With `sampleRoots`: register only these bank folders, in this order. */
+  samplePacks?: string[];
   /** How long `start` waits for the opening score; default 10 s. */
   readyTimeoutMs?: number;
 };
@@ -131,6 +140,18 @@ export type RustelStatus = {
 };
 
 type ExitInfo = { code: number | null; signal: string | null };
+
+/** What one sample scan registered, and what it could not. */
+export type SampleReport = {
+  /** The bank names written into the prebake, in registration order. */
+  packs: string[];
+  /** Packs left out because they exceed the engine's per-source ceiling. */
+  skipped: PackScan[];
+  /** Directory symlinks met and not followed, summed over the roots. */
+  symlinkedDirectories: number;
+  /** The prebake file the banks were written to. */
+  prebake: string;
+};
 
 /**
  * The CLI arguments that play one score with the live protocol.
@@ -265,6 +286,13 @@ export class RustelProcess {
   private scorePath: string | null = null;
   private binary: string | null = null;
   private exit: ExitInfo | null = null;
+  /** The sample registration this instance owns, for `rescanSamples`: the
+   * roots to re-read and the prebake to rewrite. Null when the caller
+   * brought its own prebake, which is theirs to edit. */
+  private registration: { roots: string[]; packs: string[] | null; prebake: string } | null = null;
+  /** The last scan's report, for a host that wants to tell the agent what the
+   * set can now play. */
+  private lastSamples: SampleReport | null = null;
   /** Waiters for stream events; each is called with every new event and with
    * "exit" when the child dies, and removed once it returns true. */
   private waiters: Array<(event: RustelEvent | "exit") => boolean> = [];
@@ -297,10 +325,33 @@ export class RustelProcess {
     this.active = null;
     this.generation = null;
     this.exit = null;
+    this.registration = null;
+    // Discovered banks and no prebake of the caller's own: write one, and
+    // remember what it came from so a rescan can rewrite it in place. The
+    // CLI watches the prebake, so rewriting it re-runs setup on the playing
+    // set - a pack that appears mid-set joins without restarting audio.
+    let prebake = options.prebake;
+    const roots = options.sampleRoots ?? [];
+    // Discovery owns the prebake only when the caller did not bring one: a
+    // caller's setup file is theirs to edit, and overwriting it would throw
+    // away whatever else it does.
+    if (prebake === undefined && roots.length > 0) {
+      const report = this.writeSamples(roots, options.samplePacks ?? null, undefined);
+      prebake = report.prebake;
+      this.lastSamples = report;
+      this.registration = { roots, packs: options.samplePacks ?? null, prebake };
+    }
+    const grants = [...(options.allowLocalSamples ?? []), ...roots];
 
-    const child = spawn(this.binary, playArgs(this.scorePath, options), {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(
+      this.binary,
+      playArgs(this.scorePath, {
+        ...options,
+        allowLocalSamples: grants,
+        prebake,
+      }),
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
     this.child = child;
     this.startedAtMs = Date.now();
     // The protocol and the narration share stderr; stdout stays empty in
@@ -353,6 +404,65 @@ export class RustelProcess {
         `the set did not start: ${how}${tail === "" ? "" : `\nstderr said:\n${tail}`}`,
       );
     }
+  }
+
+  /**
+   * Scan the given roots and write the prebake that registers their banks.
+   *
+   * `into` rewrites an existing prebake instead of writing a fresh one, which
+   * is what a rescan wants: the path stays the same, so the CLI's watch on it
+   * re-runs setup on the playing set.
+   */
+  private writeSamples(roots: string[], only: string[] | null, into: string | undefined): SampleReport {
+    const names: string[] = [];
+    const skipped: PackScan[] = [];
+    let symlinkedDirectories = 0;
+    for (const root of roots) {
+      const scan = scanSampleRoot(root);
+      symlinkedDirectories += scan.symlinkedDirectories;
+      for (const pack of scan.packs) {
+        if (only !== null && !only.includes(pack.name)) continue;
+        if (pack.tooBig) {
+          skipped.push(pack);
+          continue;
+        }
+        if (!names.includes(pack.name)) names.push(pack.name);
+      }
+    }
+    const prebake = into ?? writePrebake(names);
+    if (into !== undefined) {
+      writeFileSync(into, prebakeSource(names), "utf8");
+    }
+    return { packs: names, skipped, symlinkedDirectories, prebake };
+  }
+
+  /** The banks this instance last registered, or null when it never scanned. */
+  sampleReport(): SampleReport | null {
+    return this.lastSamples;
+  }
+
+  /**
+   * Re-read the sample roots and rewrite the prebake this set is running.
+   *
+   * The CLI watches the prebake as well as the score, so the rewrite re-runs
+   * setup on the playing set: a pack that appeared in a root after the set
+   * started becomes a bank without stopping audio. Throws when the set was
+   * started from a prebake the caller supplied, because that file is not this
+   * instance's to overwrite.
+   */
+  rescanSamples(): SampleReport {
+    if (this.registration === null) {
+      throw new Error(
+        "this set was not started with sampleRoots; restart it with sampleRoots to let the extension own its prebake",
+      );
+    }
+    const report = this.writeSamples(
+      this.registration.roots,
+      this.registration.packs,
+      this.registration.prebake,
+    );
+    this.lastSamples = report;
+    return report;
   }
 
   /**

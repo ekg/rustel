@@ -4,13 +4,20 @@
  * skips when no rustel binary can be found. */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { RustelProcess } from "../src/core/rustel.ts";
-import { scanSampleRoot, writePrebake } from "../src/core/samples.ts";
+import { prebakeSource, scanSampleRoot, writePrebake } from "../src/core/samples.ts";
 import factory from "../src/index.ts";
 
 /** The first candidate that answers `--version`: $RUSTEL_BIN, `rustel` from
@@ -262,6 +269,57 @@ test(
       rmSync(setPath, { recursive: true, force: true });
       rmSync(root, { recursive: true, force: true });
       rmSync(dirname(prebake), { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "a rescan pulls a pack added after the set started into the playing set",
+  { skip: skipWhenAbsent },
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "pi-rustel-rescan-root-"));
+    const setPath = mkdtempSync(join(tmpdir(), "pi-rustel-rescan-set-"));
+    mkdirSync(join(root, "first"), { recursive: true });
+    writeFileSync(join(root, "first", "a.wav"), "not decoded: only the name has to resolve");
+    writeFileSync(join(setPath, "score.strudel"), 's("first")\n');
+
+    const live = new RustelProcess();
+    try {
+      await live.start(setPath, {
+        binary: BINARY as string,
+        output: "silent",
+        sampleRoots: [root],
+      });
+      const before = live.sampleReport();
+      assert.deepEqual(before?.packs, ["first"], "start registers what is there");
+
+      // A pack that appears while the set plays: discovery cannot know it, a
+      // rescan must, and the CLI's watch on the prebake makes it live.
+      mkdirSync(join(root, "second"), { recursive: true });
+      writeFileSync(join(root, "second", "b.wav"), "not decoded either");
+      const after = live.rescanSamples();
+      assert.deepEqual(after.packs, ["first", "second"], "the rescan sees the new pack");
+      assert.equal(live.sampleReport()?.packs.length, 2, "the report follows the rescan");
+
+      // The prebake the set runs was rewritten, which is what the watch reacts to.
+      assert.equal(readFileSync(after.prebake, "utf8"), prebakeSource(["first", "second"]));
+
+      // And the bank really is playable in the running set.
+      const installed = await live.update('s("second")\n');
+      assert.ok(installed.outcome === "installed", JSON.stringify(installed));
+      const warnings = live
+        .status()
+        .recentErrors.map((error) => error.message)
+        .filter((message) => message.includes("second"));
+      assert.deepEqual(
+        warnings,
+        [],
+        `the rescanned bank must load in the playing set, saw ${JSON.stringify(warnings)}`,
+      );
+    } finally {
+      await live.stop();
+      rmSync(setPath, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   },
 );

@@ -1,7 +1,7 @@
 /**
  * pi-rustel: a pi extension that gives agents tools to live-code Rustel.
  *
- * This file is the thin pi-facing layer: it registers the four `rustel_*`
+ * This file is the thin pi-facing layer: it registers the five `rustel_*`
  * tools, turns the core's stream events into session context messages, and
  * stops the child when the session ends. The spawn/parse/lifecycle core in
  * ./core/ has no pi imports, so another host could lift it unchanged.
@@ -17,8 +17,8 @@ import {
   type RustelStatus,
   type StopOutcome,
   type UpdateOutcome,
+  type SampleReport,
 } from "./core/rustel.ts";
-import { scanSampleRoot, writePrebake } from "./core/samples.ts";
 import type { RustelEvent } from "./core/events.ts";
 
 /** Messages pushed into the session context are coalesced to at most one
@@ -294,6 +294,27 @@ const NO_PARAMS = {
 
 /** Strip the @ prefix some models add to path arguments, and resolve against
  * the session's working directory. */
+/** The sentence a scan's report turns into, for a tool result line. */
+function describeSamples(report: SampleReport | null): string {
+  if (report === null) {
+    return "";
+  }
+  const parts = [
+    `sample banks: ${report.packs.length} registered${report.packs.length > 0 ? ` (${report.packs.join(", ")})` : ""}`,
+  ];
+  if (report.skipped.length > 0) {
+    parts.push(
+      `skipped ${report.skipped
+        .map((pack) => `${pack.name} (${pack.files} files, over the 2047-file limit)`)
+        .join(", ")}`,
+    );
+  }
+  if (report.symlinkedDirectories > 0) {
+    parts.push(`${report.symlinkedDirectories} symlinked folder(s) not followed`);
+  }
+  return `\n${parts.join("; ")}`;
+}
+
 function resolveSetPath(cwd: string | undefined, rawSet: string): string {
   return resolve(cwd ?? process.cwd(), stripAt(rawSet));
 }
@@ -383,49 +404,17 @@ export default function rustelExtension(pi: ExtensionAPI): void {
       }
       const setPath = resolveSetPath(ctx?.cwd, params.set);
       const cwd = ctx?.cwd ?? process.cwd();
-      const roots = (params.sampleRoots ?? []).map((root: string) => resolve(cwd, stripAt(root)));
-      const grants = [
-        ...(params.allowLocalSamples ?? []).map((root: string) => resolve(cwd, stripAt(root))),
-        ...roots,
-      ];
-      // Discovered banks and no explicit prebake: write the one the set needs.
-      // An explicit prebake wins - the caller wrote it and knows better.
-      let prebake =
-        params.prebake === undefined ? undefined : resolve(cwd, stripAt(params.prebake));
-      let discovery: string | null = null;
-      if (roots.length > 0) {
-        const packs: string[] = [];
-        const skipped: string[] = [];
-        const symlinked: string[] = [];
-        const only: string[] | null = params.samplePacks ?? null;
-        for (const root of roots) {
-          const scan = scanSampleRoot(root);
-          if (scan.symlinkedDirectories > 0) {
-            symlinked.push(`${root}: ${scan.symlinkedDirectories} symlinked folder(s) not followed`);
-          }
-          for (const pack of scan.packs) {
-            if (only !== null && !only.includes(pack.name)) continue;
-            if (pack.tooBig) {
-              skipped.push(`${pack.name} (${pack.files} files, over the 2047-file limit)`);
-              continue;
-            }
-            if (!packs.includes(pack.name)) packs.push(pack.name);
-          }
-        }
-        if (prebake === undefined && packs.length > 0) {
-          prebake = writePrebake(packs);
-        }
-        discovery = `sample banks: ${packs.length} registered${packs.length > 0 ? ` (${packs.join(", ")})` : ""}`;
-        if (skipped.length > 0) discovery += `; skipped ${skipped.join(", ")}`;
-        if (symlinked.length > 0) discovery += `; ${symlinked.join("; ")}`;
-      }
+      const resolveAll = (paths: string[] | undefined): string[] =>
+        (paths ?? []).map((path: string) => resolve(cwd, stripAt(path)));
       const set = new RustelProcess();
       try {
         await set.start(setPath, {
           binary: params.binary,
           output: params.output,
-          allowLocalSamples: grants,
-          prebake,
+          allowLocalSamples: resolveAll(params.allowLocalSamples),
+          prebake: params.prebake === undefined ? undefined : resolve(cwd, stripAt(params.prebake)),
+          sampleRoots: resolveAll(params.sampleRoots),
+          samplePacks: params.samplePacks,
         });
       } catch (error) {
         return {
@@ -474,10 +463,10 @@ export default function rustelExtension(pi: ExtensionAPI): void {
         content: [
           {
             type: "text",
-            text: `playing ${status.scorePath} from set ${status.setPath} (pid ${status.pid}).\n${first}${discovery === null ? "" : `\n${discovery}`}`,
+            text: `playing ${status.scorePath} from set ${status.setPath} (pid ${status.pid}).\n${first}${describeSamples(set.sampleReport())}`,
           },
         ],
-        details: { status, discovery },
+        details: { status, samples: set.sampleReport() },
       };
     },
   });
@@ -563,6 +552,47 @@ export default function rustelExtension(pi: ExtensionAPI): void {
           },
         ],
         details: { status },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "rustel_samples",
+    executionMode: "sequential",
+    label: "Re-read the sample folders",
+    description:
+      "Re-scan the sampleRoots this set was started with and rewrite the prebake it runs, so a pack that appeared in a root joins the playing set without stopping audio. Reports the banks registered, any pack over the engine's 2047-file per-source limit, and any symlinked folder not followed.",
+    promptSnippet: "Pull newly added sample packs into the running set",
+    promptGuidelines: [
+      "Use rustel_samples after adding a sample pack, instead of restarting the set.",
+    ],
+    parameters: NO_PARAMS,
+    async execute() {
+      if (live === null || !live.running) {
+        return {
+          content: [{ type: "text", text: "no set is running; start one first" }],
+          details: { outcome: "not-running" },
+          isError: true,
+        };
+      }
+      let report;
+      try {
+        report = live.rescanSamples();
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: String(error) }],
+          details: { outcome: "rescan-failed" },
+          isError: true,
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: `rescanned; the playing set re-runs its setup.${describeSamples(report)}`,
+          },
+        ],
+        details: { samples: report },
       };
     },
   });

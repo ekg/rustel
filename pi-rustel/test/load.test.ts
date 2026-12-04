@@ -47,12 +47,18 @@ function stubPi(): StubPi {
   return stub;
 }
 
-test("the entry registers the four tools and the shutdown handler", async () => {
+test("the entry registers the five tools and the shutdown handler", async () => {
   const pi = stubPi();
   await factory(pi as unknown as never);
   assert.deepEqual(
     [...pi.tools.keys()].sort(),
-    ["rustel_start", "rustel_status", "rustel_stop", "rustel_update"],
+    [
+      "rustel_samples",
+      "rustel_start",
+      "rustel_status",
+      "rustel_stop",
+      "rustel_update",
+    ],
   );
   assert.ok(pi.handlers.has("session_shutdown"), "session_shutdown must be handled");
   for (const tool of pi.tools.values()) {
