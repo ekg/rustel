@@ -23,27 +23,11 @@ fn the_biggest_sound_is_a_ladder_a_setting_walks() {
     studio.chord("ctrl+o");
     row_containing(&studio.rows(), "Tab pages");
 
-    // The memory rows live at the end of the general page. The walk reads
-    // the sheet's own selection marker: Right acts on the row the sheet
-    // says is selected, not on any row that happens to be visible.
-    for _ in 0..30 {
-        if studio
-            .rows()
-            .iter()
-            .any(|row| row.contains("▸ biggest sound"))
-        {
-            break;
-        }
-        studio.press(KeyCode::Down, KeyModifiers::NONE);
-    }
-    assert!(
-        studio
-            .rows()
-            .iter()
-            .any(|row| row.contains("▸ biggest sound")),
-        "the walk selected the biggest-sound row:\n{}",
-        studio.rows().join("\n")
-    );
+    // The memory rows live at the end of the general page, past every group
+    // the sheet grows. The walk reads the sheet's own selection marker:
+    // Right acts on the row the sheet says is selected, not on any row that
+    // happens to be visible.
+    select_row(&mut studio, "▸ biggest sound");
 
     // The row says the rung and its minutes - a musician counts in
     // seconds of take, not in mebibytes.
@@ -84,9 +68,10 @@ fn the_biggest_sound_is_a_ladder_a_setting_walks() {
 
 /// Walk the sheet's rows by label until the given one is selected -
 /// by what is drawn, not by row arithmetic, so the suite holds under
-/// every feature set's row list.
+/// every feature set's row list. The bound is the longest page's rows
+/// with room for the groups a build adds above them.
 fn select_row(studio: &mut rustel_studio_e2e::Hermetic, marker: &str) {
-    for _ in 0..30 {
+    for _ in 0..70 {
         if studio.rows().iter().any(|row| row.contains(marker)) {
             return;
         }
