@@ -79,6 +79,25 @@ test("the update-failed narration without a reason still refuses", () => {
   assert.equal(verdict.reason, "the score was rejected");
 });
 
+test("a save the player refused because nothing in it could sound is a refusal", () => {
+  const refusal =
+    "the new score could not be played (scalar audio refused every onset of the " +
+    "replacement's first window (sample \"second:0\" failed to load)); no earlier " +
+    "audible score was available to roll back to";
+  const narration = verdictFrom(
+    { kind: "narration", text: `Error: ${refusal}` },
+    1,
+  );
+  assert.ok(narration !== null && narration.outcome === "rejected");
+  assert.equal(narration.reason, refusal);
+  const liveError = verdictFrom(
+    { kind: "live_error", errorKind: "audio", message: refusal, recoverable: true },
+    1,
+  );
+  assert.ok(liveError !== null && liveError.outcome === "rejected");
+  assert.equal(liveError.reason, refusal);
+});
+
 test("other narration and errors say nothing about a save", () => {
   const lastIndex = 1;
   assert.equal(

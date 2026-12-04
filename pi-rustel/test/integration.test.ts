@@ -20,6 +20,37 @@ import { RustelProcess } from "../src/core/rustel.ts";
 import { prebakeSource, scanSampleRoot, writePrebake } from "../src/core/samples.ts";
 import factory from "../src/index.ts";
 
+/** Write a 100 ms 440 Hz tone as a 16-bit PCM WAV, so a bank that names it
+ * really loads. The rescan test needs playable files: the player refuses a
+ * replacement score whose every onset fails to load, and a placeholder
+ * could not prove the rescanned bank plays (crates/runtime/src/live.rs,
+ * "the new score could not be played"). */
+function writeTone(path: string): void {
+  const rate = 48_000;
+  const frames = 4_800;
+  const pcm = Buffer.alloc(frames * 2);
+  for (let frame = 0; frame < frames; frame += 1) {
+    pcm.writeInt16LE(
+      Math.round(12_000 * Math.sin((2 * Math.PI * 440 * frame) / rate)),
+      frame * 2,
+    );
+  }
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write("WAVEfmt ", 8, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(rate, 24);
+  header.writeUInt32LE(rate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(pcm.length, 40);
+  writeFileSync(path, Buffer.concat([header, pcm]));
+}
+
 /** The first candidate that answers `--version`: $RUSTEL_BIN, `rustel` from
  * PATH, then the cargo install root this machine uses. */
 function resolveBinary(): string | null {
@@ -280,7 +311,7 @@ test(
     const root = mkdtempSync(join(tmpdir(), "pi-rustel-rescan-root-"));
     const setPath = mkdtempSync(join(tmpdir(), "pi-rustel-rescan-set-"));
     mkdirSync(join(root, "first"), { recursive: true });
-    writeFileSync(join(root, "first", "a.wav"), "not decoded: only the name has to resolve");
+    writeTone(join(root, "first", "a.wav"));
     writeFileSync(join(setPath, "score.strudel"), 's("first")\n');
 
     const live = new RustelProcess();
@@ -296,7 +327,7 @@ test(
       // A pack that appears while the set plays: discovery cannot know it, a
       // rescan must, and the CLI's watch on the prebake makes it live.
       mkdirSync(join(root, "second"), { recursive: true });
-      writeFileSync(join(root, "second", "b.wav"), "not decoded either");
+      writeTone(join(root, "second", "b.wav"));
       const after = live.rescanSamples();
       assert.deepEqual(after.packs, ["first", "second"], "the rescan sees the new pack");
       assert.equal(live.sampleReport()?.packs.length, 2, "the report follows the rescan");

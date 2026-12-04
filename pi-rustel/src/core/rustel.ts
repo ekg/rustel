@@ -50,6 +50,12 @@ const KILL_GRACE_MS = 2_000;
  * follows the colon (crates/cli/src/main.rs, `human_live_event`). */
 const UPDATE_FAILED_PREFIX = "Update failed for ";
 
+/** The sentence the player writes when it refused a save because nothing in
+ * its first window could sound, so the previous score kept playing
+ * (crates/runtime/src/live.rs). The score-event stream carries it as
+ * `Error: <sentence>` narration, and a JSON run as a `live_error` message. */
+const NOT_PLAYED_PREFIX = "the new score could not be played";
+
 export type StartOptions = {
   /** The rustel binary to run; the default is `rustel` from PATH. */
   binary?: string;
@@ -216,8 +222,9 @@ export function writeScoreFile(scorePath: string, source: string): void {
  *
  * With the flags this module spawns with, an installed save announces a new
  * `score_active` (a higher index) and a refused one writes the
- * "Update failed for <path>: <reason>" narration. A JSON-speaking run says
- * the same through a `reload` object instead.
+ * "Update failed for <path>: <reason>" narration, or one naming the window
+ * that could not sound. A JSON-speaking run says the same through a
+ * `reload` object or a `live_error` message instead.
  */
 export function verdictFrom(event: RustelEvent, lastIndex: number): UpdateOutcome | null {
   if (event.kind === "score_active") {
@@ -251,6 +258,20 @@ export function verdictFrom(event: RustelEvent, lastIndex: number): UpdateOutcom
       reason:
         colon === -1 ? "the score was rejected" : reason.slice(colon + 2),
     };
+  }
+  // A save the player refused because none of its first window could sound:
+  // the previous score kept playing, so the save is not the sounding one.
+  if (
+    event.kind === "live_error" &&
+    event.message.startsWith(NOT_PLAYED_PREFIX)
+  ) {
+    return { outcome: "rejected", reason: event.message };
+  }
+  if (
+    event.kind === "narration" &&
+    event.text.startsWith(`Error: ${NOT_PLAYED_PREFIX}`)
+  ) {
+    return { outcome: "rejected", reason: event.text.slice("Error: ".length) };
   }
   return null;
 }
