@@ -15,6 +15,9 @@
 //! instructions, the language reference this build installs, and any
 //! documents the player added - as one block that does not change between
 //! calls.
+//!
+//! [`presets`] is the table of provider base URLs and models the studio and
+//! the Android host offer, so a player picks a service instead of typing both.
 
 use std::fmt;
 use std::io::Read;
@@ -22,6 +25,10 @@ use std::time::Duration;
 
 use rustel_runtime::reference::{SheetDetail, cheat_sheet};
 use serde::Deserialize;
+
+mod providers;
+
+pub use providers::{PROVIDERS, ProviderPreset, preset, presets};
 
 /// The system prompt for a Strudel score rewrite: the instructions alone.
 ///
