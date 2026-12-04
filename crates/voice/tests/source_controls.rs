@@ -162,6 +162,34 @@ fn loop_points_need_looping_and_do_not_replace_a_soundfont_loop() {
     assert!(render("wt_reference", points) == render("wt_reference", json!({})));
 }
 
+/// Loop points outside `0 <= loopBegin < loopEnd <= 1` loop the whole
+/// buffer, as Web Audio does, so a typo never plays outside the sample.
+#[test]
+fn out_of_range_loop_points_loop_the_whole_buffer() {
+    let whole = render("reference_sample", json!({"loop": 1}));
+    for points in [
+        json!({"loopBegin": -0.5}),
+        json!({"loopBegin": -2}),
+        json!({"loopBegin": 1}),
+        json!({"loopBegin": 0.5, "loopEnd": 0.2}),
+        json!({"loopBegin": 0.2, "loopEnd": -0.5}),
+        json!({"loopBegin": -0.5, "loopEnd": 0.3}),
+        json!({"loopBegin": 1.2, "loopEnd": 1.5}),
+        json!({"loopBegin": 0.3, "loopEnd": 0}),
+    ] {
+        let mut controls = points.clone();
+        controls["loop"] = json!(1);
+        assert!(render("reference_sample", controls) == whole, "{points}");
+    }
+    let end = |end: f64| {
+        render(
+            "reference_sample",
+            json!({"loop": 1, "loopBegin": 0.1, "loopEnd": end}),
+        )
+    };
+    assert!(end(1.5) == end(1.0));
+}
+
 #[test]
 fn wavetable_position_envelopes_and_lfos_have_explicit_activation_rules() {
     let plain = render("wt_reference", json!({}));
@@ -593,7 +621,7 @@ fn filter_lfos_require_a_cutoff_and_explicit_hertz_depth_overrides_relative_dept
 }
 
 #[test]
-fn drive_requires_an_enabled_ladder_filter() {
+fn drive_requires_a_ladder_lowpass() {
     let plain = render("sawtooth", json!({}));
     assert!(render("sawtooth", json!({"drive": 3, "ftype": "ladder"})) == plain);
     let biquad = render("sawtooth", json!({"cutoff": 600}));
@@ -603,6 +631,46 @@ fn drive_requires_an_enabled_ladder_filter() {
             "sawtooth",
             json!({"cutoff": 600, "ftype": "ladder", "drive": 3})
         ) != render("sawtooth", json!({"cutoff": 600, "ftype": "ladder"}))
+    );
+    // The ladder is a low-pass: hpf and bpf keep one biquad stage.
+    for cutoff in ["hcutoff", "bandf"] {
+        let mut fields = json!({});
+        fields[cutoff] = json!(400);
+        let biquad = render("sawtooth", fields.clone());
+        fields["ftype"] = json!("ladder");
+        fields["drive"] = json!(3);
+        assert!(
+            render("sawtooth", fields) == biquad,
+            "the ladder changed the {cutoff} section"
+        );
+    }
+}
+
+#[test]
+fn a_group_update_keeps_its_time_with_stretch() {
+    let update = json!({"gain": 0.5, "dough": "update_group", "group": 1, "stretch": 1});
+    assert_eq!(resolve(&update, 1.0, 1.0).onset_frame, 8_000);
+}
+
+#[test]
+fn a_numeric_ftype_wraps_through_12db_ladder_and_24db() {
+    for (number, model) in [
+        (json!(0), "12db"),
+        (json!(1), "ladder"),
+        (json!(1.5), "ladder"),
+        (json!(2), "24db"),
+        (json!(4), "ladder"),
+        (json!(-1), "24db"),
+    ] {
+        assert!(
+            render("sawtooth", json!({"cutoff": 600, "ftype": number}))
+                == render("sawtooth", json!({"cutoff": 600, "ftype": model})),
+            "ftype({number}) does not render as {model}"
+        );
+    }
+    assert!(
+        render("sawtooth", json!({"cutoff": 600, "ftype": 1}))
+            != render("sawtooth", json!({"cutoff": 600, "ftype": "12db"}))
     );
 }
 

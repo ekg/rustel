@@ -11,17 +11,9 @@ pub(crate) const BIND_FUNC: &[ReferenceParam] = &[ReferenceParam {
 /// Compatibility methods that leave the pattern unchanged.
 const OUTPUT_PASSTHROUGHS: ReferenceEntry = ReferenceEntry {
     name: "webaudio",
-    synonyms: &[
-        "tone",
-        "webdirt",
-        "speak",
-        "wave",
-        "soundfont",
-        "dough",
-        "fscope",
-    ],
-    summary: "These browser output and scope methods are not supported in Rustel.",
-    description: "Each method returns the pattern unchanged. It does not select an output, enable speech, load a soundfont, or open a frequency scope.",
+    synonyms: &["tone", "webdirt", "wave", "dough"],
+    summary: "These browser output methods are not supported in Rustel.",
+    description: "Each method returns the pattern unchanged. It does not select a browser output.",
     params: &[],
     examples: &[],
     tags: &["rustel", "external_io"],
@@ -153,14 +145,67 @@ pub(crate) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         origin: "rustel",
     },
     ReferenceEntry {
+        name: "speak",
+        synonyms: &[],
+        summary: "Speak each text event in the pattern through the built-in speech synthesizer.",
+        description: "Speaks each event's text natively through `talkit`. `lang` picks English (`en`) or Spanish (`es`), falling back to English for other codes. `voice` picks a `talkit` personality by index or name. Audio controls such as `room`, `delay`, `lpf`, and `gain` apply to the spoken output.",
+        params: &[
+            ReferenceParam {
+                name: "lang",
+                r#type: "string | Pattern",
+                description: "language code, such as 'en' or 'es'",
+            },
+            ReferenceParam {
+                name: "voice",
+                r#type: "number | string | Pattern",
+                description: "voice index (rotates through built-in talkit personalities) or personality name",
+            },
+        ],
+        examples: &[
+            "$: \"hello world from rustel\".slow(2).speak(\"en\", 0)",
+            "$: cat(\"one\", \"two\", \"three\", \"four\").speak(\"en\", \"<0 1 2 3>\")",
+        ],
+        tags: &["audio", "samples"],
+        no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
         name: "loadSoundfont",
         synonyms: &[],
-        summary: "Loading soundfonts through this call is not supported in Rustel.",
-        description: "Returns an empty object without loading a soundfont.",
-        params: &[],
+        summary: "Loads a custom SoundFont 2 (.sf2) file for playback with `.soundfont()`.",
+        description: "Fetches or reads a SoundFont 2 (`.sf2`) file from a host-permitted sample source (`ScoreSampleAccess`), decodes its presets and zones, and resolves to `{ presets: [{ header: { name, preset, bank } }, ...] }`.",
+        params: &[ReferenceParam {
+            name: "url",
+            r#type: "string",
+            description: "URL or local path (`local:...`) of the `.sf2` soundfont file",
+        }],
         examples: &[],
-        tags: &["rustel", "samples"],
-        no_autocomplete: true,
+        tags: &["samples", "audio"],
+        no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
+        name: "soundfont",
+        synonyms: &[],
+        summary: "Plays notes using a custom SoundFont 2 (.sf2) loaded with `loadSoundfont()`.",
+        description: "Selects a preset (default `0`, wrapping modulo `sf.presets.length`) from a soundfont object returned by `await loadSoundfont(url)`. Supports patterned preset indices such as `.soundfont(sf, \"<0 1>\")`.",
+        params: &[
+            ReferenceParam {
+                name: "sf",
+                r#type: "Object",
+                description: "soundfont object returned by `await loadSoundfont(url)`",
+            },
+            ReferenceParam {
+                name: "n",
+                r#type: "number | Pattern",
+                description: "preset index within `sf.presets` (defaults to 0)",
+            },
+        ],
+        examples: &[],
+        tags: &["samples", "audio"],
+        no_autocomplete: false,
         deprecated: false,
         origin: "rustel",
     },
@@ -174,8 +219,12 @@ fn define_method<'js>(
     let (function_name, length) = match name {
         "hush" => ("", 0),
         "splitQueries" => ("value", 0),
-        "bind" | "outerBind" | "innerBind" | "squeezeBind" | "appLeft" | "appBoth" => ("", 1),
-        "piano" | "choose" | "choose2" | "sortHapsByPart" => ("value", 0),
+        "bind" | "outerBind" | "innerBind" | "squeezeBind" | "appLeft" | "appRight" | "appBoth" => {
+            ("", 1)
+        }
+        "piano" | "choose" | "choose2" | "sortHapsByPart" | "discreteOnly" | "onsetsOnly"
+        | "stripContext" | "asNumber" => ("value", 0),
+        "withLoc" => ("value", 2),
         "soft" | "hard" | "cubic" | "diode" | "asym" | "fold" | "sinefold" | "chebyshev" => {
             ("value", 1)
         }
@@ -183,10 +232,10 @@ fn define_method<'js>(
         "FX" => ("", 0),
         "worklet" => ("", 1),
         "xfade" => ("", 2),
-        "filterHaps" => ("", 1),
+        "filterHaps" | "soundfont" => ("", 1),
         "filterValues" | "withQuerySpan" => ("value", 1),
         "modulate" => ("value", 3),
-        "lfo" | "env" | "bmod" | "vst" | "vsti" | "talkit" => ("value", 2),
+        "lfo" | "env" | "bmod" | "vst" | "vsti" | "talkit" | "speak" => ("value", 2),
         _ => ("value", 0),
     };
     function
@@ -315,6 +364,22 @@ pub(super) fn install<'js>(
     globals
         .set("drawLine", draw_line)
         .map_err(|error| error.to_string())?;
+    define_method(
+        proto,
+        "drawLine",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             this: rquickjs::function::This<rquickjs::Value<'js>>,
+             args: rquickjs::function::Rest<rquickjs::Value<'js>>| {
+                let mut full = Vec::with_capacity(args.0.len() + 1);
+                full.push(this.0);
+                full.extend(args.0);
+                callbacks::draw_line(ctx, rquickjs::function::Rest(full))
+            },
+        )
+        .map_err(|error| error.to_string())?,
+    )?;
 
     let console: rquickjs::Value = globals.get("console").map_err(|error| error.to_string())?;
     if console.is_null() || console.is_undefined() {
@@ -346,16 +411,10 @@ pub(super) fn install<'js>(
             .map_err(|error| error.to_string())?;
     }
 
-    let alias_bank: rquickjs::Value = globals
-        .get("aliasBank")
+    let register_synth: rquickjs::Value = globals
+        .get("registerSynthSounds")
         .map_err(|error| error.to_string())?;
-    if alias_bank.is_undefined() {
-        globals
-            .set("aliasBank", Function::new(ctx.clone(), resolved_undefined))
-            .map_err(|error| error.to_string())?;
-        globals
-            .set("loadSoundfont", Function::new(ctx.clone(), empty_object))
-            .map_err(|error| error.to_string())?;
+    if register_synth.is_undefined() {
         globals
             .set(
                 "registerSynthSounds",
@@ -366,9 +425,17 @@ pub(super) fn install<'js>(
             )
             .map_err(|error| error.to_string())?;
     }
+    let arrange_fn = Function::new(ctx.clone(), arrange).map_err(|error| error.to_string())?;
     globals
-        .set("arrange", Function::new(ctx.clone(), arrange))
+        .set("arrange", arrange_fn.clone())
         .map_err(|error| error.to_string())?;
+    record_builtin_global(
+        ctx,
+        "arrange",
+        arrange_fn.into_value(),
+        BuiltinGlobal::Arrange,
+    )
+    .map_err(|error| error.to_string())?;
 
     let choose_with_outer = Function::new(ctx.clone(), |ctx, args| {
         choose_with(ctx, args, rustel_core::JoinMode::Outer)
@@ -392,21 +459,49 @@ pub(super) fn install<'js>(
     globals
         .set("chooseInWith", choose_with_inner)
         .map_err(|error| error.to_string())?;
-    globals
-        .set("choose", choose.clone())
+    for name in ["choose", "chooseOut"] {
+        globals
+            .set(name, choose.clone())
+            .map_err(|error| error.to_string())?;
+        record_builtin_global(
+            ctx,
+            name,
+            choose.clone().into_value(),
+            BuiltinGlobal::Choose {
+                cycles: false,
+                inner: false,
+            },
+        )
         .map_err(|error| error.to_string())?;
+    }
     globals
-        .set("chooseIn", choose_in)
+        .set("chooseIn", choose_in.clone())
         .map_err(|error| error.to_string())?;
-    globals
-        .set("chooseOut", choose)
+    record_builtin_global(
+        ctx,
+        "chooseIn",
+        choose_in.into_value(),
+        BuiltinGlobal::Choose {
+            cycles: false,
+            inner: true,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    for name in ["chooseCycles", "randcat"] {
+        globals
+            .set(name, choose_cycles.clone())
+            .map_err(|error| error.to_string())?;
+        record_builtin_global(
+            ctx,
+            name,
+            choose_cycles.clone().into_value(),
+            BuiltinGlobal::Choose {
+                cycles: true,
+                inner: true,
+            },
+        )
         .map_err(|error| error.to_string())?;
-    globals
-        .set("chooseCycles", choose_cycles.clone())
-        .map_err(|error| error.to_string())?;
-    globals
-        .set("randcat", choose_cycles)
-        .map_err(|error| error.to_string())?;
+    }
 
     for name in ["cyclesPer", "per", "perCycle", "perx"] {
         let wrapper = new_wrapper(ctx, NativePatternWrapper::plain(span_signal(name)))
@@ -416,11 +511,10 @@ pub(super) fn install<'js>(
             .map_err(|error| error.to_string())?;
     }
 
-    define_method(
-        proto,
-        "hush",
-        Function::new(ctx.clone(), hush).map_err(|error| error.to_string())?,
-    )?;
+    let hush_method = Function::new(ctx.clone(), hush).map_err(|error| error.to_string())?;
+    define_method(proto, "hush", hush_method.clone())?;
+    record_builtin_method(ctx, "hush", hush_method.into_value(), BuiltinMethod::Hush)
+        .map_err(|error| error.to_string())?;
     define_method(
         proto,
         "splitQueries",
@@ -453,8 +547,38 @@ pub(super) fn install<'js>(
     )?;
     define_method(
         proto,
+        "appRight",
+        Function::new(ctx.clone(), app_right).map_err(|error| error.to_string())?,
+    )?;
+    define_method(
+        proto,
         "appBoth",
         Function::new(ctx.clone(), app_both).map_err(|error| error.to_string())?,
+    )?;
+    define_method(
+        proto,
+        "discreteOnly",
+        Function::new(ctx.clone(), discrete_only).map_err(|error| error.to_string())?,
+    )?;
+    define_method(
+        proto,
+        "onsetsOnly",
+        Function::new(ctx.clone(), onsets_only).map_err(|error| error.to_string())?,
+    )?;
+    define_method(
+        proto,
+        "stripContext",
+        Function::new(ctx.clone(), strip_context).map_err(|error| error.to_string())?,
+    )?;
+    define_method(
+        proto,
+        "asNumber",
+        Function::new(ctx.clone(), as_number).map_err(|error| error.to_string())?,
+    )?;
+    define_method(
+        proto,
+        "withLoc",
+        Function::new(ctx.clone(), with_loc).map_err(|error| error.to_string())?,
     )?;
     define_method(
         proto,
@@ -506,6 +630,17 @@ pub(super) fn install<'js>(
         .map_err(|error| error.to_string())?;
     define_method(
         proto,
+        "speak",
+        Function::new(ctx.clone(), speech::speak_method).map_err(|error| error.to_string())?,
+    )?;
+    let speak =
+        Function::new(ctx.clone(), speech::speak_free).map_err(|error| error.to_string())?;
+    set_function_length(&speak, 3)?;
+    globals
+        .set("speak", speak)
+        .map_err(|error| error.to_string())?;
+    define_method(
+        proto,
         "piano",
         Function::new(ctx.clone(), piano).map_err(|error| error.to_string())?,
     )?;
@@ -526,16 +661,7 @@ pub(super) fn install<'js>(
         .map_err(|error| error.to_string())?,
     )?;
 
-    for algorithm in [
-        "soft",
-        "hard",
-        "cubic",
-        "diode",
-        "asym",
-        "fold",
-        "sinefold",
-        "chebyshev",
-    ] {
+    for algorithm in DISTORTIONS {
         define_method(
             proto,
             algorithm,
@@ -544,6 +670,9 @@ pub(super) fn install<'js>(
             })
             .map_err(|error| error.to_string())?,
         )?;
+        let slot: rquickjs::Value = proto.get(algorithm).map_err(|error| error.to_string())?;
+        record_builtin_method(ctx, algorithm, slot, BuiltinMethod::Distort(algorithm))
+            .map_err(|error| error.to_string())?;
         let free = Function::new(ctx.clone(), move |ctx, args| {
             distort_free(ctx, args, algorithm)
         })
@@ -618,6 +747,11 @@ pub(super) fn install<'js>(
         "sortHapsByPart",
         Function::new(ctx.clone(), sort_haps_by_part).map_err(|error| error.to_string())?,
     )?;
+    define_method(
+        proto,
+        "soundfont",
+        Function::new(ctx.clone(), soundfont_method).map_err(|error| error.to_string())?,
+    )?;
 
     // Preserve existing functions, including the `osc`, `tune` and `midi`
     // registry combinators.
@@ -636,6 +770,59 @@ pub(super) fn install<'js>(
     }
 
     Ok(())
+}
+
+/// `.soundfont(sf, n = 0)`: selects a custom `.sf2` preset returned by
+/// `await loadSoundfont(url)` by setting `s` to the installed soundfont id and
+/// `n` to the preset index (which may be a pattern).
+fn soundfont_method<'js>(
+    ctx: Ctx<'js>,
+    this: rquickjs::function::This<rquickjs::Class<'js, NativePatternWrapper<'js>>>,
+    args: rquickjs::function::Rest<rquickjs::Value<'js>>,
+) -> NativeResult<'js> {
+    let (receiver, mut sidecars) = {
+        let wrapper = this.0.borrow();
+        (wrapper.pattern.clone(), vec![Sidecar::of(&wrapper)])
+    };
+    let Some(sf) = args.0.first().and_then(rquickjs::Value::as_object) else {
+        return derive_wrapper(ctx, receiver, &sidecars);
+    };
+    let sf_id = sf
+        .get::<_, rquickjs::Value>("__rustelSoundfontId")
+        .ok()
+        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+        .unwrap_or_default();
+    if sf_id.is_empty() {
+        return derive_wrapper(ctx, receiver, &sidecars);
+    }
+    use rustel_core::ops::PatOps as _;
+    let controls = rustel_core::controls::default_control_registry();
+    let s_ctrl = controls.get("s").expect("built-in s control");
+    let n_ctrl = controls.get("n").expect("built-in n control");
+    let alignment = rustel_core::compose::default_alignment();
+    let s_pat = rustel_core::pure(Value::Str(sf_id.into())).map_control(s_ctrl, false);
+    let with_s = rustel_core::compose::compose(
+        &receiver,
+        &s_pat,
+        rustel_core::compose::ComposeOp::Set,
+        alignment,
+    );
+    let n_pat = match args.0.get(1) {
+        Some(value) if !value.is_undefined() && !value.is_null() => {
+            let (pat, sidecar) = reify_bridged(&ctx, value)?;
+            sidecars.push(sidecar);
+            pat
+        }
+        _ => rustel_core::pure(Value::F64(0.0)),
+    }
+    .map_control(n_ctrl, false);
+    let with_n = rustel_core::compose::compose(
+        &with_s,
+        &n_pat,
+        rustel_core::compose::ComposeOp::Set,
+        alignment,
+    );
+    derive_wrapper(ctx, with_n, &sidecars)
 }
 
 /// Global slot for `setGainCurve(fn)`, retained across score evaluations until

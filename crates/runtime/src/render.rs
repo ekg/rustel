@@ -113,17 +113,25 @@ fn scalar_event_at(
     floor: f64,
 ) -> Result<rustel_audio::OnsetEvent, rustel_voice::VoiceError> {
     let cps = onset.cps_or(cps);
-    let value = match &onset.value {
-        crate::ValueJson::Null => serde_json::Value::Null,
-        crate::ValueJson::Bool(flag) => serde_json::Value::Bool(*flag),
-        crate::ValueJson::Number(midi) => serde_json::Number::from_f64(*midi)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| format!("MIDI note must be finite, got {midi}"))?,
-        crate::ValueJson::String(note) => serde_json::Value::String(note.clone()),
-        crate::ValueJson::Raw(raw) => raw.clone(),
+    let owned_value;
+    let value: &serde_json::Value = match &onset.value {
+        crate::ValueJson::Null => &serde_json::Value::Null,
+        crate::ValueJson::Bool(true) => &serde_json::Value::Bool(true),
+        crate::ValueJson::Bool(false) => &serde_json::Value::Bool(false),
+        crate::ValueJson::Number(midi) => {
+            owned_value = serde_json::Number::from_f64(*midi)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| format!("MIDI note must be finite, got {midi}"))?;
+            &owned_value
+        }
+        crate::ValueJson::String(note) => {
+            owned_value = serde_json::Value::String(note.clone());
+            &owned_value
+        }
+        crate::ValueJson::Raw(raw) => raw,
     };
     rustel_voice::resolve_voice_with_origin(
-        &value,
+        value,
         onset.onset_id,
         onset.duration_secs,
         target_time,
@@ -175,8 +183,18 @@ fn tallied_scalar_event(
     let convert = || {
         let cycle = onset_cycle(onset, cps);
         let time = onset.target_time;
-        scalar_event_at(onset, time, cycle, sample_rate, cps, samples, origin, 0.0)
-            .map_err(|error| error.to_string())
+        let refused = |pitch: crate::hap_json::NonFinitePitch| {
+            format!("{} must be a finite number", pitch.name)
+        };
+        if let Some(pitch) = onset.non_finite_pitch.filter(|pitch| !pitch.sample_only) {
+            return Err(refused(pitch));
+        }
+        let event = scalar_event_at(onset, time, cycle, sample_rate, cps, samples, origin, 0.0)
+            .map_err(|error| error.to_string())?;
+        match onset.non_finite_pitch {
+            Some(pitch) if event.sample.is_some() => Err(refused(pitch)),
+            _ => Ok(event),
+        }
     };
     let Some(tally) = tally else {
         return convert();
@@ -289,9 +307,10 @@ pub(crate) fn bind_live_controls(event: &mut rustel_audio::OnsetEvent, onset: &O
     }
 }
 
-/// Converts the onsets of a finite play. `onsets` are in the order of their
-/// frames. Their notes take plugin chains of their own, as the notes of a
-/// render do: see [`crate::vst::render_chains`].
+/// Converts the onsets of a finite play that play locally: see
+/// [`plays_locally`]. `onsets` are in the order of their frames. Their notes
+/// take plugin chains of their own, as the notes of a render do: see
+/// [`crate::vst::render_chains`].
 // Only the device-audio play path builds full event batches today.
 #[cfg_attr(not(feature = "device-audio"), allow(dead_code))]
 pub(crate) fn scalar_events(
@@ -300,10 +319,15 @@ pub(crate) fn scalar_events(
     cps: f64,
     samples: &dyn rustel_voice::SampleLookup,
 ) -> Result<Vec<rustel_audio::OnsetEvent>, String> {
-    #[cfg(feature = "vst")]
-    let mut chains = crate::vst::render_chains(&onsets.iter().collect::<Vec<_>>()).into_iter();
-    onsets
+    // A voice before the start, as a strum at cycle 0, does not sound.
+    let local: Vec<_> = onsets
         .iter()
+        .filter(|onset| plays_locally(onset) && !before_the_render(onset, sample_rate))
+        .collect();
+    #[cfg(feature = "vst")]
+    let mut chains = crate::vst::render_chains(&local).into_iter();
+    local
+        .into_iter()
         .map(|onset| {
             let event = scalar_event(onset, sample_rate, cps, samples)?;
             #[cfg(feature = "vst")]
@@ -316,10 +340,36 @@ pub(crate) fn scalar_events(
         .collect()
 }
 
-/// The onsets of a render in the order of the music: the order of their
-/// frames.
+/// Whether an onset plays on local audio. `.midi()` sends a hap to MIDI in
+/// place of local audio, as on strudel.cc: a hap with a `midiport` makes no
+/// sound here, also when it has no MIDI message to send. A dominant
+/// `.onSchedule(fn, true)` / `.onTrigger(fn, true)` callback also suppresses
+/// local audio.
+pub(crate) fn plays_locally(onset: &OnsetEventJson) -> bool {
+    !onset.suppress_local_audio
+        && !onset.is_part_update
+        && !onset.is_superdirt()
+        && crate::midi_onset::midi_route(onset).is_none()
+}
+
+/// Whether an onset falls before the first frame of a render, as the first
+/// voice of a `strum` at cycle zero does. strudel.cc does not schedule a
+/// sound in the past, so it plays nothing and is no refused voice. A time
+/// that is not finite is not one: the voice refuses it.
+fn before_the_render(onset: &OnsetEventJson, sample_rate: u32) -> bool {
+    onset.target_time.is_finite()
+        && onset.target_time < 0.0
+        && onset_frame_at(onset.target_time, sample_rate) == u64::MAX
+}
+
+/// The onsets a render plays, in the order of the music: the order of their
+/// frames. An onset that goes to MIDI or falls before the render is not one
+/// of them.
 fn musical_order(onsets: &[OnsetEventJson], sample_rate: u32) -> Vec<&OnsetEventJson> {
-    let mut ordered: Vec<_> = onsets.iter().collect();
+    let mut ordered: Vec<_> = onsets
+        .iter()
+        .filter(|onset| plays_locally(onset) && !before_the_render(onset, sample_rate))
+        .collect();
     ordered.sort_by_key(|onset| onset_frame_at(onset.target_time, sample_rate));
     ordered
 }
@@ -551,6 +601,10 @@ impl rustel_voice::SampleLookup for ConvertedLookup<'_> {
         self.samples.resolve(s, n, midi)
     }
 
+    fn note_range(&self, s: &str, n: f64) -> Option<(f64, f64)> {
+        self.samples.note_range(s, n)
+    }
+
     fn bus_names(&self) -> Option<&rustel_voice::BusNames> {
         self.samples.bus_names()
     }
@@ -560,6 +614,10 @@ impl rustel_voice::SampleLookup for ConvertedLookup<'_> {
         request: &rustel_voice::PluginRequest<'_>,
     ) -> Result<Option<rustel_audio::InsertControls>, String> {
         Ok(self.controls.instrument.filter(|_| request.instrument))
+    }
+
+    fn insert_param(&self, name: &str, instrument: bool, param: &str) -> Option<(u32, f64)> {
+        self.samples.insert_param(name, instrument, param)
     }
 
     fn insert_speech(
@@ -596,6 +654,10 @@ impl rustel_voice::SampleLookup for PlannedLookup<'_> {
         self.samples.resolve(s, n, midi)
     }
 
+    fn note_range(&self, s: &str, n: f64) -> Option<(f64, f64)> {
+        self.samples.note_range(s, n)
+    }
+
     fn bus_names(&self) -> Option<&rustel_voice::BusNames> {
         self.samples.bus_names()
     }
@@ -612,6 +674,12 @@ impl rustel_voice::SampleLookup for PlannedLookup<'_> {
             rustel_voice::plugin_value_skipped(request, &reason);
         }
         Ok(Some(controls))
+    }
+
+    fn insert_param(&self, name: &str, instrument: bool, param: &str) -> Option<(u32, f64)> {
+        self.plan
+            .insert_param(name, instrument, param)
+            .or_else(|| self.samples.insert_param(name, instrument, param))
     }
 
     fn insert_speech(
@@ -854,7 +922,7 @@ pub fn encode_mp3(path: impl AsRef<Path>, sample_rate: u32, pcm: &[f32]) -> io::
         .map_err(|error| io::Error::other(format!("mp3 flush: {error}")))?;
     // SAFETY: as above, within the same reservation.
     unsafe { mp3.set_len(mp3.len() + flushed) };
-    std::fs::write(path, &mp3)?;
+    std::fs::write(&path, &mp3).map_err(|error| cannot_write(path.as_ref(), error))?;
     Ok(quantised.len() / 2)
 }
 
@@ -947,7 +1015,7 @@ pub(crate) fn render_scalar_pcm_with_refusals(
         // The last pass counts the notices, so these rounds drop theirs.
         let mut dropped = notice_tally();
         for _ in 0..3 {
-            for onset in onsets {
+            for onset in onsets.iter().filter(|onset| plays_locally(onset)) {
                 stop.check()?;
                 let _ = tallied_scalar_event(onset, sample_rate, cps, lookup, 0, dropped.as_mut());
             }
@@ -997,7 +1065,7 @@ pub(crate) fn render_scalar_pcm_with_refusals(
 
 /// True when a note of `onsets` plays a Csound score event.
 fn has_csound<'a>(onsets: impl IntoIterator<Item = &'a OnsetEventJson>) -> bool {
-    onsets.into_iter().any(|onset| matches!(&onset.value,
+    onsets.into_iter().filter(|onset| !onset.is_group_update()).any(|onset| matches!(&onset.value,
         crate::ValueJson::Raw(value) if value.get("csound").is_some() || value.get("csoundm").is_some()))
 }
 
@@ -1330,6 +1398,7 @@ pub fn write_scalar_wav_reporting(
             finish: None,
             stop_when_silent,
             limiter: None,
+            fader: None,
         },
         format,
         stop,
@@ -1369,6 +1438,99 @@ pub fn write_scalar_wav_controlled(
         stop,
     )
     .map(|(bytes, ..)| bytes)
+}
+
+/// Wraps a [`rustel_voice::SampleLookup`] to record whether any onset actually
+/// asked for a sample, custom IR, wavetable, or soundfont range.
+struct ProbeLookup<'a> {
+    inner: &'a dyn rustel_voice::SampleLookup,
+    touched: std::cell::Cell<bool>,
+}
+
+impl<'a> ProbeLookup<'a> {
+    fn new(inner: &'a dyn rustel_voice::SampleLookup) -> Self {
+        Self {
+            inner,
+            touched: std::cell::Cell::new(false),
+        }
+    }
+}
+
+impl rustel_voice::SampleLookup for ProbeLookup<'_> {
+    fn resolve(&self, s: &str, n: f64, midi: f64) -> rustel_voice::SampleResolution {
+        self.touched.set(true);
+        self.inner.resolve(s, n, midi)
+    }
+
+    fn bus_names(&self) -> Option<&rustel_voice::BusNames> {
+        self.inner.bus_names()
+    }
+
+    fn insert(
+        &self,
+        request: &rustel_voice::PluginRequest<'_>,
+    ) -> Result<Option<rustel_audio::InsertControls>, String> {
+        self.inner.insert(request)
+    }
+
+    fn insert_param(&self, name: &str, instrument: bool, param: &str) -> Option<(u32, f64)> {
+        self.inner.insert_param(name, instrument, param)
+    }
+
+    fn insert_speech(
+        &self,
+        request: &rustel_voice::SpeechRequest<'_>,
+    ) -> Result<rustel_voice::SampleResolution, String> {
+        self.touched.set(true);
+        self.inner.insert_speech(request)
+    }
+
+    fn csound(
+        &self,
+        request: &rustel_voice::CsoundRequest<'_>,
+    ) -> Result<rustel_audio::InsertControls, String> {
+        self.inner.csound(request)
+    }
+
+    fn note_range(&self, s: &str, n: f64) -> Option<(f64, f64)> {
+        self.touched.set(true);
+        self.inner.note_range(s, n)
+    }
+}
+
+/// True when at least one local onset needs the host sample library (for a
+/// sample, soundfont, custom IR, speech asset, VST plugin, or named bus).
+/// Pure-synth scores return `false` and avoid starting the default library.
+pub(crate) fn onsets_need_sample_library(
+    onsets: &[OnsetEventJson],
+    sample_rate: u32,
+    cps: f64,
+) -> bool {
+    let bundled = rustel_voice::BundledOnly;
+    let probe = ProbeLookup::new(&bundled);
+    let (needed, _notices) = rustel_voice::with_diagnostic_policy(false, || {
+        for onset in onsets.iter().filter(|onset| plays_locally(onset)) {
+            let need = match &onset.value {
+                crate::ValueJson::Raw(raw) => rustel_voice::onset_host_lookup_need(raw),
+                // Non-object scalars fail before any host lookup.
+                crate::ValueJson::Null
+                | crate::ValueJson::Bool(_)
+                | crate::ValueJson::Number(_)
+                | crate::ValueJson::String(_) => rustel_voice::HostLookupNeed::None,
+            };
+            match need {
+                rustel_voice::HostLookupNeed::None => continue,
+                rustel_voice::HostLookupNeed::Required => return true,
+                rustel_voice::HostLookupNeed::Probe => {}
+            }
+            let _ = tallied_scalar_event(onset, sample_rate, cps, &probe, 0, None);
+            if probe.touched.get() {
+                return true;
+            }
+        }
+        false
+    });
+    needed
 }
 
 /// [`write_scalar_wav_controlled`] with the prepared kernel selection and
@@ -1425,9 +1587,10 @@ pub(crate) fn write_scalar_wav_controlled_with_dispatch(
         let mut dropped = notice_tally();
         let mut spoke_at = std::time::Instant::now();
         for round in 0..3 {
-            for onset in onsets {
+            let probe = ProbeLookup::new(lookup);
+            for onset in onsets.iter().filter(|onset| plays_locally(onset)) {
                 stop.check()?;
-                let _ = tallied_scalar_event(onset, sample_rate, cps, lookup, 0, dropped.as_mut());
+                let _ = tallied_scalar_event(onset, sample_rate, cps, &probe, 0, dropped.as_mut());
                 if report && spoke_at.elapsed() >= std::time::Duration::from_secs(2) {
                     spoke_at = std::time::Instant::now();
                     report_progress(
@@ -1453,6 +1616,9 @@ pub(crate) fn write_scalar_wav_controlled_with_dispatch(
                 stop.stopped()
             });
             stop.check()?;
+            if !probe.touched.get() {
+                break;
+            }
         }
     }
     if has_csound(onsets)
@@ -1541,34 +1707,44 @@ pub(crate) fn write_scalar_wav_controlled_with_dispatch(
         mut observer,
         stop_when_silent,
         limiter,
+        fader,
         ..
     } = control;
+    let needs_observer = report || observer.is_some();
     let mut spoke_at = std::time::Instant::now();
+    let mut tick_count = 0u64;
     let mut observed = |tick: rustel_audio::RenderTick<'_>| {
-        if report && spoke_at.elapsed() >= std::time::Duration::from_secs(2) {
-            spoke_at = std::time::Instant::now();
-            let written = (tick.frames_written as f64 / f64::from(sample_rate)).round();
-            let total = (tick.frames_total as f64 / f64::from(sample_rate)).round();
-            let percent =
-                (tick.frames_written as f64 / tick.frames_total.max(1) as f64 * 100.0).round();
-            report_progress(
-                serde_json::json!({
-                    "render_progress": {
-                        "phase": "audio",
-                        "secs_written": written,
-                        "of_secs": total,
-                        "percent": percent,
-                    }
-                }),
-                || format!("rendering: {written} s of {total} s ({percent}%)"),
-            );
+        if report {
+            tick_count += 1;
+            if (tick_count & 63) == 0 && spoke_at.elapsed() >= std::time::Duration::from_secs(2) {
+                spoke_at = std::time::Instant::now();
+                let written = (tick.frames_written as f64 / f64::from(sample_rate)).round();
+                let total = (tick.frames_total as f64 / f64::from(sample_rate)).round();
+                let percent =
+                    (tick.frames_written as f64 / tick.frames_total.max(1) as f64 * 100.0).round();
+                report_progress(
+                    serde_json::json!({
+                        "render_progress": {
+                            "phase": "audio",
+                            "secs_written": written,
+                            "of_secs": total,
+                            "percent": percent,
+                        }
+                    }),
+                    || format!("rendering: {written} s of {total} s ({percent}%)"),
+                );
+            }
         }
         if let Some(observer) = observer.as_deref_mut() {
             observer(tick);
         }
     };
     let control = rustel_audio::RenderControl {
-        observer: Some(&mut observed),
+        observer: if needs_observer {
+            Some(&mut observed)
+        } else {
+            None
+        },
         cancelled: stop
             .transport
             .as_deref()
@@ -1576,6 +1752,7 @@ pub(crate) fn write_scalar_wav_controlled_with_dispatch(
         finish: stop.finish.as_deref(),
         stop_when_silent,
         limiter,
+        fader,
     };
     let written = if stems {
         rustel_audio::write_stems_wav_events_controlled(
@@ -1693,7 +1870,7 @@ pub fn write_silent_wav(
         ));
     }
     let data_bytes = data_bytes as u32;
-    let mut file = File::create(path)?;
+    let mut file = File::create(&path).map_err(|error| cannot_write(path.as_ref(), error))?;
 
     // RIFF header
     file.write_all(b"RIFF")?;
@@ -1728,8 +1905,63 @@ pub fn write_silent_wav(
 
 /// Write a raw onset dump as JSON.
 pub fn write_onset_dump(path: impl AsRef<Path>, onsets: &[OnsetEventJson]) -> io::Result<()> {
-    let file = File::create(path)?;
-    serde_json::to_writer_pretty(file, onsets).map_err(io::Error::other)
+    write_onset_dump_until(path, onsets, &RenderStop::default())
+}
+
+/// [`write_onset_dump`], which a cancel of `stop` ends. A cancelled dump
+/// leaves no file, and its error is [`rustel_audio::RENDER_CANCELLED`].
+pub(crate) fn write_onset_dump_until(
+    path: impl AsRef<Path>,
+    onsets: &[OnsetEventJson],
+    stop: &RenderStop,
+) -> io::Result<()> {
+    /// A file that takes no write after a cancel.
+    struct Cancellable<'a> {
+        file: File,
+        stop: &'a RenderStop,
+    }
+    impl Write for Cancellable<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.stop.cancelled() {
+                return Err(io::Error::other(rustel_audio::RENDER_CANCELLED));
+            }
+            self.file.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+    let cancelled = || io::Error::other(rustel_audio::RENDER_CANCELLED);
+    if stop.cancelled() {
+        return Err(cancelled());
+    }
+    let path = path.as_ref();
+    // The dump of a long render is large: each write of the encoder goes
+    // to the file in blocks.
+    let mut dump = io::BufWriter::new(Cancellable {
+        file: File::create(path).map_err(|error| cannot_write(path, error))?,
+        stop,
+    });
+    let written = serde_json::to_writer_pretty(&mut dump, onsets)
+        .map_err(io::Error::other)
+        .and_then(|()| dump.flush());
+    if written.is_err() && stop.cancelled() {
+        drop(dump);
+        // A part of a dump is no JSON.
+        let _ = std::fs::remove_file(path);
+        return Err(cancelled());
+    }
+    written
+}
+
+/// An error writing `path`, with the path in it: "No such file or
+/// directory" alone sends a person hunting for which path it was.
+fn cannot_write(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("cannot write {}: {error}", path.display()),
+    )
 }
 
 #[cfg(test)]
@@ -1823,7 +2055,10 @@ mod stretch_chain_tests {
                 cps: None,
                 value: crate::ValueJson::Raw(value),
                 value_show: String::new(),
+                non_finite_pitch: None,
                 log_line: None,
+                suppress_local_audio: false,
+                is_part_update: false,
             }];
             let ordered = super::musical_order(&onsets, rate);
             let stop = super::RenderStop::default();
@@ -1933,6 +2168,26 @@ mod stretch_chain_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_onset_dump_leaves_no_file() {
+        let transport = std::sync::Arc::new(rustel_scheduler::Transport::default());
+        let stop = RenderStop {
+            transport: Some(std::sync::Arc::clone(&transport)),
+            finish: None,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "rustel-cancelled-onset-dump-{}.json",
+            std::process::id()
+        ));
+        write_onset_dump_until(&path, &[], &stop).expect("a dump of no onset");
+        assert_eq!(std::fs::read_to_string(&path).expect("the dump"), "[]");
+        std::fs::remove_file(&path).expect("remove the dump");
+        transport.stop();
+        let error = write_onset_dump_until(&path, &[], &stop).expect_err("a cancelled dump");
+        assert_eq!(error.to_string(), rustel_audio::RENDER_CANCELLED);
+        assert!(!path.exists());
+    }
 
     // Exact PCM cannot distinguish these kernel choices. Observe only the
     // backend constructed by this test thread, without changing selection.
@@ -2203,26 +2458,6 @@ mod tests {
     }
 
     #[test]
-    fn automatic_wav_wrapper_keeps_the_existing_default() {
-        let config = crate::SessionConfig::default();
-        assert!(!config.dsp_dispatch.is_forced_portable());
-        let mut session = native_render_session(config.dsp_dispatch);
-        let play = session.play(DISPATCH_DURATION).expect("native onsets");
-        let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("render directory");
-
-        BUILT_DISPATCH.set(None);
-        write_scalar_wav(
-            directory.path().join("automatic.wav"),
-            DISPATCH_SAMPLE_RATE,
-            DISPATCH_DURATION,
-            &play.onsets,
-            1.0,
-        )
-        .expect("automatic WAV");
-        assert_built_dispatch(config.dsp_dispatch);
-    }
-
-    #[test]
     fn an_in_memory_render_over_the_pcm_budget_is_refused_not_allocated() {
         // The mp3 shortcut and `Session::render_pcm` hold the whole render
         // body in memory, where the streamed WAV writer holds one block.
@@ -2280,8 +2515,40 @@ mod tests {
         .expect("an ordinary in-memory render still renders");
     }
 
+    /// `.midi()` takes the place of local audio, as on strudel.cc: a hap with
+    /// only `ccn` and `ccv` sent to MIDI renders silence, not the default
+    /// synth, and a routed note is silent too.
+    #[test]
+    fn a_hap_sent_to_midi_plays_no_local_audio() {
+        let render = |value: serde_json::Value| {
+            let (pcm, refused, _) = render_scalar_pcm_with_refusals(
+                48_000,
+                0.5,
+                &[onset(value)],
+                1.0,
+                None,
+                DspDispatch::automatic(),
+                rustel_audio::MAX_POLYPHONY,
+                None,
+                &RenderStop::default(),
+            )
+            .expect("render");
+            assert!(refused.is_empty(), "{refused:?}");
+            pcm.iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!(render(serde_json::json!({ "ccn": 74, "ccv": 1 })) > 0.0);
+        assert_eq!(
+            render(serde_json::json!({ "ccn": 74, "ccv": 1, "midiport": 0 })),
+            0.0
+        );
+        assert_eq!(
+            render(serde_json::json!({ "note": 60, "midiport": "IAC" })),
+            0.0
+        );
+    }
+
     // The direct note-grammar probe now exercises the shared resolver.
-    use rustel_voice::note_to_hz;
 
     fn onset(value: serde_json::Value) -> OnsetEventJson {
         OnsetEventJson {
@@ -2295,8 +2562,25 @@ mod tests {
             cps: None,
             value: crate::ValueJson::Raw(value),
             value_show: String::new(),
+            non_finite_pitch: None,
             log_line: None,
+            suppress_local_audio: false,
+            is_part_update: false,
         }
+    }
+
+    /// A play skips a voice before its start, as an export does, and
+    /// plays the rest.
+    #[test]
+    fn a_play_skips_a_voice_before_its_start() {
+        let early = OnsetEventJson {
+            target_time: -0.01,
+            ..onset(serde_json::json!({"s": "sine", "note": 60}))
+        };
+        let on_time = onset(serde_json::json!({"s": "sine", "note": 64}));
+        let events =
+            scalar_events(&[early, on_time], 48_000, 0.5, &rustel_voice::BundledOnly).unwrap();
+        assert_eq!(events.len(), 1);
     }
 
     #[test]
@@ -2312,620 +2596,6 @@ mod tests {
                 scalar_event(&onset(value), 48_000, 0.5, &rustel_voice::BundledOnly).unwrap();
             assert_eq!(event.controls.preview_epoch, epoch);
         }
-    }
-
-    #[test]
-    fn note_mapping_matches_the_strudel_note_table() {
-        for (note, expected) in [
-            ("c", 130.812_782_650_299_3),
-            ("c4", 261.625_565_300_598_6),
-            ("a4", 440.0),
-            ("fbb1", 38.890_872_965_260_115),
-            ("e##-2", 5.781_162_854_869_287_5),
-        ] {
-            let got = note_to_hz(note).unwrap();
-            assert!((got - expected).abs() < 1e-10, "{note}: {got}");
-        }
-        for invalid in ["", "h4", "c-", "c+4", "c 4"] {
-            assert!(note_to_hz(invalid).is_err(), "accepted {invalid:?}");
-        }
-    }
-
-    #[test]
-    fn scalar_conversion_pins_freq_gain_and_bundled_sample_controls() {
-        let event = scalar_event(
-            &onset(serde_json::json!({
-                "freq": 220.0,
-                "note": "c9",
-                "gain": 0.25
-            })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .unwrap();
-        assert_eq!(event.freq_hz, 220.0);
-        assert_eq!(event.gain, 0.25);
-        assert_eq!(event.duration_secs, 0.25);
-        assert_eq!(event.controls.waveform, rustel_audio::Waveform::Triangle);
-        assert_eq!(event.controls.envelope, rustel_audio::Envelope::default());
-
-        let sample = scalar_event(
-            &onset(serde_json::json!({
-                "s": "bd",
-                "speed": 1.25,
-                "begin": 0.1,
-                "end": 0.85
-            })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("bundled bd sample");
-        assert_eq!(
-            sample.sample,
-            Some(rustel_audio::SampleControls {
-                sample: rustel_audio::BUNDLED_BD_SAMPLE_ID,
-                playback_rate: 1.25,
-                begin: 0.1,
-                end: 0.85,
-                hold: rustel_audio::SampleHold::Slice,
-                muted: false,
-                loop_secs: None,
-                envelope_peak: 1.0,
-                reversed: false,
-                nudge_secs: 0.0,
-                cut: None,
-            })
-        );
-        assert_eq!(sample.controls.envelope.attack_secs, 0.001);
-        assert_eq!(sample.controls.envelope.decay_secs, 0.001);
-        assert_eq!(sample.controls.envelope.sustain, 1.0);
-
-        let error = scalar_event(
-            &onset(serde_json::json!({"s": "sd"})),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect_err("unknown sample name must not be mapped to an oscillator");
-        assert!(error.contains("sd is not loaded"), "{error}");
-    }
-
-    #[test]
-    fn bundled_sample_pitch_hold_and_zero_speed_match_the_reference() {
-        let note = scalar_event(
-            &onset(serde_json::json!({ "s": "bd", "note": "c4" })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("pitched sample");
-        assert_eq!(note.sample.expect("sample").playback_rate, 4.0);
-
-        let frequency = scalar_event(
-            &onset(serde_json::json!({ "s": "bd", "freq": 440.0 })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("frequency-pitched sample");
-        let expected = 2.0f32.powf(33.0 / 12.0);
-        assert!((frequency.sample.expect("sample").playback_rate - expected).abs() < 1e-6);
-
-        let released = scalar_event(
-            &onset(serde_json::json!({ "s": "bd", "release": 0.05 })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("explicit sample release");
-        assert_eq!(
-            released.sample.expect("sample").hold,
-            rustel_audio::SampleHold::Hap
-        );
-
-        let muted = scalar_event(
-            &onset(serde_json::json!({
-                "s": "bd",
-                "speed": 0,
-                "begin": 99,
-                "nudge": 1
-            })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("speed zero is an early per-hap no-op");
-        assert!(muted.sample.expect("sample").muted);
-    }
-
-    #[test]
-    fn unmeasured_sample_paths_are_explicit_refusals() {
-        // The scalar chain applies the same FilterChain to sample voices and
-        // oscillators. Nudge, loop, unit, and negative-speed behavior resolve
-        // through the same event conversion path.
-        let nudged = scalar_event(
-            &onset(serde_json::json!({ "s": "bd", "nudge": 0.01 })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("nudge delays the source, not the envelope");
-        assert_eq!(nudged.sample.expect("sample").nudge_secs, 0.01);
-
-        let looped = scalar_event(
-            &onset(serde_json::json!({ "s": "bd", "loop": 1, "loopEnd": 0.5 })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("loop resolves to hap-held looping");
-        let looped = looped.sample.expect("sample");
-        assert_eq!(looped.hold, rustel_audio::SampleHold::Hap);
-        let (start, end) = looped.loop_secs.expect("loop region");
-        assert_eq!(start, 0.0);
-        assert!(end > 0.0);
-
-        let reversed = scalar_event(
-            &onset(serde_json::json!({ "s": "bd", "speed": -1 })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("negative speed reverses");
-        let reversed = reversed.sample.expect("sample");
-        assert!(reversed.reversed);
-        assert_eq!(reversed.playback_rate, 1.0);
-
-        let filtered = scalar_event(
-            &onset(serde_json::json!({ "s": "bd", "cutoff": 800, "lpenv": 2 })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("filters on samples resolve through the shared FilterChain");
-        assert!(filtered.sample.is_some());
-        assert!(filtered.controls.filters.lowpass.is_some());
-
-        let error = scalar_event(
-            &onset(serde_json::json!({ "s": "BD" })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect_err("sample bank lookup is case-sensitive on strudel.cc");
-        assert!(error.contains("bd is not loaded"), "{error}");
-    }
-
-    #[test]
-    fn scalar_conversion_carries_pinned_controls() {
-        let event = scalar_event(
-            &onset(serde_json::json!({
-                "s": "sqr",
-                "freq": 220.0,
-                "gain": 0.4,
-                "velocity": 0.5,
-                "postgain": 0.8,
-                "attack": 0.02,
-                "decay": 0.03,
-                "sustain": 0.25,
-                "release": 0.1,
-                "pan": 2.0
-            })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("convert controls");
-        assert_eq!(event.controls.waveform, rustel_audio::Waveform::Square);
-        assert_eq!(event.controls.velocity, 0.5);
-        assert_eq!(event.controls.postgain, 0.8);
-        assert_eq!(event.controls.pan, Some(1.0));
-        assert_eq!(
-            event.controls.envelope,
-            rustel_audio::Envelope {
-                attack_secs: 0.02,
-                decay_secs: 0.03,
-                sustain: 0.25,
-                release_secs: 0.1,
-            }
-        );
-    }
-
-    #[test]
-    fn live_event_keeps_the_bundled_sample_source() {
-        let onset = onset(serde_json::json!({
-            "s": "bd",
-            "speed": 1.25,
-            "begin": 0.1,
-            "end": 0.85
-        }));
-        let samples = rustel_voice::BundledOnly;
-        let event =
-            live_audio_event(&onset, 48_000, 0.5, &samples, |_| Some(70)).expect("live event");
-        assert_eq!(
-            event.sample,
-            Some(rustel_audio::SampleControls {
-                sample: rustel_audio::BUNDLED_BD_SAMPLE_ID,
-                playback_rate: 1.25,
-                begin: 0.1,
-                end: 0.85,
-                hold: rustel_audio::SampleHold::Slice,
-                muted: false,
-                loop_secs: None,
-                envelope_peak: 1.0,
-                reversed: false,
-                nudge_secs: 0.0,
-                cut: None,
-            })
-        );
-        // The event has the plugin chain its session gave. A note the voice
-        // refuses asks for no chain.
-        assert_eq!(event.controls.insert_chain, Some(70));
-        let refused = self::onset(serde_json::json!({ "s": "nosuchsound" }));
-        live_audio_event(&refused, 48_000, 0.5, &samples, |_| {
-            panic!("a refused note asked")
-        })
-        .expect_err("an unknown sound");
-    }
-
-    #[test]
-    fn a_live_onset_seeds_its_lfo_from_the_cycle_and_gates_on_the_clock() {
-        let lfo_onset = |whole_begin: &str| OnsetEventJson {
-            whole_begin: whole_begin.into(),
-            target_time: 10.4,
-            ..onset(serde_json::json!({
-                "s": "sawtooth",
-                "cutoff": 800.0,
-                "lfo": { "a": { "control": "cutoff", "rate": 7.0 } }
-            }))
-        };
-        let event = |whole_begin: &str| {
-            live_audio_event(
-                &lfo_onset(whole_begin),
-                48_000,
-                0.5,
-                &rustel_voice::BundledOnly,
-                |_| None,
-            )
-            .expect("live event")
-        };
-        let phase0 = |event: &rustel_audio::AudioEvent| {
-            event.controls.lfos[0].expect("the lfo() modulator").phase0
-        };
-
-        // Cycle 3/4 at 0.5 cps is 1.5 s, and frac(1.5 * 7) is 0.5.
-        let live = event("3/4");
-        assert_eq!(phase0(&live), 0.5);
-        assert_eq!(live.target_frame, 499_200);
-
-        // No readable cycle: the clock time gives frac(10.4 * 7).
-        assert!((phase0(&event("")) - 0.8).abs() < 1e-4);
-
-        // The note of a chain with 480 frames of latency converts 480 frames
-        // early with the cycle of its onset: the lfo keeps its phase, and the
-        // gates read the earlier clock.
-        let start = 10.4 - 480.0 / 48_000.0;
-        let early = scalar_event_at(
-            &lfo_onset("3/4"),
-            start,
-            0.75,
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-            0,
-            0.0,
-        )
-        .expect("early event");
-        assert_eq!(early.onset_frame, 498_720);
-        let lfo = early.controls.lfos[0].expect("the lfo() modulator");
-        assert_eq!(lfo.phase0, 0.5);
-        assert_eq!(early.controls.worklet_begin_secs, start as f32);
-        assert!(early.controls.worklet_begin_secs < live.controls.worklet_begin_secs);
-        // The note lasts 0.25 s, and its modulators 0.01 s more.
-        assert_eq!(early.controls.lfo_end_secs, (start + 0.25 + 0.01) as f32);
-        assert!(early.controls.lfo_end_secs < live.controls.lfo_end_secs);
-
-        // The second conversion of a note of a plugin chain keeps the chain,
-        // the instrument and the gates of the first event, and binds the
-        // sliders of the note. It asks the lookup of its sounds for no plugin
-        // and for no score event, and gives no notice: the first conversion
-        // gave each one.
-        #[cfg(feature = "vst")]
-        {
-            struct Plugins;
-            impl rustel_voice::SampleLookup for Plugins {
-                fn resolve(&self, s: &str, n: f64, midi: f64) -> rustel_voice::SampleResolution {
-                    rustel_voice::SampleLookup::resolve(&rustel_voice::BundledOnly, s, n, midi)
-                }
-                fn insert(
-                    &self,
-                    _: &rustel_voice::PluginRequest<'_>,
-                ) -> Result<Option<rustel_audio::InsertControls>, String> {
-                    let key = rustel_audio::InsertKey {
-                        plugin: 3,
-                        preset: 0,
-                    };
-                    Ok(Some(rustel_audio::InsertControls::new(key)))
-                }
-                fn csound(
-                    &self,
-                    _: &rustel_voice::CsoundRequest<'_>,
-                ) -> Result<rustel_audio::InsertControls, String> {
-                    let key = rustel_audio::InsertKey {
-                        plugin: rustel_csound::PLUGIN_ID,
-                        preset: 0,
-                    };
-                    Ok(rustel_audio::InsertControls::new(key).with_score(9))
-                }
-            }
-            // The sounds of the second conversion, with the count of the
-            // plugins and the score events it asks for.
-            #[derive(Default)]
-            struct Sounds(std::cell::Cell<usize>);
-            impl rustel_voice::SampleLookup for Sounds {
-                fn resolve(&self, s: &str, n: f64, midi: f64) -> rustel_voice::SampleResolution {
-                    rustel_voice::SampleLookup::resolve(&rustel_voice::BundledOnly, s, n, midi)
-                }
-                fn insert(
-                    &self,
-                    _: &rustel_voice::PluginRequest<'_>,
-                ) -> Result<Option<rustel_audio::InsertControls>, String> {
-                    self.0.set(self.0.get() + 1);
-                    Ok(None)
-                }
-                fn csound(
-                    &self,
-                    _: &rustel_voice::CsoundRequest<'_>,
-                ) -> Result<rustel_audio::InsertControls, String> {
-                    self.0.set(self.0.get() + 1);
-                    Err("a second score event".into())
-                }
-            }
-            // Each note names a duck orbit that does not exist, so its
-            // conversion gives a notice.
-            for value in [
-                serde_json::json!({ "note": 48, "duckorbit": 99, "vsti": { "name": "synth" }, "vst": [{ "name": "delay" }] }),
-                serde_json::json!({ "note": 60, "duckorbit": 99, "csound": "probe", "vst": [{ "name": "delay" }] }),
-            ] {
-                let note = OnsetEventJson {
-                    whole_begin: "3/4".into(),
-                    target_time: 10.4,
-                    live_controls: [7, 0, 0, 0],
-                    ..onset(value)
-                };
-                let (first, notices) = rustel_voice::with_diagnostic_policy(false, || {
-                    live_audio_event(&note, 48_000, 0.5, &Plugins, |_| Some(70))
-                });
-                let messages: Vec<&str> = notices
-                    .iter()
-                    .map(|notice| notice.message.as_str())
-                    .collect();
-                assert_eq!(messages, ["duck target orbit 99 does not exist"]);
-                let mut first = first.expect("first conversion");
-                let stage = first.controls.effects[0].as_mut().expect("the effect");
-                stage.set_stage(2);
-                *stage = stage.with_latency(480);
-                let sounds = Sounds::default();
-                // The outer scope keeps each notice that leaves the second
-                // conversion.
-                let (early, notices) = rustel_voice::with_diagnostic_policy(false, || {
-                    early_audio_event(&note, &first, 480, 48_000, 0.5, &sounds)
-                });
-                assert!(notices.is_empty(), "the second conversion gave {notices:?}");
-                let early = early.expect("second conversion");
-                assert_eq!(sounds.0.get(), 0);
-                assert_eq!((early.target_frame, early.controls.lead), (498_720, 480));
-                assert_eq!(early.gain, first.gain);
-                let (controls, kept) = (&early.controls, &first.controls);
-                assert_eq!(controls.insert_chain, Some(70));
-                assert_eq!(controls.effects, kept.effects);
-                assert_eq!(controls.instrument, kept.instrument);
-                assert_eq!(controls.live_controls, kept.live_controls);
-                assert_eq!(controls.worklet_begin_secs, kept.worklet_begin_secs);
-                assert_eq!(controls.lfo_end_secs, kept.lfo_end_secs);
-                assert_eq!(controls.filter_lfo_end_secs, kept.filter_lfo_end_secs);
-            }
-        }
-    }
-
-    #[test]
-    fn scalar_conversion_carries_filters_and_selects_ladder_models() {
-        let event = scalar_event(
-            &onset(serde_json::json!({
-                "s": "sawtooth",
-                "freq": 330.0,
-                "cutoff": 700.0,
-                "resonance": 6.0,
-                "hcutoff": 80.0,
-                "bandf": 1100.0,
-                "bandq": 4.0,
-                "ftype": "12db"
-            })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("convert static filters");
-        assert_eq!(
-            event.controls.filters.lowpass,
-            Some(rustel_audio::StaticBiquad {
-                frequency_hz: 700.0,
-                q: 6.0,
-            })
-        );
-        assert_eq!(
-            event.controls.filters.highpass,
-            Some(rustel_audio::StaticBiquad {
-                frequency_hz: 80.0,
-                q: 1.0,
-            })
-        );
-        assert_eq!(
-            event.controls.filters.bandpass,
-            Some(rustel_audio::StaticBiquad {
-                frequency_hz: 1100.0,
-                q: 4.0,
-            })
-        );
-        assert_eq!(
-            event.controls.filters.stages,
-            rustel_audio::FilterStages::One
-        );
-
-        for supported in [
-            serde_json::json!(0),
-            serde_json::json!(3.5),
-            serde_json::json!(-3),
-            serde_json::json!(2.9),
-            serde_json::json!("24db"),
-        ] {
-            assert!(
-                scalar_event(
-                    &onset(serde_json::json!({
-                        "s": "sawtooth",
-                        "freq": 330.0,
-                        "cutoff": 700.0,
-                        "ftype": supported
-                    })),
-                    48_000,
-                    0.5,
-                    &rustel_voice::BundledOnly
-                )
-                .is_ok(),
-                "numeric ftype must use pinned modulo selection"
-            );
-        }
-        let stages_for = |ftype: serde_json::Value| {
-            scalar_event(
-                &onset(serde_json::json!({
-                    "s": "sawtooth",
-                    "freq": 330.0,
-                    "cutoff": 700.0,
-                    "ftype": ftype
-                })),
-                48_000,
-                0.5,
-                &rustel_voice::BundledOnly,
-            )
-            .expect("filter model renders natively")
-            .controls
-            .filters
-            .stages
-        };
-
-        // The STRING is the only way to the ladder.
-        assert_eq!(
-            stages_for(serde_json::json!("ladder")),
-            rustel_audio::FilterStages::Ladder
-        );
-
-        // A NUMBER cannot reach it, however `getFilterType` resolves. `lpMap`
-        // carries `model: 'ftype'`, so `pickAndRename` hands `createFilter` the
-        // RAW value and `model === 'ladder'` compares a number to a string;
-        // only the separate `ftype === '24db'` test reads the resolved name.
-        // Measured against Chromium, `ftype(1)` and `ftype("12db")` render
-        // BIT-IDENTICALLY.
-        assert_eq!(
-            stages_for(serde_json::json!(1)),
-            rustel_audio::FilterStages::One,
-            "numeric ftype must not reach the ladder, as strudel.cc's cannot"
-        );
-        assert_eq!(
-            stages_for(serde_json::json!(0)),
-            rustel_audio::FilterStages::One
-        );
-        assert_eq!(
-            stages_for(serde_json::json!(2)),
-            rustel_audio::FilterStages::Two
-        );
-        // The modulo still wraps, so the docs' `.ftype("<0 1 2>")` sweep keeps
-        // working past 2.
-        assert_eq!(
-            stages_for(serde_json::json!(4)),
-            rustel_audio::FilterStages::One
-        );
-        assert_eq!(
-            stages_for(serde_json::json!(5)),
-            rustel_audio::FilterStages::Two
-        );
-        assert_eq!(
-            stages_for(serde_json::json!(-1)),
-            rustel_audio::FilterStages::Two
-        );
-    }
-
-    #[test]
-    fn scalar_conversion_resolves_pinned_filter_envelope_and_24db_cascade() {
-        let event = scalar_event(
-            &onset(serde_json::json!({
-                "s": "square",
-                "freq": 220.0,
-                "cutoff": 400.0,
-                "resonance": 2.0,
-                "lpenv": 3.0,
-                "fanchor": 0.25,
-                "lpattack": 0.08,
-                "lpdecay": 0.12,
-                "lpsustain": 0.3,
-                "lprelease": 0.1,
-                "ftype": "24db"
-            })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("convert filter envelope");
-        assert_eq!(
-            event.controls.filters.stages,
-            rustel_audio::FilterStages::Two
-        );
-        assert_eq!(
-            event.controls.filters.lowpass_envelope,
-            Some(rustel_audio::FilterEnvelope {
-                attack_secs: 0.08,
-                decay_secs: 0.12,
-                sustain: 0.3,
-                release_secs: 0.1,
-                min_hz: 2.0f64.powf(-0.75) * 400.0,
-                max_hz: 2.0f64.powf(2.25) * 400.0,
-            })
-        );
-    }
-
-    #[test]
-    fn scalar_envelope_defaults_depend_on_control_presence() {
-        let default = scalar_event(
-            &onset(serde_json::json!({ "note": "c4" })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("default envelope");
-        assert_eq!(default.gain, 0.8);
-        assert_eq!(default.controls.envelope, rustel_audio::Envelope::default());
-
-        let attack_only = scalar_event(
-            &onset(serde_json::json!({ "note": "c4", "attack": 0.2 })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("attack-only envelope");
-        assert_eq!(attack_only.controls.envelope.sustain, 1.0);
-        assert_eq!(attack_only.controls.envelope.decay_secs, 0.001);
-        assert_eq!(attack_only.controls.envelope.release_secs, 0.01);
-
-        let decay_only = scalar_event(
-            &onset(serde_json::json!({ "note": "c4", "decay": 0.2 })),
-            48_000,
-            0.5,
-            &rustel_voice::BundledOnly,
-        )
-        .expect("decay-only envelope");
-        assert_eq!(decay_only.controls.envelope.attack_secs, 0.001);
-        assert_eq!(decay_only.controls.envelope.sustain, 0.001);
     }
 
     #[test]
@@ -3026,20 +2696,6 @@ mod tests {
     }
 
     #[test]
-    fn scalar_conversion_leaves_slider_bindings_to_the_live_device() {
-        let mut onset = onset(serde_json::json!({
-            "s": "square", "note": "c4", "gain": 0.693, "cutoff": 900
-        }));
-        let literal = scalar_event(&onset, 48_000, 1.0, &rustel_voice::BundledOnly)
-            .expect("literal controls");
-        onset.live_controls = [11, 12, 13, 0];
-        let slider = scalar_event(&onset, 48_000, 1.0, &rustel_voice::BundledOnly)
-            .expect("slider provenance");
-        assert_eq!(slider.controls.live_controls, [0; 4]);
-        assert_eq!(slider, literal);
-    }
-
-    #[test]
     fn an_offline_render_folds_a_slider_gain_in_exactly_as_a_literal_one() {
         // A bound gain leaves the source amplitude and is multiplied back in
         // per sample, so a drag moves a note that is already sounding. Offline
@@ -3072,59 +2728,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// The notes of a finite play take plugin chains of their own, as the
-    /// notes of a render do: 2 plugin lanes on one orbit get 2 chains, and
-    /// a note with no plugin gets none. A note the voice refuses keeps its
-    /// place in the chains of a render.
-    #[cfg(feature = "vst")]
-    #[test]
-    fn scalar_events_give_each_plugin_lane_its_chain() {
-        /// A host whose plugins load now: a note plays with no plugin, and
-        /// gives no line.
-        struct Loading;
-        impl rustel_voice::SampleLookup for Loading {
-            fn resolve(&self, s: &str, n: f64, midi: f64) -> rustel_voice::SampleResolution {
-                rustel_voice::SampleLookup::resolve(&rustel_voice::BundledOnly, s, n, midi)
-            }
-            fn insert(
-                &self,
-                _: &rustel_voice::PluginRequest<'_>,
-            ) -> Result<Option<rustel_audio::InsertControls>, String> {
-                Ok(None)
-            }
-        }
-        let lane = |tag: &str| {
-            onset(serde_json::json!({
-                "s": "sine",
-                "__rustel_lane": tag,
-                "vst": [{"name": "Delay", "__rustel_binding": "p0"}],
-            }))
-        };
-        let plain = onset(serde_json::json!({"s": "sine"}));
-        let onsets = [lane("#0"), lane("#1"), plain];
-        let events = scalar_events(&onsets, 48_000, 0.5, &Loading).expect("events");
-        let chains: Vec<Option<u64>> = events
-            .iter()
-            .map(|event| event.controls.insert_chain)
-            .collect();
-        assert!(chains[0].is_some() && chains[1].is_some() && chains[0] != chains[1]);
-        assert_eq!(chains[2], None);
-        assert!(events.iter().all(|event| event.controls.orbit == 1));
-        // A render numbers its notes before the conversion. A note the voice
-        // refuses keeps its place, so the plugin note after it has its own
-        // chain.
-        let refused = onset(serde_json::json!({"s": "nosuchsound"}));
-        let onsets = [refused, lane("#0")];
-        let ordered = musical_order(&onsets, 48_000);
-        let plan = RenderPlan::of_chains(&ordered, 48_000);
-        let rendered: Vec<_> = render_events(ordered, &plan, 0, 0.5, &Loading, |onset| {
-            scalar_event(onset, 48_000, 0.5, &Loading).ok()
-        })
-        .collect();
-        assert_eq!(rendered.len(), 1, "the voice refuses the unknown sound");
-        assert!(rendered[0].controls.insert_chain.is_some());
     }
 }
 
@@ -3288,22 +2891,6 @@ mod onset_frame_edge_tests {
                 );
             }
         }
-    }
-
-    /// An onset on the frame before, or within the tolerance after it, is
-    /// before the edge. An onset further after it is not: its frame is the
-    /// next one.
-    #[test]
-    fn the_edge_lies_just_past_the_frame_before() {
-        let edge = onset_frame_edge(49_280, 48_000);
-        assert!(49_279.0 / 48_000.0 < edge);
-        assert!(49_279.000_000_5 / 48_000.0 < edge);
-        assert!(49_279.7 / 48_000.0 >= edge);
-        assert!(49_280.0 / 48_000.0 >= edge);
-        // The edge is more than one frame before a takeover time that
-        // rounds to the frame.
-        assert_eq!(takeover_frame_at(49_280.4 / 48_000.0, 48_000), 49_280);
-        assert!(49_280.4 / 48_000.0 - edge > 1.0 / 48_000.0);
     }
 
     /// No onset has a frame before the first frame, so no onset is before

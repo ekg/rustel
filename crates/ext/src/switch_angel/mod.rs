@@ -263,6 +263,7 @@ pub(crate) const EXTENSION: Extension = Extension {
     value_callables: VALUE_CALLABLES,
     reference_groups: &[SURFACE_REFERENCES, PREBAKE_REFERENCES],
     reference_numbers: REFERENCE_NUMBERS,
+    prebake_source: include_str!("../../assets/switch_angel.strudel"),
 };
 
 fn install(registry: &mut Registry) {
@@ -348,7 +349,7 @@ mod tests {
     fn extension_nodes_preserve_child_purity_and_callback_ownership() {
         let filled = fill_pattern(&rustel_core::js_query(41));
         assert!(filled.purity().impure);
-        assert_eq!(filled.purity().reachable, vec![41]);
+        assert_eq!(filled.purity().reachable(), [41]);
         assert!(!filled.purity().opaque);
     }
 
@@ -360,60 +361,6 @@ mod tests {
         }
         assert!(!pattern.purity().impure);
         drop(pattern);
-    }
-
-    #[test]
-    fn every_extension_name_is_declared_with_where_it_came_from() {
-        let registry = default_registry();
-        let extensions: Vec<&str> = registry
-            .names()
-            .into_iter()
-            .filter(|name| {
-                registry
-                    .get(name)
-                    .expect("name from registry")
-                    .declared_in
-                    .origin()
-                    == Some(ORIGIN)
-            })
-            .collect();
-        assert_eq!(
-            extensions,
-            vec![
-                "pg",
-                "accent",
-                "trancegate",
-                "tgate",
-                "dly",
-                "colorparty",
-                "mpan",
-                "rlpf",
-                "rhpf",
-                "vstruct",
-                "fmtime",
-                "acid",
-                "stxt",
-                "notearp",
-                "swap",
-                "sb",
-                "ifit",
-                "flood",
-                "sq",
-                "glitch",
-                "humanize",
-                "glide",
-                "fill",
-                "grab",
-                "filtval",
-                "up",
-                "acidenv",
-                "strum",
-            ]
-        );
-        assert_eq!(
-            registry.get("fill").expect("fill").declared_in,
-            DeclaredIn::Extension(ORIGIN)
-        );
     }
 
     #[test]

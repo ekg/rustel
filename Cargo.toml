@@ -7,6 +7,7 @@ members = [
     "crates/core",
     "crates/ext",
     "crates/mini",
+    "crates/score",
     "crates/transpiler",
     "crates/jsruntime",
     "crates/scheduler",
@@ -19,12 +20,14 @@ members = [
     "crates/serial",
     "crates/midi",
     "crates/osc",
+    "crates/mqtt",
     "crates/vst3",
     "crates/csound",
     "crates/vst3-fixture",
     "crates/kabel",
     "crates/pod-llm",
     "crates/studio-e2e",
+    "crates/bench",
     "xtask",
 ]
 
@@ -40,6 +43,7 @@ default-members = [
     "crates/core",
     "crates/ext",
     "crates/mini",
+    "crates/score",
     "crates/transpiler",
     "crates/jsruntime",
     "crates/scheduler",
@@ -52,10 +56,11 @@ default-members = [
     "crates/serial",
     "crates/midi",
     "crates/osc",
+    "crates/mqtt",
 ]
 
 [workspace.package]
-version = "0.1.7"
+version = "0.1.13"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 # The toolchain rust-toolchain.toml pins, the only one tested.

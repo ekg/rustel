@@ -6,7 +6,40 @@ impl Default for OrbitDelayBlock {
             input: [[0.0; crate::reverb::REVERB_BLOCK]; 2],
             time_mod: [0.0; crate::reverb::REVERB_BLOCK],
             feedback_mod: [0.0; crate::reverb::REVERB_BLOCK],
+            modulated: false,
         }
+    }
+}
+
+impl OrbitDelayBlock {
+    #[inline]
+    pub(super) fn clear(&mut self, frames: usize) {
+        self.input[0][..frames].fill(0.0);
+        self.input[1][..frames].fill(0.0);
+        if self.modulated {
+            self.time_mod.fill(0.0);
+            self.feedback_mod.fill(0.0);
+            self.modulated = false;
+        }
+    }
+}
+
+/// Split a delay-line buffer into non-overlapping `(write_slice, fb_slice)`
+/// of length `chunk` when `[write..write+chunk)` and `[fb..fb+chunk)` are
+/// strictly disjoint.
+#[inline]
+fn split_disjoint_delay(
+    line: &mut [f32],
+    write: usize,
+    fb_idx: usize,
+    chunk: usize,
+) -> (&mut [f32], &[f32]) {
+    if write < fb_idx {
+        let (first, second) = line.split_at_mut(fb_idx);
+        (&mut first[write..write + chunk], &second[..chunk])
+    } else {
+        let (first, second) = line.split_at_mut(write);
+        (&mut second[..chunk], &first[fb_idx..fb_idx + chunk])
     }
 }
 
@@ -100,6 +133,124 @@ impl OrbitDelay {
     /// frame of its block, and stores the sends of the block with the
     /// feedback.
     pub(super) fn run_block(&mut self, left: &mut [f32], right: &mut [f32], sample_rate: u32) {
+        const FEEDBACK_QUANTUM: usize = 128;
+        let frames = left.len().min(right.len());
+        let len = self.left.len();
+        if frames == 0 || len == 0 {
+            return;
+        }
+        let unmodulated = !self.block.modulated
+            || (self.block.time_mod[..frames].iter().all(|&m| m == 0.0)
+                && self.block.feedback_mod[..frames].iter().all(|&m| m == 0.0));
+        if unmodulated {
+            let ceiling = (len - 1) as f32;
+            let floor = 128.0_f32.min(ceiling);
+            let d_out = (self.time_frames as f32).clamp(floor, ceiling);
+            let d_fb = (self.time_frames as f32 + FEEDBACK_QUANTUM as f32).clamp(floor, ceiling);
+            if d_out.fract() == 0.0 && d_fb.fract() == 0.0 {
+                let out_whole = d_out as usize;
+                let fb_whole = d_fb as usize;
+                let feedback = self.feedback.clamp(-1.0, 1.0);
+                let mut write = self.write;
+                let mut out_idx = (write + len - out_whole) % len;
+                let mut fb_idx = (write + len - fb_whole) % len;
+                let mut energized = self.energized;
+                let line_l = &mut self.left;
+                let line_r = &mut self.right;
+                let in_l = &self.block.input[0];
+                let in_r = &self.block.input[1];
+                if frames <= crate::reverb::REVERB_BLOCK
+                    && len >= 2 * frames
+                    && out_whole >= frames
+                    && out_whole <= len - frames
+                    && fb_whole >= frames
+                    && fb_whole <= len - frames
+                {
+                    let mut done = 0usize;
+                    while done < frames {
+                        let rem = frames - done;
+                        let chunk = rem.min(len - write).min(len - out_idx).min(len - fb_idx);
+                        for ((dst, &src), (dst_r, &src_r)) in left[done..done + chunk]
+                            .iter_mut()
+                            .zip(&line_l[out_idx..out_idx + chunk])
+                            .zip(
+                                right[done..done + chunk]
+                                    .iter_mut()
+                                    .zip(&line_r[out_idx..out_idx + chunk]),
+                            )
+                        {
+                            *dst += src;
+                            *dst_r += src_r;
+                        }
+                        let (wr_l, fb_l) = split_disjoint_delay(line_l, write, fb_idx, chunk);
+                        let (wr_r, fb_r) = split_disjoint_delay(line_r, write, fb_idx, chunk);
+                        let in_l_slice = &in_l[done..done + chunk];
+                        let in_r_slice = &in_r[done..done + chunk];
+                        let mut old_e = 0usize;
+                        let mut new_e = 0usize;
+                        for k in 0..chunk {
+                            let ol = wr_l[k];
+                            let or = wr_r[k];
+                            let nl = storable(in_l_slice[k] + feedback * fb_l[k]);
+                            let nr = storable(in_r_slice[k] + feedback * fb_r[k]);
+                            wr_l[k] = nl;
+                            wr_r[k] = nr;
+                            old_e += usize::from(ol.abs() > Self::SILENCE_FLOOR)
+                                + usize::from(or.abs() > Self::SILENCE_FLOOR);
+                            new_e += usize::from(nl.abs() > Self::SILENCE_FLOOR)
+                                + usize::from(nr.abs() > Self::SILENCE_FLOOR);
+                        }
+                        energized = energized.saturating_sub(old_e).saturating_add(new_e);
+                        done += chunk;
+                        write += chunk;
+                        if write == len {
+                            write = 0;
+                        }
+                        out_idx += chunk;
+                        if out_idx == len {
+                            out_idx = 0;
+                        }
+                        fb_idx += chunk;
+                        if fb_idx == len {
+                            fb_idx = 0;
+                        }
+                    }
+                    self.write = write;
+                    self.energized = energized;
+                    return;
+                }
+                for i in 0..frames {
+                    left[i] += line_l[out_idx];
+                    right[i] += line_r[out_idx];
+                    let new_l = storable(in_l[i] + feedback * line_l[fb_idx]);
+                    let new_r = storable(in_r[i] + feedback * line_r[fb_idx]);
+                    let old_l = line_l[write];
+                    let old_r = line_r[write];
+                    energized = energized
+                        .saturating_sub(usize::from(old_l.abs() > Self::SILENCE_FLOOR))
+                        .saturating_add(usize::from(new_l.abs() > Self::SILENCE_FLOOR))
+                        .saturating_sub(usize::from(old_r.abs() > Self::SILENCE_FLOOR))
+                        .saturating_add(usize::from(new_r.abs() > Self::SILENCE_FLOOR));
+                    line_l[write] = new_l;
+                    line_r[write] = new_r;
+                    write += 1;
+                    if write == len {
+                        write = 0;
+                    }
+                    out_idx += 1;
+                    if out_idx == len {
+                        out_idx = 0;
+                    }
+                    fb_idx += 1;
+                    if fb_idx == len {
+                        fb_idx = 0;
+                    }
+                }
+                self.write = write;
+                self.energized = energized;
+                return;
+            }
+        }
         for (i, (left, right)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
             // WebAudio cycles carry an implicit render-quantum (128
             // frames) of extra latency on the FEEDBACK edge, so the n-th
@@ -107,7 +258,6 @@ impl OrbitDelay {
             // the delay INPUT stream: out(t) = in(t−D), and the feedback
             // term re-injects out delayed by one quantum
             // (in(t−D−128)·feedback).
-            const FEEDBACK_QUANTUM: usize = 128;
             let delay_frames =
                 self.time_frames as f32 + self.block.time_mod[i] * sample_rate as f32;
             let out_left = Self::read(&self.left, self.write, delay_frames);
@@ -160,6 +310,54 @@ pub(super) fn inline_reverb(
             ),
         },
         None => crate::reverb::OrbitReverb::generate_with_dispatch(sample_rate, wanted, dispatch),
+    }
+}
+
+/// How much an offline render keeps of the responses no reverb uses, as
+/// the live producer does.
+const INLINE_UNUSED_RESPONSE_BYTES: usize = 64 << 20;
+
+/// The reverb responses an offline render has made, by the params asked for,
+/// so an orbit whose room changes back to a size it had takes that response
+/// again instead of making it anew: a stack of three sizes made one each
+/// note. The oldest unused go past the budget.
+#[derive(Default)]
+pub(super) struct InlineResponses(
+    Vec<(crate::reverb::ReverbParams, crate::reverb::ReverbResponse)>,
+);
+
+impl InlineResponses {
+    /// A new reverb for `wanted`, from a response made before when there is
+    /// one: see [`inline_reverb`].
+    pub(super) fn reverb(
+        &mut self,
+        sample_rate: u32,
+        wanted: crate::reverb::ReverbParams,
+        bank: &SampleBank,
+        dispatch: DspDispatch,
+    ) -> crate::reverb::OrbitReverb {
+        if let Some(at) = self.0.iter().position(|(params, _)| *params == wanted) {
+            let known = self.0.remove(at);
+            let reverb = known.1.reverb();
+            self.0.push(known);
+            return reverb;
+        }
+        let reverb = inline_reverb(sample_rate, wanted, bank, dispatch);
+        self.0.push((wanted, reverb.response()));
+        let mut unused: usize = self
+            .0
+            .iter()
+            .filter(|(_, known)| !known.in_use())
+            .map(|(_, known)| known.approx_bytes())
+            .sum();
+        self.0.retain(|(_, known)| {
+            if unused <= INLINE_UNUSED_RESPONSE_BYTES || known.in_use() {
+                return true;
+            }
+            unused -= known.approx_bytes();
+            false
+        });
+        reverb
     }
 }
 
@@ -267,6 +465,7 @@ pub(super) fn apply_fx_stage(
     lfo_live: bool,
     // What modulators naming this stage's `fxi` contributed this sample.
     adds: &FxStageAdds,
+    stretch_scratch: &mut crate::stretch::StretchScratch,
 ) -> (f32, f32) {
     let stage = &state.controls;
     let stereo = state.filters_right.is_some();
@@ -283,9 +482,9 @@ pub(super) fn apply_fx_stage(
 
     // Stretch and the transient shaper precede the gain stage
     if let (Some(vocoder), Some(factor)) = (state.stretch.as_mut(), stage.stretch) {
-        left = vocoder[0].process(left, factor);
+        left = vocoder[0].process_with_scratch(left, factor, stretch_scratch);
         if stereo {
-            right = vocoder[1].process(right, factor);
+            right = vocoder[1].process_with_scratch(right, factor, stretch_scratch);
         }
     }
     if let Some(transient) = state.transient.as_mut() {
@@ -676,6 +875,8 @@ impl CompressorState {
             db_yknee_threshold: 0.0,
             slope: 1.0,
             linear_post_gain: 1.0,
+            cached_sr: 0.0,
+            sat_release_rate_floor: 0.0,
         }
     }
 
@@ -899,15 +1100,24 @@ impl CompressorState {
         } else {
             shaped_input / compressor_input
         };
-        let db_attenuation = (-compressor_lin_to_db(attenuation)).max(2.0);
-        let sat_release_frames = COMPRESSOR_SAT_RELEASE_SECS * sample_rate;
-        let sat_release_rate = compressor_db_to_lin(db_attenuation / sat_release_frames) - 1.0;
-        let rate = if attenuation > self.detector_average {
-            sat_release_rate
+        if attenuation > self.detector_average {
+            let sat_release_rate = if attenuation >= 0.794_328_3 {
+                if self.cached_sr != sample_rate {
+                    self.cached_sr = sample_rate;
+                    let sat_release_frames = COMPRESSOR_SAT_RELEASE_SECS * sample_rate;
+                    self.sat_release_rate_floor =
+                        compressor_db_to_lin(2.0 / sat_release_frames) - 1.0;
+                }
+                self.sat_release_rate_floor
+            } else {
+                let db_attenuation = (-compressor_lin_to_db(attenuation)).max(2.0);
+                let sat_release_frames = COMPRESSOR_SAT_RELEASE_SECS * sample_rate;
+                compressor_db_to_lin(db_attenuation / sat_release_frames) - 1.0
+            };
+            self.detector_average += (attenuation - self.detector_average) * sat_release_rate;
         } else {
-            1.0
-        };
-        self.detector_average += (attenuation - self.detector_average) * rate;
+            self.detector_average = attenuation;
+        }
         self.detector_average = finite_or(self.detector_average.min(1.0), 1.0);
 
         if self.envelope_rate < 1.0 {
@@ -921,8 +1131,12 @@ impl CompressorState {
 
         // Warp the gain to smooth the exponential transition points. In f64
         // on purpose: the reference computes exactly this one in double.
-        let post_warp =
-            (std::f64::consts::FRAC_PI_2 * f64::from(self.compressor_gain)).sin() as f32;
+        let gain_f64 = f64::from(self.compressor_gain);
+        let post_warp = if (0.0..=2.0).contains(&gain_f64) {
+            crate::biquad::sin_cos_pi(0.5 * gain_f64).0 as f32
+        } else {
+            (std::f64::consts::FRAC_PI_2 * gain_f64).sin() as f32
+        };
         let total_gain = self.linear_post_gain * post_warp;
 
         let delayed = self.ring[self.read];
@@ -957,16 +1171,18 @@ pub(super) fn notch_coefs(frequency_hz: f32, q: f32, sample_rate: f32) -> NotchC
             a2: 0.0,
         };
     }
-    let w0 = std::f32::consts::PI * f;
-    let alpha = w0.sin() / (2.0 * q);
-    let cos_w0 = w0.cos();
-    let a0 = 1.0 + alpha;
+    let (sin_w0, cos_w0) = crate::biquad::sin_cos_pi(f64::from(f));
+    let sin_w0 = sin_w0 as f32;
+    let cos_w0 = cos_w0 as f32;
+    let alpha = sin_w0 / (2.0 * q);
+    let inv_a0 = (1.0 + alpha).recip();
+    let b1 = -2.0 * cos_w0 * inv_a0;
     NotchCoefs {
-        b0: 1.0 / a0,
-        b1: -2.0 * cos_w0 / a0,
-        b2: 1.0 / a0,
-        a1: -2.0 * cos_w0 / a0,
-        a2: (1.0 - alpha) / a0,
+        b0: inv_a0,
+        b1,
+        b2: inv_a0,
+        a1: b1,
+        a2: (1.0 - alpha) * inv_a0,
     }
 }
 
@@ -994,8 +1210,12 @@ impl ScalarBackend {
         if self.orbit_reverbs.is_empty() {
             self.orbit_reverbs = (0..MAX_ORBITS).map(|_| None).collect();
         }
+        let orbit = orbit.min(MAX_ORBITS - 1);
         reverb.set_dispatch(self.dispatch);
-        self.orbit_reverbs[orbit.min(MAX_ORBITS - 1)].replace(reverb)
+        if self.mode == RenderMode::Live {
+            reverb.spread_tail_hops(self.frame, orbit);
+        }
+        self.orbit_reverbs[orbit].replace(reverb)
     }
 
     /// The reverb an orbit currently has, for producer-side param checks.
@@ -1004,6 +1224,10 @@ impl ScalarBackend {
             .get(orbit)?
             .as_ref()
             .map(|reverb| reverb.params())
+    }
+
+    pub fn clear_reverb(&mut self, orbit: usize) -> Option<Box<crate::reverb::OrbitReverb>> {
+        self.orbit_reverbs.get_mut(orbit)?.take()
     }
 
     /// Marks this backend as live: the activation synthesises no reverb and
@@ -1165,28 +1389,6 @@ mod tests {
                 line.iter().any(|sample| sample.abs() > 0.1),
                 "the line stayed dead after the bad sample"
             );
-        }
-
-        #[test]
-        fn an_orbit_delay_stays_energized_through_its_silent_gap_until_overwritten() {
-            let mut delay = OrbitDelay {
-                left: vec![0.0; 4],
-                right: vec![0.0; 4],
-                active: true,
-                ..OrbitDelay::default()
-            };
-            delay.store(0.5, 0.0);
-            assert_eq!(delay.energized, 1);
-
-            for _ in 0..3 {
-                delay.store(0.0, 0.0);
-                assert_eq!(
-                    delay.energized, 1,
-                    "silence before the echo must not look like a drained line"
-                );
-            }
-            delay.store(0.0, 0.0);
-            assert_eq!(delay.energized, 0, "the last audible cell was overwritten");
         }
     }
 

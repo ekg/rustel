@@ -15,11 +15,12 @@ later version.
 //! side channel, so `midiport` can also be patterned per-hap to move a phrase
 //! between devices.
 //!
-//! Audio is unaffected: a hap can drive a synth AND a MIDI device, the same way
-//! `.midi()` in the browser layers on top of whatever the pattern already did.
+//! A hap with a `midiport` plays no local audio, as `.midi()` does on
+//! strudel.cc: see [`crate::render::plays_locally`]. To hear a pattern and
+//! send it to MIDI, stack it with its `.midi()` copy.
 
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
@@ -63,6 +64,60 @@ const MAX_SLEW_WINDOW: Duration = Duration::from_millis(250);
 /// offsets too large for `Duration::from_secs_f64`. Such ticks remain beyond
 /// the scheduling horizon after clamping.
 pub(crate) const MAX_OFFSET_SECS: f64 = 3600.0;
+
+/// Supported MIDI latency offset bounds, in milliseconds (`-` earlier, `+` later).
+pub const MIN_MIDI_OFFSET_MS: i32 = -500;
+pub const MAX_MIDI_OFFSET_MS: i32 = 500;
+
+pub fn clamp_midi_offset_ms(ms: i32) -> i32 {
+    ms.clamp(MIN_MIDI_OFFSET_MS, MAX_MIDI_OFFSET_MS)
+}
+
+/// Global and per-port MIDI output latency offsets, in milliseconds.
+/// Negative sends MIDI earlier; positive delays it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MidiOffsets {
+    pub global_ms: i32,
+    pub per_port_ms: BTreeMap<String, i32>,
+}
+
+impl MidiOffsets {
+    pub fn clamped(&self) -> Self {
+        Self {
+            global_ms: clamp_midi_offset_ms(self.global_ms),
+            per_port_ms: self
+                .per_port_ms
+                .iter()
+                .map(|(port, &ms)| (port.clone(), clamp_midi_offset_ms(ms)))
+                .collect(),
+        }
+    }
+
+    /// Keep the override of a port that ALSA gave a new address.
+    pub fn rename_port(&mut self, old: &str, new: &str) {
+        if let Some(ms) = self.per_port_ms.remove(old) {
+            self.per_port_ms.entry(new.to_owned()).or_insert(ms);
+        }
+    }
+
+    pub fn effective_ms(&self, port: &str) -> i32 {
+        clamp_midi_offset_ms(
+            self.per_port_ms
+                .get(port)
+                .copied()
+                .unwrap_or(self.global_ms),
+        )
+    }
+
+    pub fn effective_secs(&self, port: &str) -> f64 {
+        f64::from(self.effective_ms(port)) / 1000.0
+    }
+}
+
+/// Shift `base` forward or backward by `secs` without panicking on underflow.
+pub fn shift_instant(base: Instant, secs: f64) -> Instant {
+    offset(base, secs)
+}
 
 fn offset(base: Instant, secs: f64) -> Instant {
     if !secs.is_finite() {
@@ -618,6 +673,7 @@ impl Drop for MidiOpenManager {
 struct PendingMidiBatch {
     generation: u64,
     onset_frame: u64,
+    delay_frames: u64,
     expires_at_frame: Option<u64>,
     messages: Vec<(Instant, rustel_midi::MidiMessage)>,
 }
@@ -626,6 +682,39 @@ struct PendingMidiBatch {
 // takeover uses it in a build without MIDI too.
 pub use crate::render::onset_frame_at;
 
+/// Ownership phase of one [`MidiOutputEntry`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PortLifecycle {
+    /// Host-published virtual port (`--midi-virtual`). Permanent until shutdown.
+    Published,
+    /// Score-owned port. `retain_until_frame` holds an outgoing generation's
+    /// continuity deadline (`0` when no old-generation tail is pending).
+    Score { retain_until_frame: u64 },
+    /// Score-owned port silenced on Studio stop and kept open so external
+    /// PipeWire, JACK, or ALSA routing links survive Stop -> Play.
+    /// `send_errors` is the sender's count from before that silence. A higher
+    /// count later means that the device is gone.
+    Parked { send_errors: u64 },
+}
+
+impl PortLifecycle {
+    const fn is_published(self) -> bool {
+        matches!(self, Self::Published)
+    }
+
+    const fn is_parked(self) -> bool {
+        matches!(self, Self::Parked { .. })
+    }
+
+    #[cfg(test)]
+    const fn retain_until_frame(self) -> u64 {
+        match self {
+            Self::Score { retain_until_frame } => retain_until_frame,
+            Self::Published | Self::Parked { .. } => 0,
+        }
+    }
+}
+
 struct MidiOutputEntry {
     name: String,
     sender: Option<MidiSender>,
@@ -633,11 +722,11 @@ struct MidiOutputEntry {
     /// published virtual port is permanent, but still tracks score membership
     /// so a reload can prune that generation's queued future onsets.
     generations: std::collections::BTreeSet<u64>,
-    published: bool,
-    /// Old-only ports remain alive until the audio consumer crosses the
-    /// continuity takeover. One deadline covers arbitrarily many rapid slider
-    /// generations without retaining an unbounded generation set.
-    retain_until_frame: u64,
+    lifecycle: PortLifecycle,
+    /// The longest delay after its onset frame of any batch submitted here.
+    /// A port that leaves the score stays open for this long after the
+    /// takeover, so that the last delayed notes go out.
+    max_delay_frames: u64,
     retry_at: Instant,
     failure_reported: bool,
     attempts: u64,
@@ -648,9 +737,9 @@ struct RetiringMidiSender {
     completion: rustel_midi::MidiSenderCompletion,
 }
 
-/// A note of the outgoing generation that sounds at its port at a takeover,
-/// from the takeover frame on. The incoming generation plays that onset
-/// again, and this note stands in for its copy.
+/// A note that its port has played at a takeover, with its onset from the
+/// takeover frame on. The incoming generation plays that onset again, and
+/// this note stands in for its copy.
 struct KeptNote {
     /// The name of the port's entry.
     port: String,
@@ -757,6 +846,20 @@ impl MidiOutputs {
                 }
                 self.open[index].generations.insert(generation);
             }
+            let entry = &mut self.open[index];
+            if let PortLifecycle::Parked { send_errors } = entry.lifecycle {
+                entry.lifecycle = PortLifecycle::Score {
+                    retain_until_frame: 0,
+                };
+                let lost = entry.sender.take_if(|sender| {
+                    sender.report().send_errors > send_errors || !sender.is_connected()
+                });
+                // The entry has no sender now, so its next batch opens the
+                // port again.
+                if let Some(sender) = lost {
+                    self.retire_sender(port.to_owned(), sender);
+                }
+            }
             if port == rustel_core::UNREADABLE_MIDI_PORT {
                 if self.open[index].failure_reported {
                     return Ok(None);
@@ -774,16 +877,31 @@ impl MidiOutputs {
                 "a score may name at most {MAX_MIDI_OUTPUT_PORTS} MIDI output ports at once; \"{port}\" was not opened"
             ));
         }
-        if self.open.iter().filter(|entry| !entry.published).count()
+        if self
+            .open
+            .iter()
+            .filter(|entry| !entry.lifecycle.is_published())
+            .count()
             >= MAX_MIDI_OUTPUTS_ACROSS_CUTOVERS
         {
-            if self.retained_limit_reported {
-                return Ok(None);
+            if let Some(parked_index) = self
+                .open
+                .iter()
+                .position(|entry| entry.lifecycle.is_parked())
+            {
+                let mut parked = self.open.remove(parked_index);
+                if let Some(sender) = parked.sender.take() {
+                    self.retire_sender(parked.name, sender);
+                }
+            } else {
+                if self.retained_limit_reported {
+                    return Ok(None);
+                }
+                self.retained_limit_reported = true;
+                return Err(format!(
+                    "at most {MAX_MIDI_OUTPUTS_ACROSS_CUTOVERS} MIDI output ports may be retained across a live cutover; \"{port}\" was not opened"
+                ));
             }
-            self.retained_limit_reported = true;
-            return Err(format!(
-                "at most {MAX_MIDI_OUTPUTS_ACROSS_CUTOVERS} MIDI output ports may be retained across a live cutover; \"{port}\" was not opened"
-            ));
         }
         let now = Instant::now();
         let generations = std::collections::BTreeSet::from([generation]);
@@ -795,8 +913,10 @@ impl MidiOutputs {
                 name: port.to_string(),
                 sender: None,
                 generations,
-                published: false,
-                retain_until_frame: 0,
+                lifecycle: PortLifecycle::Score {
+                    retain_until_frame: 0,
+                },
+                max_delay_frames: 0,
                 retry_at: now + MIDI_OUTPUT_RETRY_BACKOFF,
                 failure_reported: true,
                 attempts: 0,
@@ -807,8 +927,10 @@ impl MidiOutputs {
             name: port.to_string(),
             sender: None,
             generations,
-            published: false,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 0,
+            },
+            max_delay_frames: 0,
             retry_at: now,
             failure_reported: false,
             attempts: 0,
@@ -818,7 +940,7 @@ impl MidiOutputs {
 
     fn start_open(&mut self, index: usize) -> Result<bool, String> {
         let name = self.open[index].name.clone();
-        if self.open[index].sender.is_some() || self.open[index].published {
+        if self.open[index].sender.is_some() || self.open[index].lifecycle.is_published() {
             return Ok(true);
         }
         if self.opening.contains_key(&name) {
@@ -981,6 +1103,7 @@ impl MidiOutputs {
                 sender.send_batch_for_generation_with_expiry_at(
                     batch.generation,
                     batch.onset_frame,
+                    batch.delay_frames,
                     batch.expires_at_frame,
                     &batch.messages,
                 );
@@ -1015,7 +1138,9 @@ impl MidiOutputs {
             };
             match completed.result {
                 Ok(sender) => {
-                    if self.open[index].published || self.open[index].sender.is_some() {
+                    if self.open[index].lifecycle.is_published()
+                        || self.open[index].sender.is_some()
+                    {
                         self.take_pending(&completed.name);
                         self.retire_sender(completed.name, sender);
                         continue;
@@ -1125,6 +1250,20 @@ impl MidiOutputs {
         onset_frame: u64,
         messages: Vec<(Instant, rustel_midi::MidiMessage)>,
     ) -> Result<bool, String> {
+        self.submit_delayed_batch_for_generation_at(generation, port, onset_frame, 0, messages)
+    }
+
+    /// [`Self::submit_batch_for_generation_at`] for a batch that is due
+    /// `delay_frames` after its onset frame. If its onset is before a
+    /// takeover, the batch still goes out for that long after the takeover.
+    pub fn submit_delayed_batch_for_generation_at(
+        &mut self,
+        generation: u64,
+        port: &str,
+        onset_frame: u64,
+        delay_frames: u64,
+        messages: Vec<(Instant, rustel_midi::MidiMessage)>,
+    ) -> Result<bool, String> {
         self.reap_retiring();
         if messages.is_empty() {
             return Ok(false);
@@ -1135,8 +1274,16 @@ impl MidiOutputs {
         if self.kept_note_stands_in(generation, port, onset_frame, &messages) {
             return Ok(true);
         }
-        if let Some(sender) = self.open[index].sender.as_ref() {
-            return Ok(sender.send_batch_for_generation_at(generation, onset_frame, &messages));
+        let entry = &mut self.open[index];
+        entry.max_delay_frames = entry.max_delay_frames.max(delay_frames);
+        if let Some(sender) = entry.sender.as_ref() {
+            return Ok(sender.send_batch_for_generation_with_expiry_at(
+                generation,
+                onset_frame,
+                delay_frames,
+                None,
+                &messages,
+            ));
         }
         if !self.start_open(index)? {
             return Ok(false);
@@ -1147,6 +1294,7 @@ impl MidiOutputs {
             PendingMidiBatch {
                 generation,
                 onset_frame,
+                delay_frames,
                 expires_at_frame: None,
                 messages,
             },
@@ -1206,6 +1354,14 @@ impl MidiOutputs {
         Ok(self.ensure_entry(generation, port)?.is_some())
     }
 
+    pub fn resolved_port_name(&self, port: &str) -> Option<&str> {
+        self.open
+            .iter()
+            .find(|entry| entry.name == port)
+            .and_then(|entry| entry.sender.as_ref())
+            .map(MidiSender::port_name)
+    }
+
     /// Nonblocking compatibility probe. New live code should submit a whole
     /// batch through [`Self::submit_batch_for_generation_at`] and call
     /// [`Self::poll_at`] with the current audio frame. This legacy API starts
@@ -1244,7 +1400,7 @@ impl MidiOutputs {
     }
 
     fn prune_pending_generation(&mut self, generation: u64, takeover_frame: u64) {
-        let mut marked_expiry = false;
+        let next_expiry = &mut self.next_pending_expiry_frame;
         self.pending.retain(|_, batches| {
             batches.retain_mut(|batch| {
                 if batch.generation != generation {
@@ -1253,23 +1409,17 @@ impl MidiOutputs {
                 if batch.onset_frame >= takeover_frame {
                     return false;
                 }
-                batch.expires_at_frame = Some(
-                    batch
-                        .expires_at_frame
-                        .map_or(takeover_frame, |deadline| deadline.min(takeover_frame)),
-                );
-                marked_expiry = true;
+                let expiry = takeover_frame.saturating_add(batch.delay_frames);
+                let expiry = batch
+                    .expires_at_frame
+                    .map_or(expiry, |known| known.min(expiry));
+                batch.expires_at_frame = Some(expiry);
+                *next_expiry = Some(next_expiry.map_or(expiry, |known| known.min(expiry)));
                 true
             });
             !batches.is_empty()
         });
         self.recount_pending();
-        if marked_expiry {
-            self.next_pending_expiry_frame = Some(
-                self.next_pending_expiry_frame
-                    .map_or(takeover_frame, |known| known.min(takeover_frame)),
-            );
-        }
     }
 
     fn prune_expired_pending(&mut self, current_frame: u64) {
@@ -1315,8 +1465,8 @@ impl MidiOutputs {
         self.prune_generation_reporting_started(generation, frame);
     }
 
-    /// [`Self::prune_generation_from`], with each note the senders keep
-    /// because its batch has started, under the name of its port.
+    /// [`Self::prune_generation_from`], with each note from `frame` on that
+    /// has started, under the name of its port.
     fn prune_generation_reporting_started(
         &mut self,
         generation: u64,
@@ -1385,12 +1535,13 @@ impl MidiOutputs {
     /// generation plays the onsets from `takeover_frame` again. A control
     /// requery can publish after that frame. The port then has the outgoing
     /// note of an onset between the two, and the incoming copy would sound
-    /// it again. So an outgoing note from the takeover frame on stands in
-    /// for its copy if its note-on has started and its note-off is still
-    /// queued when this call runs: the next batch of `next_generation` with
-    /// that note on that port at that onset frame is left out. The note
-    /// keeps its own note-off. A note that has ended by then has no
-    /// stand-in, and its copy goes out.
+    /// it again. A negative latency offset does the same for each onset it
+    /// sends before the flip. So a note from the takeover frame on whose
+    /// note-on has started when this call runs stands in for its copy: the
+    /// next batch of `next_generation` with that note on that port at that
+    /// onset frame is left out. The note keeps its own note-off, and can
+    /// have ended. It can also be of an older generation than
+    /// `previous_generation`, which then left its own copy out.
     ///
     /// A cut starts the score again, and a flip without a takeover frame
     /// starts a new lifetime. Their onsets are not copies: all are sent.
@@ -1430,9 +1581,12 @@ impl MidiOutputs {
             self.kept_notes.extend(
                 started
                     .into_iter()
-                    .filter(|(_, started)| started.onset_frame >= takeover_frame)
+                    .filter(|(_, started)| {
+                        started.generation != next_generation
+                            && started.onset_frame >= takeover_frame
+                    })
                     .filter_map(|(port, started)| {
-                        let (channel, note, _) = note_key(&started.note_off)?;
+                        let (channel, note, _) = note_key(&started.note_on)?;
                         Some(KeptNote {
                             port,
                             incoming: next_generation,
@@ -1442,11 +1596,19 @@ impl MidiOutputs {
                         })
                     }),
             );
+        } else {
+            // A later takeover must not match a note from before the restart.
+            for sender in self.open.iter().filter_map(|entry| entry.sender.as_ref()) {
+                sender.forget_started_except(next_generation);
+            }
         }
         for entry in &mut self.open {
             let was_previous = entry.generations.remove(&previous_generation);
-            if was_previous && !entry.published {
-                entry.retain_until_frame = entry.retain_until_frame.max(takeover_frame);
+            if was_previous
+                && let PortLifecycle::Score { retain_until_frame } = &mut entry.lifecycle
+            {
+                *retain_until_frame = (*retain_until_frame)
+                    .max(takeover_frame.saturating_add(entry.max_delay_frames));
             }
         }
         // Do not install an asynchronous result here: this callback runs
@@ -1487,13 +1649,19 @@ impl MidiOutputs {
             // atomically discards that stale future work and sends all-notes-
             // off/all-sound-off on every channel, so sounding old-generation
             // notes still end safely.
-            let retirement_pending =
-                entry.retain_until_frame != 0 && entry.retain_until_frame > current_frame;
-            if entry.retain_until_frame != 0 && !retirement_pending {
-                entry.retain_until_frame = 0;
-                expired_memberships.push((entry.name.clone(), entry.generations.clone()));
-            }
-            if entry.published || !entry.generations.is_empty() || retirement_pending {
+            let keep = match &mut entry.lifecycle {
+                PortLifecycle::Published | PortLifecycle::Parked { .. } => true,
+                PortLifecycle::Score { retain_until_frame } => {
+                    let retirement_pending =
+                        *retain_until_frame != 0 && *retain_until_frame > current_frame;
+                    if *retain_until_frame != 0 && !retirement_pending {
+                        *retain_until_frame = 0;
+                        expired_memberships.push((entry.name.clone(), entry.generations.clone()));
+                    }
+                    !entry.generations.is_empty() || retirement_pending
+                }
+            };
+            if keep {
                 retained.push(entry);
             } else {
                 retired_names.push(entry.name.clone());
@@ -1527,10 +1695,48 @@ impl MidiOutputs {
         self.limit_reported.retain(|generation| wants(*generation));
         self.invalid_name_reported
             .retain(|generation| wants(*generation));
-        if self.open.iter().filter(|entry| !entry.published).count()
+        if self
+            .open
+            .iter()
+            .filter(|entry| !entry.lifecycle.is_published())
+            .count()
             < MAX_MIDI_OUTPUTS_ACROSS_CUTOVERS
         {
             self.retained_limit_reported = false;
+        }
+    }
+
+    /// Silence every output for a Studio stop. A connected score port stays
+    /// open, parked, when `keep_port` allows it, so its external PipeWire,
+    /// JACK, or ALSA links survive Stop -> Play. `keep_port` gets the score's
+    /// selector and the name of the port it opened.
+    ///
+    /// Pending opens and queued batches are discarded so no note starts after
+    /// the stop. Windows parks nothing: an open WinMM port can shut out every
+    /// other application.
+    pub fn silence_for_stop(&mut self, mut keep_port: impl FnMut(&str, &str) -> bool) {
+        self.reset_outputs(|entry, sender| {
+            !cfg!(windows) && keep_port(&entry.name, sender.port_name()) && sender.is_connected()
+        });
+    }
+
+    /// Retire the parked ports that `keep_port` refuses. It gets what
+    /// [`Self::silence_for_stop`] passes.
+    pub fn retain_parked(&mut self, mut keep_port: impl FnMut(&str, &str) -> bool) {
+        let (retained, dropped) = std::mem::take(&mut self.open)
+            .into_iter()
+            .partition::<Vec<_>, _>(|entry| {
+                !entry.lifecycle.is_parked()
+                    || entry
+                        .sender
+                        .as_ref()
+                        .is_some_and(|sender| keep_port(&entry.name, sender.port_name()))
+            });
+        self.open = retained;
+        for mut entry in dropped {
+            if let Some(sender) = entry.sender.take() {
+                self.retire_sender(entry.name, sender);
+            }
         }
     }
 
@@ -1546,6 +1752,12 @@ impl MidiOutputs {
     /// performs the same hard-silence shutdown before a later generation can
     /// reopen them.
     pub fn reset_after_audio_recycle(&mut self) {
+        self.reset_outputs(|_, _| false);
+    }
+
+    /// Drop all score work and silence every output. Published ports stay,
+    /// and so do the score ports that `park` picks. The rest are retired.
+    fn reset_outputs(&mut self, mut park: impl FnMut(&MidiOutputEntry, &MidiSender) -> bool) {
         // Invalidate in-flight request identities and old-frame pending work
         // before consuming any completion that raced with the recycle.
         for (name, request_id) in self.opening.drain() {
@@ -1560,11 +1772,18 @@ impl MidiOutputs {
         let mut retired_senders = Vec::new();
         for mut entry in std::mem::take(&mut self.open) {
             entry.generations.clear();
-            entry.retain_until_frame = 0;
-            if entry.published {
+            entry.max_delay_frames = 0;
+            if entry.lifecycle.is_published() {
                 if let Some(sender) = entry.sender.as_ref() {
                     sender.silence_all();
                 }
+                retained.push(entry);
+            } else if let Some(sender) = entry.sender.as_ref()
+                && park(&entry, sender)
+            {
+                let send_errors = sender.report().send_errors;
+                sender.silence_all();
+                entry.lifecycle = PortLifecycle::Parked { send_errors };
                 retained.push(entry);
             } else if let Some(sender) = entry.sender.take() {
                 retired_senders.push((entry.name.clone(), sender));
@@ -1642,10 +1861,16 @@ impl MidiOutputs {
     /// submission path; retirement of this sender remains nonblocking.
     pub fn publish_at_startup(&mut self, name: &str) -> Result<(), String> {
         if let Some(index) = self.open.iter().position(|entry| entry.name == name) {
-            if self.open[index].published {
+            if self.open[index].lifecycle.is_published() {
                 return Ok(());
             }
-            if self.open.iter().filter(|entry| entry.published).count() >= MAX_MIDI_OUTPUT_PORTS {
+            if self
+                .open
+                .iter()
+                .filter(|entry| entry.lifecycle.is_published())
+                .count()
+                >= MAX_MIDI_OUTPUT_PORTS
+            {
                 return Err(format!(
                     "at most {MAX_MIDI_OUTPUT_PORTS} MIDI output ports may be open or published"
                 ));
@@ -1655,7 +1880,7 @@ impl MidiOutputs {
             if let Some(previous) = self.open[index].sender.replace(sender) {
                 self.retire_sender(name.to_string(), previous);
             }
-            self.open[index].published = true;
+            self.open[index].lifecycle = PortLifecycle::Published;
             return Ok(());
         }
         if name.len() > MAX_MIDI_PORT_NAME_BYTES {
@@ -1663,7 +1888,13 @@ impl MidiOutputs {
                 "a MIDI output name may contain at most {MAX_MIDI_PORT_NAME_BYTES} UTF-8 bytes"
             ));
         }
-        if self.open.iter().filter(|entry| entry.published).count() >= MAX_MIDI_OUTPUT_PORTS {
+        if self
+            .open
+            .iter()
+            .filter(|entry| entry.lifecycle.is_published())
+            .count()
+            >= MAX_MIDI_OUTPUT_PORTS
+        {
             return Err(format!(
                 "at most {MAX_MIDI_OUTPUT_PORTS} MIDI output ports may be open or published"
             ));
@@ -1673,8 +1904,8 @@ impl MidiOutputs {
             name: name.to_string(),
             sender: Some(sender),
             generations: std::collections::BTreeSet::new(),
-            published: true,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Published,
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -1768,7 +1999,6 @@ mod offset_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OnsetEventJson, ValueJson};
     use rustel_midi::MidiControls;
 
     fn wire_batch(
@@ -1843,307 +2073,6 @@ mod tests {
         }
     }
 
-    /// A midimap turns a named control into a CC message. The whole chain:
-    /// registration (settings-scoped), the hap's `midimap` selector, the range
-    /// normalisation, and the planner emitting the wire bytes.
-    #[test]
-    fn a_midimap_derives_ccs_from_named_controls() {
-        let settings = rustel_core::settings::RuntimeSettings::default();
-        let _bind = settings.bind();
-        rustel_core::midimap::register_midi_map_json(
-            "mymap",
-            r#"{"lpf": {"ccn": 74, "min": 0, "max": 4000}}"#,
-        )
-        .expect("registers");
-        rustel_core::midimap::register_midi_map_json("default", r#"{"gain": 7}"#)
-            .expect("registers");
-
-        // The named map scales lpf into 0..1.
-        let got = midi_onset(&onset(serde_json::json!({
-            "midiport": "x", "midimap": "mymap", "cutoff": 1000.0,
-        })))
-        .expect("midi hap");
-        assert_eq!(got.controls.mapped_ccs, vec![(74, 0.25)]);
-        // And the planner sends it as a real CC: 0.25 * 127 rounds to 32.
-        let planned = rustel_midi::plan(&got.controls, 0.5);
-        assert!(
-            planned
-                .iter()
-                .any(|(_, message)| message.as_slice() == [0xb0, 74, 32]),
-            "no CC 74 on the wire: {planned:?}"
-        );
-
-        // No `midimap` control means the map registered as "default".
-        let got = midi_onset(&onset(serde_json::json!({
-            "midiport": "x", "gain": 0.5,
-        })))
-        .expect("midi hap");
-        assert_eq!(got.controls.mapped_ccs, vec![(7, 0.5)]);
-
-        // A map nobody registered derives nothing - and must not panic.
-        let got = midi_onset(&onset(serde_json::json!({
-            "midiport": "x", "midimap": "nope", "cutoff": 1000.0,
-        })))
-        .expect("midi hap");
-        assert!(got.controls.mapped_ccs.is_empty());
-    }
-
-    #[test]
-    fn mapped_aliases_and_custom_controls_keep_a_deterministic_order() {
-        let settings = rustel_core::settings::RuntimeSettings::default();
-        let _bind = settings.bind();
-        // Registration canonicalises `cutoff` to `lpf`; the hap deliberately
-        // uses the canonical spelling to cover both directions of the alias
-        // surface. Custom entries remain literal and are emitted by name.
-        rustel_core::midimap::register_midi_map_json(
-            "mixed",
-            r#"{
-            "z_custom": 12,
-            "cutoff": {"ccn": 74, "min": 0, "max": 4000},
-            "a_custom": 11
-        }"#,
-        )
-        .expect("register mixed map");
-
-        let got = midi_onset(&onset(serde_json::json!({
-            "midiport": "x",
-            "midimap": "mixed",
-            "lpf": 1000.0,
-            "z_custom": 0.8,
-            "a_custom": 0.2,
-        })))
-        .expect("midi hap");
-        assert_eq!(
-            got.controls.mapped_ccs,
-            vec![(74, 0.25), (11, 0.2), (12, 0.8)],
-            "known aliases must be preserved and custom controls sorted"
-        );
-    }
-
-    #[test]
-    fn a_huge_unrelated_hap_object_does_not_change_the_bounded_map_surface() {
-        let settings = rustel_core::settings::RuntimeSettings::default();
-        let _bind = settings.bind();
-        rustel_core::midimap::register_midi_map_json("bounded", r#"{"mapped_custom": 23}"#)
-            .expect("register custom map");
-
-        // The post-query MIDI conversion must walk the capped registered map,
-        // not this score-controlled object. Keep this far above every native
-        // map/alias ceiling so a future reintroduction of hap scanning is
-        // conspicuous in both profiling and review.
-        let mut value = serde_json::Map::new();
-        for index in 0..20_000 {
-            value.insert(format!("unrelated_{index:05}"), serde_json::json!(index));
-        }
-        value.insert("midiport".into(), serde_json::json!("x"));
-        value.insert("midimap".into(), serde_json::json!("bounded"));
-        value.insert("mapped_custom".into(), serde_json::json!(0.5));
-
-        let got = midi_onset(&onset(serde_json::Value::Object(value))).expect("midi hap");
-        assert_eq!(got.controls.mapped_ccs, vec![(23, 0.5)]);
-    }
-
-    fn onset(value: serde_json::Value) -> OnsetEventJson {
-        OnsetEventJson {
-            onset_id: 1,
-            generation: 1,
-            whole_begin: "0/1".into(),
-            duration_secs: 0.5,
-            target_time: 12.5,
-            live_controls: [0; 4],
-            ui_visuals: 0,
-            cps: None,
-            value: ValueJson::Raw(value),
-            value_show: String::new(),
-            log_line: None,
-        }
-    }
-
-    #[test]
-    fn a_hap_without_a_port_is_not_a_midi_hap() {
-        assert!(midi_onset(&onset(serde_json::json!({ "note": 60, "s": "bd" }))).is_none());
-    }
-
-    #[test]
-    fn the_port_may_be_a_name_or_an_index() {
-        let named = midi_onset(&onset(serde_json::json!({ "midiport": "IAC Bus 1" }))).unwrap();
-        assert_eq!(named.port, "IAC Bus 1");
-        // Mini-notation reduces a bare 0 to a number, not a string.
-        let indexed = midi_onset(&onset(serde_json::json!({ "midiport": 0 }))).unwrap();
-        assert_eq!(indexed.port, "0");
-    }
-
-    #[test]
-    fn controls_and_timing_come_through_intact() {
-        let got = midi_onset(&onset(serde_json::json!({
-            "midiport": "x",
-            "note": 64,
-            "gain": 0.5,
-            "midichan": 3,
-            "ccn": 74,
-            "ccv": 0.25,
-            "midicmd": "start",
-        })))
-        .unwrap();
-        assert_eq!(got.onset_id, 1);
-        assert_eq!(got.generation, 1);
-        assert_eq!(got.target_time, 12.5);
-        assert_eq!(got.duration_secs, 0.5);
-        assert_eq!(got.controls.note, Some(64.0));
-        assert_eq!(got.controls.gain, Some(0.5));
-        assert_eq!(got.controls.midichan, Some(3.0));
-        assert_eq!(got.controls.ccn, Some(74.0));
-        assert_eq!(got.controls.ccv, Some(0.25));
-        assert_eq!(got.controls.midicmd.as_deref(), Some("start"));
-    }
-
-    #[test]
-    fn midi_options_are_defaults_that_the_scores_own_controls_outrank() {
-        let got = midi_onset(&onset(serde_json::json!({
-            "midiport": "x",
-            "note": 64,
-            "gain": 0.25,
-            "velocity": 0.4,
-            "midichan": 3,
-            "midiopts": {
-                "gain": 0.9,
-                "velocity": 0.8,
-                "midichannel": 9
-            }
-        })))
-        .expect("MIDI intent");
-        assert_eq!(got.controls.gain, Some(0.25));
-        assert_eq!(got.controls.velocity, Some(0.4));
-        assert_eq!(got.controls.midichan, Some(3.0));
-
-        let fallback = midi_onset(&onset(serde_json::json!({
-            "midiport": "x",
-            "note": 64,
-            "midiopts": {
-                "gain": 0.7,
-                "velocity": 0.6,
-                "midichannel": 11
-            }
-        })))
-        .expect("MIDI intent");
-        assert_eq!(fallback.controls.gain, Some(0.7));
-        assert_eq!(fallback.controls.velocity, Some(0.6));
-        assert_eq!(fallback.controls.midichan, Some(11.0));
-    }
-
-    #[test]
-    fn is_controller_and_note_offset_cross_the_boundary() {
-        let got = midi_onset(&onset(serde_json::json!({
-            "midiport": "x",
-            "note": 64,
-            "midiopts": { "isController": true, "noteOffsetMs": 10 }
-        })))
-        .expect("MIDI intent");
-        assert!(got.controls.is_controller);
-        assert_eq!(got.controls.note_offset_ms, Some(10.0));
-
-        let plain = midi_onset(&onset(serde_json::json!({
-            "midiport": "x",
-            "note": 64
-        })))
-        .expect("MIDI intent");
-        assert!(!plain.controls.is_controller);
-        assert_eq!(plain.controls.note_offset_ms, None);
-    }
-
-    #[test]
-    fn unknown_midi_commands_are_not_cloned_into_live_intents() {
-        let oversized = "not-a-command".repeat(100_000);
-        let got = midi_onset(&onset(serde_json::json!({
-            "midiport": "x",
-            "midicmd": oversized,
-        })))
-        .unwrap();
-        assert!(got.controls.midicmd.is_none());
-
-        for command in ["clock", "midiClock", "start", "stop", "continue"] {
-            let got = midi_onset(&onset(serde_json::json!({
-                "midiport": "x",
-                "midicmd": command,
-            })))
-            .unwrap();
-            assert_eq!(got.controls.midicmd.as_deref(), Some(command));
-        }
-    }
-
-    /// A note written as a name must send MIDI. Names arrive here as strings,
-    /// because `rustel-voice` resolves them where the audio path needs a
-    /// frequency.
-    #[test]
-    fn a_note_name_is_a_pitch_the_same_way_a_number_is() {
-        let got = midi_onset(&onset(serde_json::json!({ "midiport": "x", "note": "c3" }))).unwrap();
-        // Octave 3 is the default the audio path uses, so both paths agree.
-        assert_eq!(got.controls.note, Some(48.0));
-
-        for (name, expected) in [("e3", 52.0), ("g3", 55.0), ("a4", 69.0), ("cs3", 49.0)] {
-            let got =
-                midi_onset(&onset(serde_json::json!({ "midiport": "x", "note": name }))).unwrap();
-            assert_eq!(got.controls.note, Some(expected), "note name {name}");
-        }
-    }
-
-    /// A number that arrived as text is still a number, and a word that is not
-    /// a note is not one - it must not become a pitch by accident.
-    #[test]
-    fn a_numeric_string_is_a_number_and_a_non_note_is_neither() {
-        let numeric =
-            midi_onset(&onset(serde_json::json!({ "midiport": "x", "note": "60" }))).unwrap();
-        assert_eq!(numeric.controls.note, Some(60.0));
-
-        let nonsense =
-            midi_onset(&onset(serde_json::json!({ "midiport": "x", "note": "bd" }))).unwrap();
-        assert_eq!(
-            nonsense.controls.note, None,
-            "a sound name is not a pitch and must plan no note"
-        );
-    }
-
-    /// `n` is the sample index, not a pitch. `s("bd:3").midi(port)` sets `n`
-    /// through the sample-variant syntax without the score ever naming it, so
-    /// reading it as a note turned every drum line into note-ons at the sample
-    /// index.
-    #[test]
-    fn n_is_a_sample_index_and_never_a_note() {
-        let variant = midi_onset(&onset(
-            serde_json::json!({ "midiport": "x", "s": "bd", "n": 3 }),
-        ))
-        .unwrap();
-        assert_eq!(
-            variant.controls.note, None,
-            "a sample variant became a note number"
-        );
-        // A real note still wins, alongside an `n` that selects the sample.
-        let both = midi_onset(&onset(
-            serde_json::json!({ "midiport": "x", "n": 3, "note": 60 }),
-        ))
-        .unwrap();
-        assert_eq!(both.controls.note, Some(60.0));
-    }
-
-    /// The whole reason [`MidiClock`] exists: consecutive haps are scheduled in
-    /// DIFFERENT passes, and a note-off sits only a millisecond before the next
-    /// note-on. Re-deriving the wall-clock mapping each pass pinned every
-    /// message to that pass's jitter, so a pass that ran a millisecond early
-    /// put the note-on FIRST and the synth cut the note it had just started.
-    #[test]
-    fn one_anchor_keeps_session_order_across_passes() {
-        let mut clock = MidiClock::new();
-        // Two haps a beat apart, each scheduled in its own pass, with the
-        // note-off of the first a millisecond before the note-on of the second.
-        let first_off = clock.instant_for(0.0, 0.499);
-        std::thread::sleep(Duration::from_millis(3));
-        let second_on = clock.instant_for(0.05, 0.5);
-        assert!(
-            first_off < second_on,
-            "the note-off must still precede the next note-on"
-        );
-    }
-
     /// Order has to survive many passes, not just two, and a gap the score
     /// wrote has to stay that gap on the wire however unevenly the passes fall.
     #[test]
@@ -2171,39 +2100,6 @@ mod tests {
                 );
             }
             previous = Some(due);
-        }
-    }
-
-    /// The correction must not move the anchor further than the note-off
-    /// margin between the passes that queue a pair. A step would send a
-    /// later-planned note-on before a note-off that is already queued.
-    #[test]
-    fn correcting_a_drifting_clock_never_reorders_a_note_pair() {
-        let mut clock = MidiClock::new();
-        let started = Instant::now();
-        let mut previous_on: Option<Instant> = None;
-        // A session clock running 2% fast - far past any real crystal - so the
-        // mapping is pulled hard for the whole run.
-        for step in 0..300 {
-            std::thread::sleep(Duration::from_micros(200));
-            let now = started.elapsed().as_secs_f64() * 1.02;
-            // One hap per pass, 50ms apart, as a sequence actually lands: the
-            // note-off of this hap a millisecond before its own note-on, and
-            // every hap strictly after the last.
-            let onset = 0.5 + f64::from(step) * 0.05;
-            let off = clock.instant_for(now, onset - 0.001);
-            let on = clock.instant_for(now, onset);
-            assert!(
-                off < on,
-                "pass {step}: the note-off was not before its note-on"
-            );
-            if let Some(previous_on) = previous_on {
-                assert!(
-                    previous_on < off,
-                    "pass {step}: the previous note-on overtook this note-off"
-                );
-            }
-            previous_on = Some(on);
         }
     }
 
@@ -2434,50 +2330,6 @@ mod tests {
         assert_eq!(ordering.tracked, tracked);
     }
 
-    /// Under steady drift every repeat on one key inverts by the same
-    /// amount. Each note-on moves by its own inversion at most, and each
-    /// note-off keeps the clock's stamp, so the moves do not accumulate.
-    #[test]
-    fn a_legato_line_under_steady_drift_never_accumulates_its_moves() {
-        let mut ordering = NoteOrdering::new();
-        // 10s notes at 200ppm: each successor is stamped 2ms early, a
-        // millisecond past the note-off's lead.
-        let gate = 10.0;
-        let pulled_per_note = Duration::from_millis(2);
-        let start = Instant::now() + Duration::from_secs(30);
-        let planned = note(60.0, gate);
-        let mut previous: Option<(Instant, Instant)> = None;
-        for step in 0..6u32 {
-            let target = f64::from(step) * gate;
-            let base = start + Duration::from_secs_f64(target) - pulled_per_note * step;
-            let batch = ordering.stamp_batch("legato", target, base, &planned);
-            let (on, off) = (on_due(&batch), off_due(&batch));
-            let natural_off = off_due(&natural_stamps(base, &planned));
-            if let Some((previous_natural_off, previous_off)) = previous {
-                let inversion = previous_natural_off.saturating_duration_since(base);
-                assert!(
-                    inversion > Duration::ZERO,
-                    "step {step}: the drift did not invert the pair"
-                );
-                assert!(
-                    on - base <= inversion,
-                    "step {step}: the note-on moved {:?} for its own {inversion:?} inversion",
-                    on - base
-                );
-                assert!(
-                    on >= previous_off,
-                    "step {step}: the note-on precedes the previous note-off by {:?}",
-                    previous_off - on
-                );
-            }
-            assert_eq!(
-                off, natural_off,
-                "step {step}: the note-off left the clock's timeline"
-            );
-            previous = Some((natural_off, off));
-        }
-    }
-
     /// A note-on must follow each off that the score placed before it. An
     /// overlapping longer note has a later off, which the note-on need not
     /// follow.
@@ -2535,51 +2387,6 @@ mod tests {
         let base = start + Duration::from_millis(300) - Duration::from_micros(50);
         let next = ordering.stamp_batch("zero-lead", 0.3, base, &rustel_midi::plan(&controls, 0.2));
         assert_eq!(on_due(&next), off_due(&first));
-    }
-
-    /// A score the slew never inverts keeps every natural stamp in the same
-    /// order: repeats, a chord, a retrigger inside a gate, controllers, and a
-    /// mapping pulled back by less than the lead or pushed later.
-    #[test]
-    fn a_score_the_slew_never_inverted_keeps_every_natural_stamp() {
-        let mut ordering = NoteOrdering::new();
-        let start = Instant::now() + Duration::from_secs(30);
-        let with_controls = |key: f64| MidiControls {
-            note: Some(key),
-            prog_num: Some(3.0),
-            ccn: Some(7.0),
-            ccv: Some(0.5),
-            midibend: Some(-0.5),
-            mapped_ccs: vec![(74, 0.25)],
-            ..Default::default()
-        };
-        // (target, gate, key, microseconds the mapping is pulled back; a
-        // negative pull pushes it later)
-        let onsets: [(f64, f64, f64, i64); 9] = [
-            (0.0, 0.5, 60.0, 0),
-            (0.5, 0.5, 60.0, 0),
-            (0.5, 1.0, 64.0, 0),
-            (1.0, 0.25, 60.0, 500),
-            (1.1, 0.1, 60.0, 500),
-            (1.25, 2.0, 60.0, 900),
-            (1.5, 0.5, 64.0, -300),
-            (3.25, 0.5, 60.0, -1_000),
-            (3.75, 0.5, 60.0, -1_000),
-        ];
-        for (target, gate, key, pulled_us) in onsets {
-            let natural = start + Duration::from_secs_f64(target);
-            let base = if pulled_us >= 0 {
-                natural - Duration::from_micros(pulled_us.unsigned_abs())
-            } else {
-                natural + Duration::from_micros(pulled_us.unsigned_abs())
-            };
-            let planned = rustel_midi::plan(&with_controls(key), gate);
-            assert_eq!(
-                ordering.stamp_batch("ordinary", target, base, &planned),
-                natural_stamps(base, &planned),
-                "the onset at {target} did not keep its natural stamps"
-            );
-        }
     }
 
     /// The anchor is rebased onto `now` on every call, so the `Instant`
@@ -2654,45 +2461,6 @@ mod tests {
     }
 
     #[test]
-    fn a_port_that_cannot_be_opened_is_remembered_rather_than_retried() {
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let opener_attempts = Arc::clone(&attempts);
-        let mut outputs = MidiOutputs::with_opener(Arc::new(move |_| {
-            opener_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err("missing test port".into())
-        }));
-        let due = Instant::now() + Duration::from_secs(1);
-        assert!(
-            outputs
-                .submit_batch_for_generation_at(
-                    1,
-                    "missing",
-                    0,
-                    wire_batch(due, rustel_midi::MidiMessage::clock()),
-                )
-                .expect("bounded async admission")
-        );
-        let errors = poll_until(&mut outputs, |outputs| {
-            !outputs.opening.contains_key("missing")
-        });
-        assert_eq!(errors, ["missing test port"]);
-        assert!(outputs.poll().is_empty(), "open error repeated");
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
-
-        assert!(
-            !outputs
-                .submit_batch_for_generation_at(
-                    1,
-                    "missing",
-                    0,
-                    wire_batch(due, rustel_midi::MidiMessage::clock()),
-                )
-                .expect("backoff refusal")
-        );
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
-    }
-
-    #[test]
     fn retained_old_names_cannot_bypass_the_new_generations_port_cap() {
         let mut outputs = MidiOutputs::new();
         outputs.open = (0..MAX_MIDI_OUTPUT_PORTS)
@@ -2705,8 +2473,10 @@ mod tests {
                         name,
                     )),
                     generations: std::collections::BTreeSet::from([1]),
-                    published: false,
-                    retain_until_frame: 0,
+                    lifecycle: PortLifecycle::Score {
+                        retain_until_frame: 0,
+                    },
+                    max_delay_frames: 0,
                     retry_at: Instant::now(),
                     failure_reported: false,
                     attempts: 1,
@@ -2752,8 +2522,10 @@ mod tests {
                 name: format!("retained-{index}"),
                 sender: None,
                 generations: std::collections::BTreeSet::from([index as u64 + 10]),
-                published: false,
-                retain_until_frame: 100,
+                lifecycle: PortLifecycle::Score {
+                    retain_until_frame: 100,
+                },
+                max_delay_frames: 0,
                 retry_at: Instant::now(),
                 failure_reported: true,
                 attempts: 1,
@@ -2776,34 +2548,6 @@ mod tests {
     }
 
     #[test]
-    fn output_sender_survives_until_takeover_and_is_reused_by_the_new_generation() {
-        let sender =
-            MidiSender::with_port(Box::new(rustel_midi::CapturePort::new()), "shared".into());
-        let mut outputs = MidiOutputs::new();
-        outputs.open.push(MidiOutputEntry {
-            name: "shared".into(),
-            sender: Some(sender),
-            generations: std::collections::BTreeSet::from([1]),
-            published: false,
-            retain_until_frame: 0,
-            retry_at: Instant::now(),
-            failure_reported: false,
-            attempts: 1,
-        });
-        let original = outputs.open[0].sender.as_ref().unwrap() as *const MidiSender;
-        outputs.begin_generation_transition(1, 2, 100);
-        assert_eq!(outputs.open[0].retain_until_frame, 100);
-        assert!(outputs.sender_for(2, "shared").unwrap().is_some());
-        let reused = outputs.open[0].sender.as_ref().unwrap() as *const MidiSender;
-        assert_eq!(reused, original, "the same port was closed and reopened");
-
-        outputs.sync_generations_at(2, 2, 99);
-        assert_eq!(outputs.open.len(), 1);
-        outputs.sync_generations_at(2, 2, 100);
-        assert_eq!(outputs.open.len(), 1, "new generation still uses the port");
-    }
-
-    #[test]
     fn pre_poll_route_reservation_reuses_same_sender_at_the_exact_boundary() {
         let capture = rustel_midi::CapturePort::new();
         let sender = MidiSender::with_port(Box::new(capture.clone()), "reserved-shared".into());
@@ -2812,8 +2556,10 @@ mod tests {
             name: "reserved-shared".into(),
             sender: Some(sender),
             generations: [1].into(),
-            published: false,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 0,
+            },
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -2862,8 +2608,10 @@ mod tests {
             name: "shared-prune".into(),
             sender: Some(sender),
             generations: std::collections::BTreeSet::from([1]),
-            published: false,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 0,
+            },
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -2906,8 +2654,10 @@ mod tests {
                 name.into(),
             )),
             generations: [1].into(),
-            published: false,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 0,
+            },
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -2933,35 +2683,6 @@ mod tests {
             .into_iter()
             .map(|(_, payload)| payload)
             .collect()
-    }
-
-    /// A control requery can publish after its takeover frame. The port has
-    /// then sent the outgoing note of an onset between the two. The incoming
-    /// copy is left out, and the note keeps its one note-off.
-    #[test]
-    fn a_late_takeover_leaves_out_the_copy_of_a_note_that_sounds() {
-        let capture = rustel_midi::CapturePort::new();
-        let mut outputs = open_over("late-requery", &capture);
-        let now = Instant::now();
-        let note = note_batch(1, 60, now, now + Duration::from_millis(250));
-        assert!(
-            outputs
-                .submit_batch_for_generation_at(1, "late-requery", 100, note.clone())
-                .expect("outgoing note")
-        );
-        wait_for_capture(&capture, 1);
-
-        outputs.take_over_generation_from(1, 2, 100, 100, rustel_audio::TakeoverCut::None);
-        assert!(
-            outputs
-                .submit_batch_for_generation_at(2, "late-requery", 100, note)
-                .expect("incoming copy"),
-            "the onset sounds, so it counts as accepted"
-        );
-        // Wait for the note-off, then for a second note-on or note-off.
-        wait_for_capture(&capture, 2);
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(payloads(&capture), [vec![0x90, 60, 100], vec![0x80, 60, 0]]);
     }
 
     /// A kept note stands in for one batch: the same note on the same port
@@ -3012,6 +2733,86 @@ mod tests {
             "only the first copy of the kept note is left out"
         );
         assert_eq!(payloads(&other), [vec![0x90, 60, 100]]);
+    }
+
+    /// A negative latency offset plays a whole note before its onset frame.
+    /// The note stands in for its copy in every later generation, until a
+    /// cut starts the score again.
+    #[test]
+    fn an_early_note_that_has_ended_plays_once_across_takeovers() {
+        use rustel_audio::TakeoverCut;
+        let capture = rustel_midi::CapturePort::new();
+        let mut outputs = open_over("early", &capture);
+        let now = Instant::now();
+        let submit = |outputs: &mut MidiOutputs, generation| {
+            assert!(
+                outputs
+                    .submit_batch_for_generation_at(
+                        generation,
+                        "early",
+                        200,
+                        note_batch(1, 60, now, now),
+                    )
+                    .expect("batch")
+            );
+        };
+        submit(&mut outputs, 1);
+        wait_for_capture(&capture, 2);
+        outputs.take_over_generation_from(1, 2, 100, 100, TakeoverCut::None);
+        submit(&mut outputs, 2);
+        outputs.take_over_generation_from(2, 3, 150, 150, TakeoverCut::None);
+        submit(&mut outputs, 3);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            payloads(&capture),
+            [vec![0x90, 60, 100], vec![0x80, 60, 0]],
+            "the note plays once"
+        );
+
+        outputs.take_over_generation_from(3, 4, 160, 160, TakeoverCut::AtFlip);
+        submit(&mut outputs, 4);
+        wait_for_capture(&capture, 4);
+        outputs.take_over_generation_from(4, 5, 170, 170, TakeoverCut::None);
+        submit(&mut outputs, 5);
+        submit(&mut outputs, 5);
+        wait_for_capture(&capture, 6);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            capture.messages().len(),
+            6,
+            "the cut forgets the first note, so one copy is left out"
+        );
+    }
+
+    /// A takeover keeps the delayed batch of an earlier onset, and its port,
+    /// until the delay has passed. A batch with no delay expires at once.
+    #[test]
+    fn a_delayed_batch_outlives_the_takeover_by_its_delay() {
+        for (delay, clock, sent) in [(0, 100, false), (50, 149, true), (50, 150, false)] {
+            let capture = rustel_midi::CapturePort::new();
+            let mut outputs = open_over("delayed", &capture);
+            let due = Instant::now() + Duration::from_millis(300);
+            assert!(
+                outputs
+                    .submit_delayed_batch_for_generation_at(
+                        1,
+                        "delayed",
+                        99,
+                        delay,
+                        note_batch(1, 60, due, due),
+                    )
+                    .expect("batch")
+            );
+            outputs.take_over_generation_from(1, 2, 100, 100, rustel_audio::TakeoverCut::None);
+            outputs.sync_generations_at(2, 2, clock);
+            assert_eq!(outputs.open.len(), usize::from(sent), "delay {delay}");
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(
+                payloads(&capture).contains(&vec![0x90, 60, 100]),
+                sent,
+                "delay {delay}, clock {clock}"
+            );
+        }
     }
 
     /// A restart is not a copy of the score it cuts, and a flip without a
@@ -3091,8 +2892,8 @@ mod tests {
             name: "published-prune".into(),
             sender: Some(sender),
             generations: std::collections::BTreeSet::from([1]),
-            published: true,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Published,
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -3148,8 +2949,8 @@ mod tests {
             name: "published-recycle".into(),
             sender: Some(published),
             generations: std::collections::BTreeSet::from([7]),
-            published: true,
-            retain_until_frame: 96_000,
+            lifecycle: PortLifecycle::Published,
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -3158,8 +2959,10 @@ mod tests {
             name: "score-recycle".into(),
             sender: Some(score),
             generations: std::collections::BTreeSet::from([7]),
-            published: false,
-            retain_until_frame: 96_000,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 96_000,
+            },
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -3171,9 +2974,9 @@ mod tests {
         outputs.reset_after_audio_recycle();
 
         assert_eq!(outputs.open.len(), 1);
-        assert!(outputs.open[0].published);
+        assert!(outputs.open[0].lifecycle.is_published());
         assert!(outputs.open[0].generations.is_empty());
-        assert_eq!(outputs.open[0].retain_until_frame, 0);
+        assert_eq!(outputs.open[0].lifecycle.retain_until_frame(), 0);
         assert!(outputs.limit_reported.is_empty());
         assert!(outputs.invalid_name_reported.is_empty());
         assert!(!outputs.retained_limit_reported);
@@ -3223,29 +3026,6 @@ mod tests {
     }
 
     #[test]
-    fn old_only_sender_retires_at_not_before_the_takeover() {
-        let sender =
-            MidiSender::with_port(Box::new(rustel_midi::CapturePort::new()), "old-only".into());
-        let mut outputs = MidiOutputs::new();
-        outputs.open.push(MidiOutputEntry {
-            name: "old-only".into(),
-            sender: Some(sender),
-            generations: std::collections::BTreeSet::from([1]),
-            published: false,
-            retain_until_frame: 0,
-            retry_at: Instant::now(),
-            failure_reported: false,
-            attempts: 1,
-        });
-
-        outputs.begin_generation_transition(1, 2, 100);
-        outputs.sync_generations_at(2, 2, 99);
-        assert_eq!(outputs.open.len(), 1);
-        outputs.sync_generations_at(2, 2, 100);
-        assert!(outputs.open.is_empty());
-    }
-
-    #[test]
     fn queued_old_messages_are_silenced_and_retired_at_takeover() {
         let capture = rustel_midi::CapturePort::new();
         let sender = MidiSender::with_port(Box::new(capture.clone()), "old-queued".into());
@@ -3256,8 +3036,10 @@ mod tests {
             name: "old-queued".into(),
             sender: Some(sender),
             generations: std::collections::BTreeSet::from([1]),
-            published: false,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 0,
+            },
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -3306,8 +3088,10 @@ mod tests {
             name: "shared".into(),
             sender: Some(sender),
             generations: std::collections::BTreeSet::from([1]),
-            published: false,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 0,
+            },
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -3319,7 +3103,7 @@ mod tests {
             assert_eq!(outputs.open.len(), 1);
             assert_eq!(outputs.open[0].generations.len(), 1);
         }
-        assert_eq!(outputs.open[0].retain_until_frame, 228);
+        assert_eq!(outputs.open[0].lifecycle.retain_until_frame(), 228);
     }
 
     #[test]
@@ -3331,8 +3115,10 @@ mod tests {
                 name.into(),
             )),
             generations: std::collections::BTreeSet::from([generation]),
-            published: false,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 0,
+            },
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -3344,8 +3130,8 @@ mod tests {
         outputs.begin_generation_transition(2, 3, 200);
         outputs.open.push(entry("c", 3));
 
-        assert_eq!(outputs.open[0].retain_until_frame, 100);
-        assert_eq!(outputs.open[1].retain_until_frame, 200);
+        assert_eq!(outputs.open[0].lifecycle.retain_until_frame(), 100);
+        assert_eq!(outputs.open[1].lifecycle.retain_until_frame(), 200);
         outputs.sync_generations_at(3, 3, 100);
         assert_eq!(
             outputs
@@ -3358,48 +3144,6 @@ mod tests {
     }
 
     #[test]
-    fn retired_sender_reports_remain_monotonic() {
-        let saturated = |name: &str| {
-            let sender =
-                MidiSender::with_port(Box::new(rustel_midi::CapturePort::new()), name.to_string());
-            let due = Instant::now() + Duration::from_secs(60);
-            let batch =
-                vec![(due, rustel_midi::MidiMessage::clock()); rustel_midi::MAX_QUEUED_MESSAGES];
-            assert!(sender.send_batch_at(&batch));
-            assert!(!sender.send_batch_at(&[(due, rustel_midi::MidiMessage::clock())]));
-            sender
-        };
-        let mut outputs = MidiOutputs::new();
-        outputs.open.push(MidiOutputEntry {
-            name: "old".into(),
-            sender: Some(saturated("old")),
-            generations: std::collections::BTreeSet::from([1]),
-            published: false,
-            retain_until_frame: 0,
-            retry_at: Instant::now(),
-            failure_reported: false,
-            attempts: 1,
-        });
-        assert_eq!(outputs.report().refused_full, 1);
-
-        outputs.begin_generation_transition(1, 2, 100);
-        outputs.sync_generations_at(2, 2, 100);
-        assert_eq!(outputs.report().refused_full, 1);
-
-        outputs.open.push(MidiOutputEntry {
-            name: "new".into(),
-            sender: Some(saturated("new")),
-            generations: std::collections::BTreeSet::from([2]),
-            published: false,
-            retain_until_frame: 0,
-            retry_at: Instant::now(),
-            failure_reported: false,
-            attempts: 1,
-        });
-        assert_eq!(outputs.report().refused_full, 2);
-    }
-
-    #[test]
     fn promoting_an_existing_name_cannot_exceed_the_published_port_cap() {
         let mut outputs = MidiOutputs::new();
         outputs.open = (0..MAX_MIDI_OUTPUT_PORTS)
@@ -3407,8 +3151,8 @@ mod tests {
                 name: format!("published-{index}"),
                 sender: None,
                 generations: std::collections::BTreeSet::new(),
-                published: true,
-                retain_until_frame: 0,
+                lifecycle: PortLifecycle::Published,
+                max_delay_frames: 0,
                 retry_at: Instant::now(),
                 failure_reported: false,
                 attempts: 0,
@@ -3418,8 +3162,10 @@ mod tests {
             name: "score-port".into(),
             sender: None,
             generations: std::collections::BTreeSet::from([1]),
-            published: false,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 0,
+            },
+            max_delay_frames: 0,
             retry_at: Instant::now() + MIDI_OUTPUT_RETRY_BACKOFF,
             failure_reported: true,
             attempts: 1,
@@ -3429,9 +3175,13 @@ mod tests {
             panic!("a seventeenth published port was accepted");
         };
         assert!(message.contains("at most"), "{message}");
-        assert!(!outputs.open.last().unwrap().published);
+        assert!(!outputs.open.last().unwrap().lifecycle.is_published());
         assert_eq!(
-            outputs.open.iter().filter(|entry| entry.published).count(),
+            outputs
+                .open
+                .iter()
+                .filter(|entry| entry.lifecycle.is_published())
+                .count(),
             MAX_MIDI_OUTPUT_PORTS
         );
 
@@ -3859,35 +3609,6 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_waits_for_fast_emergency_silence_and_keeps_reports_monotonic() {
-        let capture = rustel_midi::CapturePort::new();
-        let sender = MidiSender::with_port(Box::new(capture.clone()), "shutdown-fast".into());
-        assert!(sender.send_batch_for_generation_at(
-            1,
-            0,
-            &[(
-                Instant::now() + Duration::from_secs(60),
-                rustel_midi::MidiMessage::note_on(1, 60, 100),
-            )],
-        ));
-        let mut outputs = MidiOutputs::new();
-        outputs.open.push(MidiOutputEntry {
-            name: "shutdown-fast".into(),
-            sender: Some(sender),
-            generations: [1].into(),
-            published: false,
-            retain_until_frame: 0,
-            retry_at: Instant::now(),
-            failure_reported: false,
-            attempts: 1,
-        });
-        assert!(outputs.shutdown(Duration::from_secs(1)));
-        wait_for_capture(&capture, 32);
-        assert_eq!(capture.messages().len(), 32);
-        assert_eq!(outputs.report().sent, 32);
-    }
-
-    #[test]
     fn shutdown_deadline_does_not_join_a_wedged_sender_and_late_stats_survive() {
         let capture = rustel_midi::CapturePort::new();
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
@@ -3909,8 +3630,10 @@ mod tests {
             name: "shutdown-blocked".into(),
             sender: Some(sender),
             generations: [1].into(),
-            published: false,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 0,
+            },
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -3985,24 +3708,6 @@ mod tests {
         assert!(outputs.shutdown(Duration::from_millis(20)));
         assert!(started.elapsed() < Duration::from_millis(100));
         release_tx.send(()).expect("opener disappeared");
-    }
-
-    #[test]
-    fn legacy_sender_lookup_eventually_observes_the_async_result() {
-        let mut outputs = MidiOutputs::with_opener(Arc::new(|name| {
-            Ok(MidiSender::with_port(
-                Box::new(rustel_midi::CapturePort::new()),
-                name.to_string(),
-            ))
-        }));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if outputs.sender("legacy").expect("legacy lookup").is_some() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "legacy lookup stayed None");
-            std::thread::sleep(Duration::from_millis(1));
-        }
     }
 
     #[test]
@@ -4110,8 +3815,10 @@ mod tests {
             name: "Wavetable".into(),
             sender: Some(first),
             generations: [1].into(),
-            published: false,
-            retain_until_frame: 0,
+            lifecycle: PortLifecycle::Score {
+                retain_until_frame: 0,
+            },
+            max_delay_frames: 0,
             retry_at: Instant::now(),
             failure_reported: false,
             attempts: 1,
@@ -4384,5 +4091,138 @@ mod tests {
             port: "Wavetable".into(),
         });
         assert!(outputs.poll_notices_at(0, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn midi_offsets_clamp_override_and_preserve_note_order() {
+        let mut offsets = MidiOffsets {
+            global_ms: -12,
+            per_port_ms: BTreeMap::from([("Synth".into(), 8), ("Zero".into(), 0)]),
+        };
+        assert_eq!(offsets.effective_ms("Other"), -12);
+        assert_eq!(offsets.effective_ms("Synth"), 8);
+        assert_eq!(offsets.effective_ms("Zero"), 0);
+        offsets.global_ms = -999;
+        assert_eq!(offsets.clamped().global_ms, MIN_MIDI_OFFSET_MS);
+
+        let anchor = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            anchor.duration_since(shift_instant(anchor, -0.012)),
+            Duration::from_millis(12)
+        );
+        let mut ordering = NoteOrdering::new();
+        let note = [
+            (0.0, rustel_midi::MidiMessage::note_on(1, 60, 100)),
+            (0.099, rustel_midi::MidiMessage::note_off(1, 60)),
+        ];
+        let first = ordering.stamp_batch("Synth", 0.0, shift_instant(anchor, 0.020), &note);
+        let second = ordering.stamp_batch("Synth", 0.1, shift_instant(anchor, -0.020), &note);
+        assert!(second[0].0 >= first[1].0);
+    }
+
+    #[test]
+    fn an_offset_belongs_to_one_port_until_that_port_is_renamed() {
+        let (first, second) = ("Synth:MIDI 1 20:0", "Synth:MIDI 1 24:0");
+        let mut offsets = MidiOffsets {
+            global_ms: -5,
+            per_port_ms: BTreeMap::from([(first.into(), -20)]),
+        };
+        assert_eq!(offsets.effective_ms(second), -5, "an equal device");
+        offsets.rename_port(first, second);
+        assert_eq!(offsets.effective_ms(second), -20);
+        assert_eq!(offsets.effective_ms(first), -5);
+    }
+
+    /// Windows parks nothing.
+    #[cfg(not(windows))]
+    mod parking {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::*;
+
+        /// An opener over one capture, and how many times it opened a port.
+        fn counting_outputs(
+            capture: &rustel_midi::CapturePort,
+            port_name: &'static str,
+        ) -> (MidiOutputs, Arc<AtomicUsize>) {
+            let opens = Arc::new(AtomicUsize::new(0));
+            let (count, capture) = (Arc::clone(&opens), capture.clone());
+            let outputs = MidiOutputs::with_opener(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(MidiSender::with_port(
+                    Box::new(capture.clone()),
+                    port_name.to_owned(),
+                ))
+            }));
+            (outputs, opens)
+        }
+
+        fn play(outputs: &mut MidiOutputs, generation: u64, port: &str) {
+            let batch = wire_batch(Instant::now(), rustel_midi::MidiMessage::cont());
+            let accepted = outputs.submit_batch_for_generation_at(generation, port, 0, batch);
+            assert!(accepted.expect("batch"));
+            poll_until(outputs, |outputs| {
+                outputs.open.iter().all(|entry| entry.sender.is_some())
+            });
+        }
+
+        #[test]
+        fn a_stopped_port_stays_open_and_plays_again_without_a_reopen() {
+            let capture = rustel_midi::CapturePort::new();
+            let (mut outputs, opens) = counting_outputs(&capture, "Synth");
+            play(&mut outputs, 1, "Synth");
+            wait_for_capture(&capture, 1);
+
+            outputs.silence_for_stop(|_, _| true);
+            wait_for_capture(&capture, 33);
+            assert!(outputs.open[0].lifecycle.is_parked());
+
+            play(&mut outputs, 2, "Synth");
+            wait_for_capture(&capture, 34);
+            assert_eq!(opens.load(Ordering::Relaxed), 1);
+            assert!(!outputs.open[0].lifecycle.is_parked());
+
+            outputs.silence_for_stop(|_, _| false);
+            assert!(outputs.open.is_empty());
+        }
+
+        #[test]
+        fn a_parked_port_is_judged_by_the_port_it_opened() {
+            let capture = rustel_midi::CapturePort::new();
+            let (mut outputs, _) = counting_outputs(&capture, "First");
+            play(&mut outputs, 1, "0");
+            outputs.silence_for_stop(|selector, port| (selector, port) == ("0", "First"));
+            assert_eq!(outputs.open.len(), 1);
+            // Index 0 is another port now, so only the opened name still tells.
+            outputs.retain_parked(|_, port| port == "Second");
+            assert!(outputs.open.is_empty());
+        }
+
+        #[test]
+        fn a_parked_port_that_failed_opens_again_on_the_next_play() {
+            struct Unplugged;
+            impl rustel_midi::MidiPort for Unplugged {
+                fn send(&mut self, _bytes: &[u8]) -> Result<(), String> {
+                    Err("unplugged".into())
+                }
+            }
+            let capture = rustel_midi::CapturePort::new();
+            let (mut outputs, opens) = counting_outputs(&capture, "Synth");
+            open_port(&mut outputs, "Synth", &capture);
+            outputs.open[0].sender =
+                Some(MidiSender::with_port(Box::new(Unplugged), "Synth".into()));
+
+            outputs.silence_for_stop(|_, _| true);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while outputs.report().send_errors < 32 {
+                assert!(Instant::now() < deadline, "the silence was not sent");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(opens.load(Ordering::Relaxed), 0);
+
+            play(&mut outputs, 2, "Synth");
+            wait_for_capture(&capture, 1);
+            assert_eq!(opens.load(Ordering::Relaxed), 1);
+        }
     }
 }

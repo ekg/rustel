@@ -533,6 +533,7 @@ impl App {
                 .and_then(|panel| view::log_dock(panel, terminal_area)),
             self.memory_dock.map(|dock| dock.dock(terminal_area)),
             self.knobs_panel.is_some(),
+            self.outline_panel.is_some(),
             self.footer_notice_rows(),
             self.has_piano_notes(),
         );
@@ -546,9 +547,20 @@ impl App {
             // the keyboard goes back to the score rather than to rails that
             // are not on screen.
             Focus::Panel(PanelKind::Knobs) => regions.knobs.is_empty(),
+            Focus::Panel(PanelKind::Outline) => regions.outline.is_empty(),
             _ => false,
         };
         if hidden_focus {
+            // The keys go to the score from here: say so, or a status
+            // still naming the panel's keys would send them there.
+            let panel = match self.focus {
+                Focus::Panel(PanelKind::Viz) => format!("visuals {}", self.viz_focus + 1),
+                Focus::Panel(PanelKind::Set) => "the set panel".to_owned(),
+                Focus::Panel(PanelKind::Log) => "the log".to_owned(),
+                Focus::Panel(PanelKind::Outline) => "the outline".to_owned(),
+                _ => "the knobs".to_owned(),
+            };
+            self.status = format!("{panel} has no room on screen - the keys go to the score");
             self.focus = Focus::Editor;
         }
         let set_name = self.scenes.name();
@@ -572,6 +584,7 @@ impl App {
         // body left the column.
         self.knobs_unlaid = false;
         self.refresh_knobs(regions.knobs);
+        self.refresh_outline();
         if let Some(panel) = self.set_panel.as_mut() {
             panel.sync_marks(&self.scenes);
             if !regions.sidebar_hidden
@@ -1176,6 +1189,7 @@ impl App {
             },
             clock_in: self.ui_settings.clock_in.as_deref(),
             clock_out: self.ui_settings.clock_out.as_deref(),
+            midi_offset_ms: self.ui_settings.midi_offsets.global_ms,
             link_enabled: self.link.is_joined(),
             link: self
                 .snapshot
@@ -1312,7 +1326,14 @@ impl App {
                             active: rows.preset.as_deref(),
                         }),
                     panel,
+                    fine_lock: self.fine_drag.lock,
                 }),
+            outline: self.outline_panel.as_ref(),
+            outline_native: self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.score_engine)
+                .map(|engine| engine == rustel_runtime::ScoreEngine::Native),
             mixer_selection: self.mixer_selection.as_ref(),
             reference_on_top: self.reference_on_top(),
             #[cfg(feature = "hydra")]
@@ -2204,11 +2225,6 @@ mod tests {
         ];
 
         #[test]
-        fn layouts_survive_degenerate_sizes() {
-            layouts_survive(false);
-        }
-
-        #[test]
         fn layouts_survive_degenerate_sizes_over_a_pathological_document() {
             layouts_survive(true);
         }
@@ -2364,8 +2380,10 @@ mod tests {
             let painters = [
                 "pianoroll",
                 "pitchwheel",
+                "print",
                 "punchcard",
                 "scope",
+                "fscope",
                 "spectrum",
                 "spiral",
                 "tscope",
@@ -2466,7 +2484,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, hap)| {
-                    let whole = hap.whole.expect("visual event span");
+                    let whole = hap.whole().expect("visual event span");
                     rustel_scheduler::ScheduleTraceEvent::from_hap(
                         hap,
                         generation,

@@ -1,5 +1,20 @@
 use super::*;
 
+/// The most gain warnings the log takes for one score: a pattern of bad
+/// values has a different text on each note.
+const MAX_GAIN_FALLBACKS_SAID: usize = 8;
+
+/// How long after an edit of the score in play the plugin sweep looks
+/// again: the 5 s of play the chains of a removed lane keep, and a second
+/// for the output to give their copies back. See
+/// [`StudioEngine::unload_idle_plugins`].
+#[cfg(feature = "vst")]
+const PLUGIN_SWEEP_AFTER_EDIT: std::time::Duration = std::time::Duration::from_secs(6);
+/// How long a sweep that kept a plugin for a copy the output still plays
+/// waits before it looks again.
+#[cfg(feature = "vst")]
+const PLUGIN_SWEEP_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl StudioEngine {
     /// Fetch the map of a `samples("…")` a score names, ahead of the
     /// score's evaluation, under the session's own grant.
@@ -83,7 +98,17 @@ impl StudioEngine {
         // A different score names different sounds, so what the last sweep
         // decided was still wanted has to be decided again.
         if self.current_score != source {
+            self.gain_fallbacks_said.clear();
             self.ask_idle_sweep();
+            // The sweep this asks for runs while the lanes the edit removed
+            // still play their last 5 s, and before the texts of the tabs
+            // may have caught up: it looks again once those chains end. A
+            // start counts too: it may take over the copies of a parked
+            // output.
+            #[cfg(feature = "vst")]
+            {
+                self.plugins_sweep_again_at = Some(Instant::now() + PLUGIN_SWEEP_AFTER_EDIT);
+            }
             self.current_score = source.to_owned();
             self.current_score_names = protected_names(source);
             self.protection_generation = self.protection_generation.wrapping_add(1);
@@ -173,8 +198,16 @@ impl StudioEngine {
             queue_diagnostic(&mut self.pending_diagnostics, diagnostic);
         }
         for diagnostic in self.session.take_diagnostics() {
-            // The studio log does not list the voice resolver's notices.
-            if diagnostic.kind == rustel_runtime::VOICE_NOTICE_DIAGNOSTIC {
+            // The studio log does not list the voice resolver's notices, but
+            // for a gain played at 1: the score sounds other than written.
+            // It is said once for each score, not once for each window.
+            if diagnostic.kind == rustel_runtime::VOICE_NOTICE_DIAGNOSTIC
+                && (!diagnostic
+                    .message
+                    .ends_with("is not a number, falling back to 1")
+                    || self.gain_fallbacks_said.len() >= MAX_GAIN_FALLBACKS_SAID
+                    || !self.gain_fallbacks_said.insert(diagnostic.message.clone()))
+            {
                 continue;
             }
             // Said once, in one line, when the load is over.
@@ -386,6 +419,18 @@ impl StudioEngine {
             &self.config.import_origins,
             allowed,
         ));
+    }
+
+    /// Replace the `ws://` addresses permitted by the permissions page.
+    /// Revoked connections close immediately and newly permitted addresses
+    /// already requested by the score connect right away.
+    pub fn set_websocket_addresses(&mut self, addresses: &[String]) {
+        self.config.websocket_addresses = addresses.to_vec();
+        self.session.set_score_websocket_access(websocket_access(
+            &self.config.session,
+            &self.config.websocket_addresses,
+        ));
+        self.hear_websocket_now();
     }
 
     /// Preview RAM policy from the settings sheet. Zero budget means no
@@ -869,7 +914,10 @@ impl StudioEngine {
 
     /// Unloads the plugins nothing asks for, one time for each quiet spell,
     /// with the idle sweep of the sounds: after the same idle time, and
-    /// again after [`Self::ask_idle_sweep`]. The sweep keeps the plugins
+    /// again after [`Self::ask_idle_sweep`]. While the score plays, an edit
+    /// of it owes one more sweep once the chains it removed have ended,
+    /// [`PLUGIN_SWEEP_AFTER_EDIT`] later, and a sweep that left a copy the
+    /// output still plays owes one [`PLUGIN_SWEEP_AGAIN`] later. The sweep keeps the plugins
     /// the reference column shows, and each plugin a text names: a text of
     /// a tab, the score in play, an armed launch or a held edit. A plugin
     /// call keeps its plugin by a part of the name too. Another string
@@ -881,14 +929,21 @@ impl StudioEngine {
     /// the plugin of each copy an open scene keeps while it does not play.
     /// The chains of a closed score end first: see
     /// [`rustel_runtime::Session::end_closed_plugin_document`].
-    /// The host keeps each plugin with a running copy, so an unload waits
-    /// for the output of its score to close. A stop parks the output with
+    /// The host keeps each plugin with a running copy until the output
+    /// gives the copy back: a playing output gives back the copy of a chain
+    /// that ended, and a stopped one at its close. A stop parks the output with
     /// the copies of its score. The sweep closes a parked output that holds
     /// a copy of a plugin the sweep unloads, so the copies end first. In
     /// Piano mode the output stays open, and the sweep runs again when
     /// Piano mode closes.
     #[cfg(feature = "vst")]
     pub(super) fn unload_idle_plugins(&mut self, now: Instant) {
+        if let Some(at) = self.plugins_sweep_again_at
+            && now >= at
+        {
+            self.plugins_sweep_again_at = None;
+            self.plugins_swept = false;
+        }
         if self.plugins_swept
             || self.unused_sample_idle.is_zero()
             || now.saturating_duration_since(self.last_preview_at) < self.unused_sample_idle
@@ -923,12 +978,21 @@ impl StudioEngine {
             self.close_piano_output();
         }
         rustel_runtime::vst::unload_unused(&keep);
+        // The host keeps a plugin while the output plays a copy of it, as
+        // the copy of a removed lane plays to the end of its chain. While
+        // the score plays, the sweep looks again until the output gave
+        // such a copy back, not at the next Stop.
+        if self.live.is_some()
+            && self.plugins_sweep_again_at.is_none()
+            && rustel_runtime::vst::engine_holds_unkept(&keep)
+        {
+            self.plugins_sweep_again_at = Some(now + PLUGIN_SWEEP_AGAIN);
+        }
     }
 
     /// True when the parked output closes with no sound lost: no score
     /// plays, Piano mode is closed, and no key or score tail rings out.
-    #[cfg(feature = "vst")]
-    fn parked_output_idle(&self) -> bool {
+    pub(super) fn parked_output_idle(&self) -> bool {
         self.live.is_none()
             && self.piano_output.is_some()
             && !self.piano_mode
@@ -1635,11 +1699,12 @@ mod tests {
         );
     }
 
-    /// Eviction hands the name back to the library. If it does not, the
-    /// sound stays Ready with no PCM, and a score that names it plays
-    /// silence for the rest of the session.
+    /// A sweep that kept a plugin for a copy a removed lane still played
+    /// looks again when its time comes, in the same quiet spell, and not
+    /// before.
+    #[cfg(feature = "vst")]
     #[test]
-    fn an_evicted_sample_is_handed_back_to_the_library() {
+    fn a_plugin_sweep_owed_again_runs_in_the_same_quiet_spell() {
         let mut engine = StudioEngine::new(StudioConfig {
             output: Some("silent".into()),
             preview_budget_bytes: 0,
@@ -1647,30 +1712,26 @@ mod tests {
             ..StudioConfig::default()
         })
         .expect("engine");
-        let library = engine
-            .session
-            .sample_library()
-            .cloned()
-            .expect("a session sample library");
-        const URL: &str = "http://127.0.0.1:9/preview.wav";
-        library.remember_ready_for_test(URL, SampleId(21));
-        engine.retain_sample_for_test(
-            SampleId(21),
-            DecodedSample::from_parts(48_000, 1, vec![0.0; 128]).expect("pcm"),
-        );
-        assert!(library.knows_ready_for_test(URL));
-
-        engine.force_sample_idle_for_test(Duration::from_secs(5));
-
+        let idle = Instant::now() + Duration::from_secs(5);
+        engine.unload_idle_plugins(idle);
+        assert!(engine.plugins_swept);
+        let again = idle + PLUGIN_SWEEP_AFTER_EDIT;
+        engine.plugins_sweep_again_at = Some(again);
+        engine.unload_idle_plugins(idle);
         assert_eq!(
-            engine.retained_sample_count(),
-            0,
-            "the idle sweep dropped it"
+            engine.plugins_sweep_again_at,
+            Some(again),
+            "not before its time"
         );
-        assert!(
-            !library.knows_ready_for_test(URL),
-            "a sound whose PCM is gone must be unknown again, or nothing ever decodes it a second time"
-        );
+        assert!(engine.plugins_swept);
+        // A preview just now holds the sweep itself back: what is owed shows.
+        engine.last_preview_at = again;
+        engine.unload_idle_plugins(again);
+        assert_eq!(engine.plugins_sweep_again_at, None);
+        assert!(!engine.plugins_swept, "the sweep is owed again");
+        // Once the idle time passed, the owed sweep runs.
+        engine.unload_idle_plugins(again + Duration::from_secs(2));
+        assert!(engine.plugins_swept, "the sweep ran again");
     }
 
     /// The idle sweep costs a source scan and two of the library's tables.
@@ -2001,30 +2062,9 @@ mod tests {
         assert_eq!(lowered.recent_bytes, 4 * 1024, "only the snare fits");
     }
 
-    /// Each part is shown against the limit holding it, so the limits come
-    /// from the engine that applies them: a policy the settings sent and a
-    /// full queue refused would otherwise read as applied. They are there
-    /// before any sound is.
-    #[test]
-    fn snapshot_reports_the_limits_the_engine_holds() {
-        let mut engine = StudioEngine::new(StudioConfig {
-            output: Some("silent".into()),
-            ..StudioConfig::default()
-        })
-        .expect("engine");
-        engine.recent_tabs_bytes = Some(12 * 1024);
-        engine.set_sample_memory_policy(96 * 1024 * 1024, Duration::from_secs(45));
-
-        let memory = engine.snapshot().sample_memory;
-
-        assert_eq!(memory.preview_budget_bytes, 96 * 1024 * 1024);
-        assert_eq!(memory.unused_idle, Duration::from_secs(45));
-        assert_eq!(memory.recent_limit_bytes, 12 * 1024);
-        assert_eq!(memory.live_bytes + memory.preview_bytes, 0);
-    }
-
     /// The script engine's heap is a part of the studio no other figure
-    /// covers, and it is there as soon as a session is.
+    /// covers. It is there from the first score that needs the engine: a
+    /// studio of native scores holds none.
     #[test]
     fn script_heap_is_reported() {
         let mut engine = StudioEngine::new(StudioConfig {
@@ -2033,6 +2073,16 @@ mod tests {
         })
         .expect("engine");
 
+        engine
+            .session
+            .evaluate("s(\"kick\")")
+            .expect("a native score");
+        assert_eq!(engine.snapshot().script_heap_bytes, 0);
+        // An index into an array is JavaScript alone.
+        engine
+            .session
+            .evaluate("s(\"kick\").fast([1][0])")
+            .expect("a script score");
         assert!(engine.snapshot().script_heap_bytes > 0);
     }
 

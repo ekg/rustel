@@ -101,9 +101,10 @@ fn plugin_words(words: &PluginWords) -> (Vec<String>, Vec<String>) {
                 Vec::new(),
             )
         }
-        PluginWords::Keys(name) => {
-            key_words(loaded(name).as_ref().map_or(&[], |plugin| plugin.params()))
-        }
+        PluginWords::Keys(name) => match loaded(name) {
+            Some(plugin) => key_words(plugin.params(), plugin.midi_ccs()),
+            None => key_words(&[], &[]),
+        },
         // The preset folder has the name of the plugin, not the name the
         // score wrote.
         PluginWords::Presets(name) => {
@@ -312,6 +313,50 @@ impl App {
             .editor
             .set_selection(crate::editor::Selection::caret(ByteOffset(inside)));
         Ok(())
+    }
+
+    /// Where the options object with `pair` goes in the plugin call that
+    /// opens at `open`, and the text that closes the call, when the call is
+    /// still open and holds only its name: `.vsti("Diva"` or `.vsti("Diva",`
+    /// with nothing after it on the line. A call closed, with more typed, or
+    /// with a name still open, gets none.
+    fn options_closing_open_call(&self, open: usize, pair: &str) -> Option<(usize, String)> {
+        let source = self.editor().source();
+        let code = rustel_runtime::lint::code_only(&source);
+        if members(&code, open, false).is_some() {
+            return None;
+        }
+        let rest = &source[open + 1..];
+        let quote = open + 1 + (rest.len() - rest.trim_start().len());
+        let &opening = source
+            .as_bytes()
+            .get(quote)
+            .filter(|&byte| matches!(byte, b'"' | b'\'' | b'`'))?;
+        let end = quote
+            + 1
+            + rustel_runtime::sounds::string_end(&source[quote + 1..], char::from(opening));
+        // A plain string ends on its own line: a quote on a line below
+        // closes another string.
+        let closed = source.as_bytes().get(end) == Some(&opening)
+            && (opening == b'`' || !source[quote..end].contains('\n'));
+        if !closed {
+            return None;
+        }
+        let line = source[end + 1..].split('\n').next().unwrap_or_default();
+        let (comma, after) = match line.trim_start().strip_prefix(',') {
+            Some(after) => (true, after),
+            None => (false, line),
+        };
+        if !after.trim().is_empty() {
+            return None;
+        }
+        Some(if comma {
+            let comma = end + 1 + line.find(',')?;
+            let gap = if after.is_empty() { " " } else { "" };
+            (comma + 1 + after.len(), format!("{gap}{{{pair}}})"))
+        } else {
+            (end + 1, format!(", {{{pair}}})"))
+        })
     }
 
     /// The plugin and the range of the key at the caret, when the caret is
@@ -782,11 +827,13 @@ impl App {
                 && matches!(panel.plugin_words(), Some(PluginWords::Keys(_)))
         });
         if keys && let Some((plugin, typed)) = self.plugin_key_at_caret() {
-            let params = match vst::host().resolve(&plugin, false) {
-                vst::Resolved::Ready(_, plugin) => plugin.params().to_vec(),
-                _ => Vec::new(),
+            let (params, midi_ccs) = match vst::host().resolve(&plugin, false) {
+                vst::Resolved::Ready(_, plugin) => {
+                    (plugin.params().to_vec(), plugin.midi_ccs().to_vec())
+                }
+                _ => (Vec::new(), Vec::new()),
             };
-            let text = VstTab::key_text(&params, &text)?;
+            let text = VstTab::key_text(&params, &midi_ccs, &text)?;
             let (_, open) = self.plugin_call_at_caret()?;
             let source = self.editor().source();
             let typed = typed.start.0..typed.end.0;
@@ -852,6 +899,15 @@ impl App {
             && matches!(row, Some(PluginRow::Param(_) | PluginRow::Preset(_)))
             && let Some((_, open)) = &call
         {
+            // A call still being typed, with only the name in it: the pick
+            // goes in after the name as its options object and closes the
+            // call, as a picked name closes a call left open.
+            if let Some((at, ending)) = self.options_closing_open_call(*open, &text) {
+                let _ = self
+                    .editor_mut()
+                    .set_selection(crate::editor::Selection::caret(ByteOffset(at)));
+                return Some(ending);
+            }
             let Some((range, kept)) = parameter_edit(&self.editor().source(), *open, &text, None)
             else {
                 self.status =
@@ -889,10 +945,38 @@ impl App {
             text
         };
         let caret = self.editor().primary_selection().head.0;
-        Some(match text.strip_prefix('.') {
-            Some(call) if self.editor().source()[..caret].ends_with('.') => call.to_owned(),
-            _ => text,
-        })
+        let Some(link) = text.strip_prefix('.') else {
+            return Some(text);
+        };
+        if self.editor().source()[..caret].ends_with('.') {
+            return Some(link.to_owned());
+        }
+        // A plugin call opened with no name yet takes the name, not a
+        // second call inside it.
+        if let Some((callee, _, 0)) = self.enclosing_call_argument_at_caret()
+            && matches!(callee.as_str(), "vst" | "vsti")
+            && let Some(name) = open_plugin.as_ref().map(|(name, _, _)| name)
+        {
+            let source = self.editor().source();
+            let open = source[..caret].rfind('(')?;
+            if source[open + 1..caret].trim().is_empty() {
+                return Some(format!("{name:?}"));
+            }
+        }
+        match self.link_place_at_caret() {
+            LinkPlace::Here => {}
+            LinkPlace::After(at) => {
+                let _ = self
+                    .editor_mut()
+                    .set_selection(crate::editor::Selection::caret(ByteOffset(at)));
+            }
+            LinkPlace::Open(callee) => {
+                self.status = format!("close the {callee}( call first: the plugin goes after it");
+                self.dirty_frame = true;
+                return None;
+            }
+        }
+        Some(text)
     }
 
     /// The turn loop reads the plugin list for the vst tab at
@@ -1325,6 +1409,7 @@ mod tests {
             categories: "Synth".into(),
             status: Status::Ready,
             params: vec![param].into(),
+            midi_ccs: std::sync::Arc::default(),
             instrument: true,
             running: 0,
             load_time: std::time::Duration::ZERO,
@@ -1465,5 +1550,108 @@ mod tests {
                 .as_deref(),
             Some(".vsti(\"Serum 2\")")
         );
+    }
+
+    /// Enter on a preset with the caret in a call of the plugin that holds
+    /// only its name so far writes the options object and closes the call.
+    #[test]
+    fn a_preset_picked_in_a_call_left_open_closes_it() {
+        // The score after the pick goes in where the caret was put.
+        let pick = |marked: &str| {
+            let caret = marked.find('|').expect("the caret");
+            let mut app = vst_app(&format!("{}\n", marked.replace('|', "")), caret);
+            let panel = app.reference_panel.as_mut().expect("the vst tab");
+            panel.vst.show_section(VstSection::Presets);
+            panel.vst.selected = 1;
+            let text = app.plugin_text_at_caret("preset: \"Lead\"".into())?;
+            let mut source = app.editor().source().to_owned();
+            source.insert_str(app.editor().primary_selection().head.0, &text);
+            // The first line: the fixture's own lines follow.
+            source.lines().next().map(str::to_owned)
+        };
+        let lead = "$: n(\"c\").vsti(\"Serum 2\", {preset: \"Lead\"})";
+        for marked in [
+            "$: n(\"c\").vsti(\"Serum 2\"|",
+            "$: n(\"c\").vsti(\"Serum 2\",|",
+            "$: n(\"c\").vsti(\"Serum 2\"|,",
+            "$: n(\"c\").vsti(\"Serum 2\", |",
+            "$: n(\"c\").vsti(\"Ser|um 2\"",
+            "$: n(\"c\").vs|ti(\"Serum 2\"",
+        ] {
+            assert_eq!(pick(marked).as_deref(), Some(lead), "{marked}");
+        }
+        // A call that holds more than its name, or a name still open, is
+        // not guessed at.
+        for marked in [
+            "$: n(\"c\").vsti(\"Serum 2\", {gain: 1|",
+            "$: n(\"c\").vsti(\"Serum 2\"|, {gain: 1",
+            "$: n(\"c\").vsti(\"Serum 2\n$: s(\"|",
+        ] {
+            assert_eq!(pick(marked), None, "{marked}");
+        }
+    }
+
+    /// A plugin call picked with the caret in another call's arguments
+    /// goes after that call, never inside it. An empty plugin call takes
+    /// the name. A call with no `)` yet says so and writes nothing.
+    #[test]
+    fn a_picked_plugin_call_never_nests_in_a_call() {
+        let call = ".vsti(\"Serum 2\")";
+        let pick = |marked: &str| {
+            let caret = marked.find('|').expect("the caret");
+            let mut app = vst_app(&marked.replace('|', ""), caret);
+            let text = app.plugin_text_at_caret(call.into());
+            let at = app.editor().primary_selection().head.0;
+            (text, at, app.status.clone())
+        };
+
+        let closed = "$: n(\"c\").vst(\"OTT\", { gain: 1| })\n";
+        let (text, at, _) = pick(closed);
+        assert_eq!(text.as_deref(), Some(call));
+        assert_eq!(at, closed.find(" })").expect("the end") + 2, "after the )");
+
+        let (text, _, _) = pick("$: n(\"c\").vsti(|");
+        assert_eq!(text.as_deref(), Some("\"Serum 2\""), "the name only");
+
+        let (text, _, status) = pick("$: n(\"c\").vst(\"OTT\", { gain: 1 |");
+        assert_eq!(text, None);
+        assert!(status.starts_with("close the vst( call first"), "{status}");
+
+        let at_name = "$: n(\"c\").gain|(0.2)\n";
+        let (text, at, _) = pick(at_name);
+        assert_eq!(text.as_deref(), Some(call));
+        assert_eq!(at, at_name.find(")\n").expect("the end"), "after the )");
+
+        let free = "$: n(\"c\"|)\n";
+        let (text, at, _) = pick(free);
+        assert_eq!(text.as_deref(), Some(call));
+        assert_eq!(at, free.find(")\n").expect("the end"), "after s's )");
+
+        let defined = "function f(x) { return n(\"c\"|) }\n";
+        let (text, at, _) = pick(defined);
+        assert_eq!(text.as_deref(), Some(call));
+        assert_eq!(
+            at,
+            defined.find(") }").expect("n's end"),
+            "after n's ), not f's"
+        );
+
+        let operator = "$: x instanceof (n(\"c\"|))\n";
+        let (text, at, _) = pick(operator);
+        assert_eq!(text.as_deref(), Some(call));
+        assert_eq!(
+            at,
+            operator.find("))").expect("n's end"),
+            "after n's ), not the brackets'"
+        );
+
+        let split = "$: n(\"c\").gain|\n  (0.2)\n";
+        let (text, at, _) = pick(split);
+        assert_eq!(text.as_deref(), Some(call));
+        assert_eq!(at, split.find(")\n").expect("the end"), "across the line");
+
+        let (text, at, _) = pick("$: n(\"c\").|");
+        assert_eq!(text.as_deref(), Some("vsti(\"Serum 2\")"));
+        assert_eq!(at, "$: n(\"c\").".len());
     }
 }

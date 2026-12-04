@@ -123,11 +123,23 @@ pub(crate) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
 /// rewrote it), so this sees only the single-quoted form the docs use.
 const LITERAL_STRING_CONTROLS: &[&str] = &["byteBeatExpression", "bbexpr", "bb"];
 
+fn hr_value_opt_pat<F>(f: F) -> F
+where
+    F: for<'js> Fn(
+        Ctx<'js>,
+        rquickjs::Value<'js>,
+        rquickjs::function::Opt<rquickjs::Value<'js>>,
+    ) -> NativeResult<'js>,
+{
+    f
+}
+
 pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Result<(), String> {
     let globals = surface.globals.clone();
     let proto = surface.proto.clone();
     let set_canonical_polymeter_pace = surface.set_canonical_polymeter_pace.clone();
     let set_canonical_zoom = surface.set_canonical_zoom.clone();
+    let helpers = InstallHelpers::compile(&ctx)?;
     // -- prototype installation order -------------------------------
     //
     // Assignments onto `Pattern.prototype` land in a fixed order, and
@@ -148,7 +160,7 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
         if !registration.declared_in.is_extension() {
             continue;
         }
-        install_combinator(&ctx, &proto, &globals, name, registration.clone())?;
+        install_combinator(&ctx, &helpers, &proto, &globals, name, registration)?;
     }
 
     for name in registry().names() {
@@ -156,7 +168,7 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
         if registration.declared_in != rustel_core::register::DeclaredIn::PatternModule {
             continue;
         }
-        install_combinator(&ctx, &proto, &globals, name, registration.clone())?;
+        install_combinator(&ctx, &helpers, &proto, &globals, name, registration)?;
         // Raw swing, range/range2, apply/when/never/always, the stepwise
         // pairs, and canonical shrink/grow are installed later through
         // private JavaScript register() calls. Reserve their
@@ -208,10 +220,8 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
     for name in control_registry().names() {
         let spec = control_registry()
             .get(name)
-            .expect("name came from the registry")
-            .clone();
+            .expect("name came from the registry");
         let literal = LITERAL_STRING_CONTROLS.contains(&name);
-        let method_spec = spec.clone();
         let method = Function::new(
             ctx.clone(),
             hr_this_rest(move |ctx, this, args| {
@@ -225,30 +235,30 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
                 // Spelling them separately is what lets a pattern go on one
                 // of them - `limit(slider(-6, -24, 0), "hard")` - which a
                 // string glued together cannot do.
-                let argument =
-                    match control_arguments(&method_spec, args.0, rquickjs::Value::is_undefined) {
-                        ControlArguments::Positional(values) => {
-                            let mut parts = Vec::with_capacity(values.len());
-                            for value in values {
-                                let (pattern, sidecar) = reify_bridged(&ctx, &value)?;
-                                sidecars.push(sidecar);
-                                parts.push(pattern);
-                            }
-                            let pattern = apply_control_method(
-                                &method_spec,
-                                &receiver,
-                                ControlArguments::Positional(parts),
-                            );
-                            return derive_wrapper(ctx, pattern, &sidecars);
+                let argument = match control_arguments(spec, args.0, rquickjs::Value::is_undefined)
+                {
+                    ControlArguments::Positional(values) => {
+                        let mut parts = Vec::with_capacity(values.len());
+                        for value in values {
+                            let (pattern, sidecar) = reify_bridged(&ctx, &value)?;
+                            sidecars.push(sidecar);
+                            parts.push(pattern);
                         }
-                        ControlArguments::Single(argument) => argument,
-                    };
+                        let pattern = apply_control_method(
+                            spec,
+                            receiver,
+                            ControlArguments::Positional(parts),
+                        );
+                        return derive_wrapper(ctx, pattern, &sidecars);
+                    }
+                    ControlArguments::Single(argument) => argument,
+                };
                 // `if (typeof value === 'undefined') return pat.fmap(withVal);`
                 let value = if let Some(value) = argument {
                     match value.as_string().filter(|_| literal) {
                         // A code expression: keep it whole.
                         Some(text) => Some(rustel_core::pure(rustel_core::Value::Str(
-                            text.to_string()?,
+                            text.to_string()?.into(),
                         ))),
                         None => {
                             let (pattern, sidecar) = reify_bridged(&ctx, &value)?;
@@ -259,8 +269,7 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
                 } else {
                     None
                 };
-                let pattern =
-                    apply_control_method(&method_spec, &receiver, ControlArguments::Single(value));
+                let pattern = apply_control_method(spec, receiver, ControlArguments::Single(value));
                 derive_wrapper(ctx, pattern, &sidecars)
             }),
         )
@@ -275,22 +284,60 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
                 &ctx,
                 name,
                 method.into_value(),
-                BuiltinMethod::Control(spec.clone()),
+                BuiltinMethod::Control(spec),
             )
             .map_err(|error| error.to_string())?;
         }
 
-        // `if (!pat) return reify(value).withValue(withVal);`
+        // Matches Strudel `createParam`: `func(value, pat)` builds a standalone
+        // control pattern when `pat` is falsy, or sets it on `pat` when supplied.
         let free = Function::new(
             ctx.clone(),
-            hr_value(move |ctx, value| {
-                let (value, sidecar) = reify_bridged(&ctx, &value)?;
+            hr_value_opt_pat(move |ctx, value, pat| {
+                let is_truthy_pat = pat.0.as_ref().is_some_and(|p| {
+                    !(p.is_undefined()
+                        || p.is_null()
+                        || p.as_bool() == Some(false)
+                        || p.as_number().is_some_and(|n| n == 0.0 || n.is_nan())
+                        || p.as_string()
+                            .is_some_and(|s| s.to_string().ok().is_some_and(|t| t.is_empty())))
+                });
+                if is_truthy_pat && let Some(pat_arg) = pat.0 {
+                    let (receiver, pat_sidecar) = reify_bridged(&ctx, &pat_arg)?;
+                    let mut sidecars = vec![pat_sidecar];
+                    let val = if value.is_undefined() {
+                        None
+                    } else {
+                        match value.as_string().filter(|_| literal) {
+                            Some(text) => Some(rustel_core::pure(rustel_core::Value::Str(
+                                text.to_string()?.into(),
+                            ))),
+                            None => {
+                                let (pattern, sidecar) = reify_bridged(&ctx, &value)?;
+                                sidecars.push(sidecar);
+                                Some(pattern)
+                            }
+                        }
+                    };
+                    let pattern =
+                        apply_control_method(spec, receiver, ControlArguments::Single(val));
+                    return derive_wrapper(ctx, pattern, &sidecars);
+                }
+                let (value, sidecar) = match value.as_string().filter(|_| literal) {
+                    Some(text) => (
+                        rustel_core::pure(rustel_core::Value::Str(text.to_string()?.into())),
+                        Sidecar::default(),
+                    ),
+                    None => reify_bridged(&ctx, &value)?,
+                };
                 let pattern = spec.standalone(&value);
                 derive_wrapper(ctx, pattern, &[sidecar])
             }),
         )
         .map_err(|e| e.to_string())?;
-        globals.set(name, free).map_err(|e| e.to_string())?;
+        globals.set(name, free.clone()).map_err(|e| e.to_string())?;
+        record_builtin_global(&ctx, name, free.into_value(), BuiltinGlobal::Control(spec))
+            .map_err(|error| error.to_string())?;
     }
 
     // -- combinators declared in the controls module (installed LAST) --
@@ -299,7 +346,7 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
         if registration.declared_in != rustel_core::register::DeclaredIn::ControlsModule {
             continue;
         }
-        install_combinator(&ctx, &proto, &globals, name, registration.clone())?;
+        install_combinator(&ctx, &helpers, &proto, &globals, name, registration)?;
     }
 
     // These are exact object aliases, not fresh
@@ -371,26 +418,20 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
     // supported syntax.
     for op in rustel_core::compose::ComposeOp::ALL {
         let op = *op;
-        if op == rustel_core::compose::ComposeOp::Set {
-            install_raw_set(&ctx, &proto)?;
-        }
-        if op == rustel_core::compose::ComposeOp::Keep {
-            install_raw_keep(&ctx, &proto)?;
-        }
-        if op == rustel_core::compose::ComposeOp::KeepIf {
-            install_raw_keepif(&ctx, &proto)?;
-        }
-        if op == rustel_core::compose::ComposeOp::Eqt {
-            install_raw_eqt(&ctx, &proto)?;
-        }
-        if op == rustel_core::compose::ComposeOp::Net {
-            install_raw_net(&ctx, &proto)?;
-        }
-        if op == rustel_core::compose::ComposeOp::And {
-            install_raw_and(&ctx, &proto)?;
-        }
-        if op == rustel_core::compose::ComposeOp::Or {
-            install_raw_or(&ctx, &proto)?;
+        let raw_composer = match op {
+            rustel_core::compose::ComposeOp::Set => Some(("_set", "(a, b) => b")),
+            rustel_core::compose::ComposeOp::Keep => Some(("_keep", "(a) => a")),
+            rustel_core::compose::ComposeOp::KeepIf => {
+                Some(("_keepif", "(a, b) => (b ? a : undefined)"))
+            }
+            rustel_core::compose::ComposeOp::Eqt => Some(("_eqt", "(a, b) => a === b")),
+            rustel_core::compose::ComposeOp::Net => Some(("_net", "(a, b) => a !== b")),
+            rustel_core::compose::ComposeOp::And => Some(("_and", "(a, b) => a && b")),
+            rustel_core::compose::ComposeOp::Or => Some(("_or", "(a, b) => a || b")),
+            _ => None,
+        };
+        if let Some((name, op_expr)) = raw_composer {
+            install_raw_composer(&ctx, &proto, name, op_expr)?;
         }
         let wrapper = rquickjs::Object::new(ctx.clone()).map_err(|e| e.to_string())?;
         for how in rustel_core::compose::Alignment::ALL {
@@ -422,7 +463,7 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
             }),
         )
         .map_err(|error| error.to_string())?;
-        install_composer(&ctx, &proto, op, wrapper, default_apply)?;
+        install_composer(&ctx, &helpers, &proto, op, wrapper, default_apply)?;
     }
 
     // The named shortcuts defined on top of the matrix:
@@ -529,7 +570,9 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
         }),
     )
     .map_err(|e| e.to_string())?;
-    proto.set("bite", bite).map_err(|e| e.to_string())?;
+    proto.set("bite", bite.clone()).map_err(|e| e.to_string())?;
+    record_builtin_method(&ctx, "bite", bite.into_value(), BuiltinMethod::Bite)
+        .map_err(|error| error.to_string())?;
 
     // ```js
     // export const arpWith = register('arpWith', (func, pat) =>
@@ -797,7 +840,7 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
                 for arg in &args.0 {
                     let (pattern, sidecar) = reify_bridged(&ctx, arg)?;
                     let function = pattern.as_pure().and_then(|v| match v {
-                        Value::Function(f) => Some(*f),
+                        Value::Function(f) => Some(std::sync::Arc::unwrap_or_clone(f)),
                         _ => None,
                     });
                     match function {
@@ -827,7 +870,14 @@ pub(super) fn install<'js>(ctx: Ctx<'js>, surface: &SemanticSurface<'js>) -> Res
             }),
         )
         .map_err(|e| e.to_string())?;
-        proto.set(name, f).map_err(|e| e.to_string())?;
+        proto.set(name, f.clone()).map_err(|e| e.to_string())?;
+        record_builtin_method(
+            &ctx,
+            name,
+            f.into_value(),
+            BuiltinMethod::Layer { keep_original },
+        )
+        .map_err(|e| e.to_string())?;
     }
 
     // -- the direct join surface ------------------------------------

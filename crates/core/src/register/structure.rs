@@ -235,20 +235,13 @@ const CONTROL: crate::reference::ReferenceEntry = crate::reference::ReferenceEnt
     name: "control",
     synonyms: &[],
     summary: "MIDI control: Sends a MIDI control change message.",
-    description: "MIDI control: Sends a MIDI control change message.",
-    params: &[
-        crate::reference::ReferenceParam {
-            name: "MIDI",
-            r#type: "number | Pattern",
-            description: "control number (0-127)",
-        },
-        crate::reference::ReferenceParam {
-            name: "MIDI",
-            r#type: "number | Pattern",
-            description: "controller value (0-127)",
-        },
-    ],
-    examples: &[],
+    description: "MIDI control: Sends a MIDI control change message.\nThe control number and the controller value go in one list, `[ccn, ccv]`; two separate numbers are refused, as on strudel.cc.",
+    params: &[crate::reference::ReferenceParam {
+        name: "[ccn, ccv]",
+        r#type: "number[] | Pattern",
+        description: "control number (0-127) and controller value (0 to 1, sent as 0-127)",
+    }],
+    examples: &["note(\"c3 e3\").control([74, 0.4])"],
     tags: &["external_io", "midi"],
     no_autocomplete: false,
     deprecated: false,
@@ -278,13 +271,13 @@ const AS: crate::reference::ReferenceEntry = crate::reference::ReferenceEntry {
 const WHEN_KEY: crate::reference::ReferenceEntry = crate::reference::ReferenceEntry {
     name: "whenKey",
     synonyms: &[],
-    summary: "Keyboard-triggered changes are unsupported in Rustel.",
-    description: "Rustel does not expose keyboard state to scores. whenKey returns the pattern unchanged without calling the supplied function.",
+    summary: "Applies a transformation while a key or key chord is held.",
+    description: "Applies `func` to the pattern while the named key or key chord is held in the host (such as Studio). Accepts single key names (\"j\", \"Space\", \"ArrowUp\"), colon chords (\"Control:j\"), or arrays ([\"Control\", \"j\"]).",
     params: &[
         crate::reference::ReferenceParam {
             name: "key",
             r#type: "string | Array",
-            description: "key or keys to listen for",
+            description: "key or chord to listen for",
         },
         crate::reference::ReferenceParam {
             name: "func",
@@ -292,7 +285,7 @@ const WHEN_KEY: crate::reference::ReferenceEntry = crate::reference::ReferenceEn
             description: "transformation function",
         },
     ],
-    examples: &[],
+    examples: &["s(\"bd(5,8)\").whenKey(\"Control:j\", x => x.fast(2))"],
     tags: &["external_io"],
     no_autocomplete: false,
     deprecated: false,
@@ -319,14 +312,10 @@ const FILTER: crate::reference::ReferenceEntry = crate::reference::ReferenceEntr
 const KEY_DOWN: crate::reference::ReferenceEntry = crate::reference::ReferenceEntry {
     name: "keyDown",
     synonyms: &[],
-    summary: "Keyboard-state queries are unsupported in Rustel.",
-    description: "Rustel does not expose keyboard state to scores. Applied to a pattern, keyDown replaces each event value with false regardless of which keys are pressed.",
-    params: &[crate::reference::ReferenceParam {
-        name: "key",
-        r#type: "string | Array",
-        description: "key or keys to test",
-    }],
-    examples: &[],
+    summary: "Returns true while the named key or key chord is held.",
+    description: "Maps each key name or key chord in the pattern to true while held in the host (such as Studio) and false otherwise. Accepts single keys (\"j\", \"Space\", \"ArrowUp\"), colon chords (\"Control:j\"), or arrays ([\"Control\", \"j\"]).",
+    params: &[],
+    examples: &["keyDown(\"Control:j\").pick([s(\"bd(5,8)\"), s(\"cp(3,8)\")])"],
     tags: &["external_io"],
     no_autocomplete: false,
     deprecated: false,
@@ -362,7 +351,8 @@ pub(super) fn register(r: &mut Registry) {
         false,
         crate::native_combinator!(|args, pat| {
             let name: std::sync::Arc<str> = match args.first() {
-                Some(crate::Value::Str(text)) => std::sync::Arc::from(text.as_str()),
+                // A handle of the text.
+                Some(crate::Value::Str(text)) => text.to_arc(),
                 Some(other) => std::sync::Arc::from(other.show().as_str()),
                 None => std::sync::Arc::from(""),
             };
@@ -381,10 +371,10 @@ pub(super) fn register(r: &mut Registry) {
         WHEN,
         3,
         false,
-        crate::native_combinator!(|args, pat| c::when(
+        super::native_transformer!(1, |args, func, pat| c::when(
             &pat,
             args.first().is_some_and(Value::js_truthy),
-            arg_function(args, 1)
+            func
         )),
     );
 
@@ -394,7 +384,7 @@ pub(super) fn register(r: &mut Registry) {
         APPLY,
         2,
         false,
-        crate::native_combinator!(|args, pat| c::apply(&pat, arg_function(args, 0))),
+        super::native_transformer!(0, |_args, func, pat| c::apply(&pat, func)),
     );
 
     add_fn(
@@ -403,10 +393,10 @@ pub(super) fn register(r: &mut Registry) {
         APPLY_N,
         3,
         false,
-        crate::native_combinator!(|args, pat| c::apply_n(
+        super::native_transformer!(1, |args, func, pat| c::apply_n(
             &pat,
             arg_number(args, 0) as i64,
-            arg_function(args, 1)
+            func
         )),
     );
 
@@ -416,10 +406,10 @@ pub(super) fn register(r: &mut Registry) {
         FIRST_OF,
         3,
         false,
-        crate::native_combinator!(|args, pat| c::first_of(
+        super::native_transformer!(1, |args, func, pat| c::first_of(
             &pat,
             arg_number(args, 0) as i64,
-            arg_function(args, 1)
+            func
         )),
     );
 
@@ -429,10 +419,10 @@ pub(super) fn register(r: &mut Registry) {
         LAST_OF,
         3,
         false,
-        crate::native_combinator!(|args, pat| c::last_of(
+        super::native_transformer!(1, |args, func, pat| c::last_of(
             &pat,
             arg_number(args, 0) as i64,
-            arg_function(args, 1)
+            func
         )),
     );
 
@@ -442,7 +432,7 @@ pub(super) fn register(r: &mut Registry) {
         JUX,
         2,
         false,
-        crate::native_combinator!(|args, pat| c::jux(&pat, arg_function(args, 0))),
+        super::native_transformer!(0, |_args, func, pat| c::jux(&pat, func)),
     );
 
     add_fn(
@@ -451,33 +441,33 @@ pub(super) fn register(r: &mut Registry) {
         JUX_BY,
         3,
         false,
-        crate::native_combinator!(|args, pat| c::jux_by(
+        super::native_transformer!(1, |args, func, pat| c::jux_by(
             &pat,
             arg_number(args, 0),
-            arg_function(args, 1)
+            func
         )),
     );
 
     add_fn(
         r,
-        &["juxFlipBy", "juxflipby"],
+        &["juxFlipBy", "juxflipby", "fluxBy", "fluxby"],
         JUX_FLIP_BY,
         3,
         false,
-        crate::native_combinator!(|args, pat| c::jux_flip_by(
+        super::native_transformer!(1, |args, func, pat| c::jux_flip_by(
             &pat,
             arg_number(args, 0),
-            arg_function(args, 1)
+            func
         )),
     );
 
     add_fn(
         r,
-        &["juxFlip", "juxflip"],
+        &["juxFlip", "juxflip", "flux"],
         JUX_FLIP,
         2,
         false,
-        crate::native_combinator!(|args, pat| c::jux_flip(&pat, arg_function(args, 0))),
+        super::native_transformer!(0, |_args, func, pat| c::jux_flip(&pat, func)),
     );
 
     add(
@@ -510,7 +500,11 @@ pub(super) fn register(r: &mut Registry) {
         WHEN_KEY,
         3,
         false,
-        crate::native_combinator!(|_args, pat| c::when_key(&pat)),
+        super::native_transformer!(1, |args, func, pat| c::when_key(
+            &pat,
+            args.first().unwrap_or(&Value::Undefined),
+            func
+        )),
     );
 
     add_predicate_fn(
@@ -526,7 +520,7 @@ pub(super) fn register(r: &mut Registry) {
         r,
         &["keyDown"],
         KEY_DOWN,
-        2,
+        1,
         false,
         crate::native_combinator!(|_args, pat| c::key_down(&pat)),
     );

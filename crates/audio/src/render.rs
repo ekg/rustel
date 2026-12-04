@@ -1,10 +1,14 @@
 //! Offline interleaved stereo PCM render helper.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::backend::{AudioBackend, OnsetEvent};
+
+/// Buffer size for WAV file writes so each 128-frame block does not trigger
+/// an OS write syscall.
+const WAV_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Render `frames` of stereo interleaved `f32` PCM at `sample_rate` using
 /// `backend` and the supplied onset list.
@@ -191,8 +195,11 @@ pub fn write_wav_reporting(
     format: WavSampleFormat,
 ) -> Result<usize, String> {
     let mut spoke_at = std::time::Instant::now();
+    let mut tick_count = 0u64;
+    let has_progress = progress.is_some();
     let mut observer = |tick: RenderTick<'_>| {
-        if spoke_at.elapsed() >= std::time::Duration::from_secs(2) {
+        tick_count += 1;
+        if (tick_count & 63) == 0 && spoke_at.elapsed() >= std::time::Duration::from_secs(2) {
             spoke_at = std::time::Instant::now();
             if let Some(report) = progress.as_deref_mut() {
                 report(tick.frames_written, tick.frames_total);
@@ -206,11 +213,12 @@ pub fn write_wav_reporting(
         frames,
         events,
         RenderControl {
-            observer: Some(&mut observer),
+            observer: has_progress.then_some(&mut observer as &mut dyn FnMut(RenderTick<'_>)),
             cancelled,
             finish: None,
             stop_when_silent,
             limiter: None,
+            fader: None,
         },
         format,
     )
@@ -249,6 +257,9 @@ pub struct RenderControl<'o, 'f> {
     /// Applied before observing, detecting silence and encoding. Its lookahead
     /// is compensated so the file keeps its original timing and length.
     pub limiter: Option<RenderLimiter>,
+    /// The master fader ahead of the limiter, as live: a gain from each frame
+    /// on, ramped over 10 ms as the live fader is.
+    pub fader: Option<&'f [(usize, f32)]>,
 }
 
 /// [`write_pcm16_wav`] under a [`RenderControl`].
@@ -311,9 +322,25 @@ pub fn write_wav_events_controlled(
     )
 }
 
+/// The gain of a fader timeline at `frame`: each step takes over from the
+/// one before over 10 ms, as the live fader ramps. Unity before the first.
+fn fader_gain(steps: &[(usize, f32)], frame: usize, sample_rate: u32) -> f32 {
+    let ramp = (sample_rate as usize / 100).max(1);
+    let at = steps.partition_point(|(from, _)| *from <= frame);
+    let Some(&(from, gain)) = at.checked_sub(1).and_then(|index| steps.get(index)) else {
+        return 1.0;
+    };
+    let before = at
+        .checked_sub(2)
+        .and_then(|index| steps.get(index))
+        .map_or(gain, |(_, gain)| *gain);
+    let progress = ((frame - from) as f32 / ramp as f32).min(1.0);
+    before + (gain - before) * progress
+}
+
 /// Stream a stems bounce beside `path`: [`stems_folder`] holds a `main.wav`
 /// with what [`write_wav_events_controlled`] would have written, plus one
-/// stereo WAV a sounding orbit, named `1.wav` upward. The stems tap every
+/// stereo WAV a sounding orbit, named by its orbit number. The stems tap every
 /// orbit after its delay, reverb, filter, duck and fader, before the
 /// limiter, so mastering stays in the DAW and the stems sum back to the
 /// unmastered main. Orbits that never sound leave no file. A backend
@@ -395,7 +422,7 @@ pub fn check_stems_folder(path: &Path) -> Result<(), String> {
 /// One orbit's WAV in a stems bounce. Every orbit gets a file up front, and
 /// the drop removes the ones that never sounded, whatever ended the bounce.
 struct StemTracks {
-    files: Vec<(PathBuf, File)>,
+    files: Vec<(PathBuf, BufWriter<File>)>,
     /// Copied from the backend's taps every block, so the cleanup at the
     /// end knows what sounded even when the bounce was interrupted.
     sounded: [bool; crate::scalar::MAX_ORBITS],
@@ -414,10 +441,12 @@ impl StemTracks {
     ) -> Result<Self, String> {
         let mut files = Vec::with_capacity(crate::scalar::MAX_ORBITS);
         for orbit in 0..crate::scalar::MAX_ORBITS {
-            let path = folder.join(format!("{}.wav", orbit + 1));
-            let mut file = File::create(&path).map_err(|error| error.to_string())?;
-            write_wav_header(&mut file, sample_rate, frames, 2, format)?;
-            files.push((path, file));
+            let path = folder.join(format!("{orbit}.wav"));
+            let file = File::create(&path)
+                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+            let mut writer = BufWriter::with_capacity(WAV_WRITE_BUFFER_BYTES, file);
+            write_wav_header(&mut writer, sample_rate, frames, 2, format)?;
+            files.push((path, writer));
         }
         Ok(Self {
             files,
@@ -434,10 +463,22 @@ impl StemTracks {
             .collect();
     }
 
-    /// Patch every stem's header to the frames the main file kept.
+    /// Flush every sounding stem writer so buffered frames reach disk.
+    fn flush(&mut self) -> Result<(), String> {
+        for (index, (_, writer)) in self.files.iter_mut().enumerate() {
+            if self.sounded[index] {
+                writer.flush().map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Patch every sounding stem's header to the frames the main file kept.
     fn finalise(&mut self, frames_written: usize, bytes_per_sample: u16) -> Result<(), String> {
-        for (_, file) in &mut self.files {
-            finalise_partial_wav(file, frames_written, 2, bytes_per_sample)?;
+        for (index, (_, writer)) in self.files.iter_mut().enumerate() {
+            if self.sounded[index] {
+                finalise_partial_wav(writer, frames_written, 2, bytes_per_sample)?;
+            }
         }
         Ok(())
     }
@@ -450,6 +491,7 @@ impl Drop for StemTracks {
                 // Close before removing: Windows refuses to unlink an open
                 // file.
                 let (path, file) = self.files.remove(index);
+                #[cfg_attr(target_arch = "wasm32", allow(clippy::drop_non_drop))]
                 drop(file);
                 let _ = std::fs::remove_file(path);
             }
@@ -478,6 +520,7 @@ fn write_render_wav_events(
         finish,
         stop_when_silent,
         limiter,
+        fader,
     } = control;
     let mut limiter = limiter.map(|config| {
         let processor = crate::Limiter::new(
@@ -561,7 +604,11 @@ fn write_render_wav_events(
         }
     }
 
-    let mut file = File::create(path).map_err(|error| error.to_string())?;
+    // The error names the file: "No such file or directory" alone sends a
+    // person hunting for which path it was.
+    let raw_file =
+        File::create(path).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let mut file = BufWriter::with_capacity(WAV_WRITE_BUFFER_BYTES, raw_file);
     write_wav_header(&mut file, sample_rate, frames, CHANNELS, format)?;
 
     // Silence only ends a render once the music has actually started: a score
@@ -592,10 +639,26 @@ fn write_render_wav_events(
         // beyond the requested end. The backend still sees its usual blocks.
         pcm[render_count * CHANNELS as usize..input_count * CHANNELS as usize].fill(0.0);
         input_offset += input_count;
+        if let Some(steps) = fader {
+            // Steps count file frames, which start after the pre-roll.
+            let first = input_offset - input_count - preroll;
+            for (index, frame) in pcm[..input_count * CHANNELS as usize]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let gain = fader_gain(steps, first + index, sample_rate);
+                frame[0] *= gain;
+                frame[1] *= gain;
+            }
+        }
         if let Some((processor, makeup)) = &mut limiter {
             processor.process_stereo(&mut pcm[..input_count * CHANNELS as usize]);
-            for sample in &mut pcm[..input_count * CHANNELS as usize] {
-                *sample *= *makeup;
+            if *makeup != 1.0 {
+                for sample in &mut pcm[..input_count * CHANNELS as usize] {
+                    *sample *= *makeup;
+                }
             }
         }
         let discarded = skip.min(input_count);
@@ -627,15 +690,18 @@ fn write_render_wav_events(
         if count == 0 {
             continue;
         }
-        pcm.copy_within(
-            discarded * CHANNELS as usize..input_count * CHANNELS as usize,
-            0,
-        );
+        if discarded > 0 {
+            pcm.copy_within(
+                discarded * CHANNELS as usize..input_count * CHANNELS as usize,
+                0,
+            );
+        }
         if fade_from.is_none()
             && finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
         {
             if offset == 0 {
                 // No frame is in the file yet: the export ends with none.
+                #[cfg_attr(target_arch = "wasm32", allow(clippy::drop_non_drop))]
                 drop(file);
                 let _ = std::fs::remove_file(path);
                 if let Some(tracks) = stems.as_deref_mut() {
@@ -727,6 +793,10 @@ fn write_render_wav_events(
             return Ok(keep * CHANNELS as usize * bytes_per_sample as usize);
         }
     }
+    file.flush().map_err(|error| error.to_string())?;
+    if let Some(stems) = stems {
+        stems.flush()?;
+    }
     Ok(data_bytes as usize)
 }
 
@@ -751,7 +821,7 @@ fn wav_data_bytes(frames: usize, channels: u16, bytes_per_sample: u16) -> Result
 
 /// Write the 44 byte RIFF header of `frames` in `format`.
 fn write_wav_header(
-    file: &mut File,
+    writer: &mut impl Write,
     sample_rate: u32,
     frames: usize,
     channels: u16,
@@ -763,46 +833,116 @@ fn write_wav_header(
     let byte_rate = sample_rate
         .checked_mul(u32::from(block_align))
         .ok_or_else(|| "WAV byte rate overflowed".to_string())?;
-    file.write_all(b"RIFF").map_err(|error| error.to_string())?;
-    file.write_all(&(36 + data_bytes).to_le_bytes())
-        .map_err(|error| error.to_string())?;
-    file.write_all(b"WAVEfmt ")
-        .map_err(|error| error.to_string())?;
-    file.write_all(&16u32.to_le_bytes())
-        .map_err(|error| error.to_string())?;
-    file.write_all(&format.wave_format_tag().to_le_bytes())
-        .map_err(|error| error.to_string())?;
-    file.write_all(&channels.to_le_bytes())
-        .map_err(|error| error.to_string())?;
-    file.write_all(&sample_rate.to_le_bytes())
-        .map_err(|error| error.to_string())?;
-    file.write_all(&byte_rate.to_le_bytes())
-        .map_err(|error| error.to_string())?;
-    file.write_all(&block_align.to_le_bytes())
-        .map_err(|error| error.to_string())?;
-    file.write_all(&format.bits().to_le_bytes())
-        .map_err(|error| error.to_string())?;
-    file.write_all(b"data").map_err(|error| error.to_string())?;
-    file.write_all(&data_bytes.to_le_bytes())
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36 + data_bytes).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&format.wave_format_tag().to_le_bytes());
+    header[22..24].copy_from_slice(&channels.to_le_bytes());
+    header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&block_align.to_le_bytes());
+    header[34..36].copy_from_slice(&format.bits().to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    writer.write_all(&header).map_err(|error| error.to_string())
 }
 
 /// Encode interleaved stereo into `encoded`, whose chunk width matches the
 /// format.
 fn encode_samples(samples: &[f32], encoded: &mut [u8], format: WavSampleFormat) {
-    let width = usize::from(format.bytes_per_sample());
-    for (sample, bytes) in samples.iter().zip(encoded.chunks_exact_mut(width)) {
-        match format {
-            WavSampleFormat::Pcm16 => {
-                let quantized = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
-                bytes.copy_from_slice(&quantized.to_le_bytes());
+    match format {
+        WavSampleFormat::Pcm16 => {
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "sse2",
+                target_endian = "little"
+            ))]
+            {
+                encode_pcm16_sse2(samples, encoded);
             }
-            // Deliberately NOT clamped: storing what the engine computed
-            // is the whole point of this format.
-            WavSampleFormat::Float32 => bytes.copy_from_slice(&sample.to_le_bytes()),
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "sse2",
+                target_endian = "little"
+            )))]
+            {
+                encode_pcm16_scalar(samples, encoded);
+            }
+        }
+        // Deliberately NOT clamped: storing what the engine computed
+        // is the whole point of this format.
+        WavSampleFormat::Float32 => {
+            let (chunks, _) = encoded.as_chunks_mut::<4>();
+            for (&sample, bytes) in samples.iter().zip(chunks) {
+                *bytes = sample.to_le_bytes();
+            }
         }
     }
+}
+
+/// Scalar half-away-from-zero PCM16 quantization matching `f32::round() as i16`
+/// bit-for-bit across `[-32767, 32767]` (including `0.5 - ulp`, `-0.0`, and `NaN`).
+#[inline]
+fn encode_pcm16_scalar(samples: &[f32], encoded: &mut [u8]) {
+    let (chunks, _) = encoded.as_chunks_mut::<2>();
+    for (&sample, bytes) in samples.iter().zip(chunks) {
+        let scaled = f64::from(sample.clamp(-1.0, 1.0) * f32::from(i16::MAX));
+        let quantized = (scaled + 0.5_f64.copysign(scaled)) as i32 as i16;
+        *bytes = quantized.to_le_bytes();
+    }
+}
+
+/// Baseline SSE2 PCM16 quantization: eight `f32` samples -> 16 little-endian
+/// bytes per iteration, bit-identical to [`encode_pcm16_scalar`].
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    target_endian = "little"
+))]
+#[inline]
+fn encode_pcm16_sse2(samples: &[f32], encoded: &mut [u8]) {
+    use std::arch::x86_64::{
+        _mm_add_pd, _mm_and_pd, _mm_and_ps, _mm_cmpord_ps, _mm_cvtps_pd, _mm_cvttpd_epi32,
+        _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_movehl_ps, _mm_mul_ps, _mm_or_pd,
+        _mm_packs_epi32, _mm_set1_pd, _mm_set1_ps, _mm_storeu_si128, _mm_unpacklo_epi64,
+    };
+    let count = samples.len().min(encoded.len() / 2);
+    let vectorized = count & !7;
+    let mut pos = 0usize;
+    // SAFETY: SSE2 is baseline on x86_64 and `pos + 8 <= count` bounds every
+    // 4-float load and 16-byte unaligned store.
+    unsafe {
+        let neg_one = _mm_set1_ps(-1.0);
+        let one = _mm_set1_ps(1.0);
+        let scale = _mm_set1_ps(f32::from(i16::MAX));
+        let half = _mm_set1_pd(0.5);
+        let sign_mask = _mm_set1_pd(-0.0);
+
+        macro_rules! quantize4 {
+            ($ptr:expr) => {{
+                let raw = _mm_loadu_ps($ptr);
+                let ordered = _mm_and_ps(raw, _mm_cmpord_ps(raw, raw));
+                let clamped = _mm_min_ps(_mm_max_ps(ordered, neg_one), one);
+                let scaled = _mm_mul_ps(clamped, scale);
+                let lo = _mm_cvtps_pd(scaled);
+                let hi = _mm_cvtps_pd(_mm_movehl_ps(scaled, scaled));
+                let lo_r = _mm_add_pd(lo, _mm_or_pd(_mm_and_pd(lo, sign_mask), half));
+                let hi_r = _mm_add_pd(hi, _mm_or_pd(_mm_and_pd(hi, sign_mask), half));
+                _mm_unpacklo_epi64(_mm_cvttpd_epi32(lo_r), _mm_cvttpd_epi32(hi_r))
+            }};
+        }
+
+        while pos < vectorized {
+            let i0 = quantize4!(samples.as_ptr().add(pos));
+            let i1 = quantize4!(samples.as_ptr().add(pos + 4));
+            let packed = _mm_packs_epi32(i0, i1);
+            _mm_storeu_si128(encoded.as_mut_ptr().add(pos * 2).cast(), packed);
+            pos += 8;
+        }
+    }
+    encode_pcm16_scalar(&samples[pos..count], &mut encoded[pos * 2..count * 2]);
 }
 
 /// The gain of `position` frames into a finish fade: unity at the start,
@@ -818,7 +958,7 @@ fn fade_gain(position: usize, fade_frames: usize) -> f32 {
 /// read past the end and produce noise, or refuse the file outright. Patching
 /// both lengths turns an interrupted bounce into a shorter, valid one.
 fn finalise_partial_wav(
-    file: &mut File,
+    writer: &mut BufWriter<File>,
     frames_written: usize,
     channels: u16,
     bytes_per_sample: u16,
@@ -829,7 +969,8 @@ fn finalise_partial_wav(
         .saturating_mul(u64::from(channels))
         .saturating_mul(u64::from(bytes_per_sample))
         .min(u64::from(u32::MAX) - 36) as u32;
-    file.flush().map_err(|error| error.to_string())?;
+    writer.flush().map_err(|error| error.to_string())?;
+    let file = writer.get_mut();
     file.seek(SeekFrom::Start(4))
         .map_err(|error| error.to_string())?;
     file.write_all(&(36 + data_bytes).to_le_bytes())
@@ -1099,6 +1240,7 @@ mod finish_tests {
                 finish: Some(&finish),
                 stop_when_silent: None,
                 limiter: None,
+                fader: None,
             },
         )
         .unwrap();
@@ -1270,6 +1412,41 @@ mod export_limiter_tests {
                 assert_eq!(observed, actual, "the scope sees what is written");
             }
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A fader move lands on its file frame, after a pre-roll too.
+    #[test]
+    fn a_fader_step_lands_on_its_file_frame_after_a_preroll() {
+        let dir = std::env::temp_dir().join(format!("rustel-export-fader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bounce.wav");
+        let (preroll, frames) = (256, 1_000);
+        let mut backend = Signal {
+            pcm: vec![0.5; (preroll + frames) * 2],
+            frames: 0,
+            preroll,
+        };
+        write_wav_controlled(
+            &path,
+            &mut backend,
+            48_000,
+            frames,
+            &[],
+            RenderControl {
+                fader: Some(&[(500, 0.0)]),
+                ..RenderControl::default()
+            },
+            WavSampleFormat::Float32,
+        )
+        .unwrap();
+        let wav = std::fs::read(&path).unwrap();
+        let left = |frame: usize| {
+            let at = 44 + frame * 8;
+            f32::from_le_bytes(wav[at..at + 4].try_into().unwrap())
+        };
+        assert_eq!(left(499), 0.5, "before the step");
+        assert_eq!(left(500), 0.0, "from the step on");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -1490,7 +1667,7 @@ mod stems_tests {
         )
         .expect("limited bounce");
 
-        for stem in ["1.wav", "2.wav"] {
+        for stem in ["0.wav", "1.wav"] {
             let plain = float_wav(&stems_folder(&plain).join(stem));
             assert!(plain.iter().any(|sample| *sample != 0.0), "{stem} sounds");
             assert_eq!(
@@ -1502,7 +1679,7 @@ mod stems_tests {
 
         // A pre-roll of 256 frames, with each note 256 frames later, gives
         // the same files. A note on orbit 2 that ends in a pre-roll of 4 096
-        // frames leaves no stem, so the folder has no 3.wav.
+        // frames leaves no stem, so the folder has no 2.wav.
         let shifted = dir.join("shifted").join("bounce.wav");
         bounce_after(&shifted, RenderControl::default(), 256, None).expect("shifted bounce");
         let early = dir.join("early").join("bounce.wav");
@@ -1511,14 +1688,14 @@ mod stems_tests {
             ..Default::default()
         });
         bounce_after(&early, RenderControl::default(), 4_096, Some(short)).expect("early bounce");
-        for file in ["main.wav", "1.wav", "2.wav"] {
+        for file in ["main.wav", "0.wav", "1.wav"] {
             let plain = float_wav(&stems_folder(&plain).join(file));
             for bounce in [&shifted, &early] {
                 let moved = float_wav(&stems_folder(bounce).join(file));
                 assert!(moved == plain, "{file} of {}", bounce.display());
             }
         }
-        assert!(!stems_folder(&early).join("3.wav").exists());
+        assert!(!stems_folder(&early).join("2.wav").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1545,10 +1722,10 @@ mod stems_tests {
             })
             .collect();
         files.sort();
-        assert_eq!(files, ["1.wav", "2.wav", "main.wav"]);
+        assert_eq!(files, ["0.wav", "1.wav", "main.wav"]);
         let main = float_wav(&folder.join("main.wav"));
-        let first = float_wav(&folder.join("1.wav"));
-        let second = float_wav(&folder.join("2.wav"));
+        let first = float_wav(&folder.join("0.wav"));
+        let second = float_wav(&folder.join("1.wav"));
         assert_eq!(main.len(), 48_000);
         assert_eq!(main.len(), first.len());
         assert_eq!(main.len(), second.len());
@@ -1616,8 +1793,8 @@ mod stems_tests {
 
         let folder = stems_folder(&path);
         let main = float_wav(&folder.join("main.wav"));
-        let first = float_wav(&folder.join("1.wav"));
-        let second = float_wav(&folder.join("2.wav"));
+        let first = float_wav(&folder.join("0.wav"));
+        let second = float_wav(&folder.join("1.wav"));
         assert_eq!(main.len(), 1024 * 2);
         for index in 0..main.len() {
             assert_eq!(
@@ -1671,5 +1848,61 @@ mod stems_tests {
             "the refusal leaves nothing behind"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pcm16_encoder_matches_f32_round_across_edge_values() {
+        let mut samples = vec![
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            2.5,
+            -2.5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.5 / 32767.0,
+            -0.5 / 32767.0,
+            f32::from_bits((0.5_f32 / 32767.0).to_bits() - 1),
+            -f32::from_bits((0.5_f32 / 32767.0).to_bits() - 1),
+            0.33333334,
+            -0.7777778,
+            0.99998,
+            -0.99998,
+            0.000015,
+            -0.000015,
+        ];
+        // Non-zero half-ties and 1-ULP neighbors above/below `k + 0.5`.
+        for k in [1u32, 2, 17, 1024, 16_384, 32_766] {
+            let half = (k as f32 + 0.5) / 32767.0;
+            let below = f32::from_bits(half.to_bits() - 1);
+            let above = f32::from_bits(half.to_bits() + 1);
+            samples.extend_from_slice(&[half, -half, below, -below, above, -above]);
+        }
+
+        // Exercise empty, odd, unaligned, and multi-vector lengths on both paths.
+        for start in 0..=3 {
+            for len in 0..=(samples.len() - start).min(24) {
+                let slice = &samples[start..start + len];
+                let mut got_dispatch = vec![0u8; len * 2];
+                let mut got_scalar = vec![0u8; len * 2];
+                encode_samples(slice, &mut got_dispatch, WavSampleFormat::Pcm16);
+                encode_pcm16_scalar(slice, &mut got_scalar);
+                assert_eq!(got_dispatch, got_scalar, "start={start} len={len}");
+                let (pairs, _) = got_dispatch.as_chunks::<2>();
+                for (i, (&s, &pair)) in slice.iter().zip(pairs).enumerate() {
+                    let want = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+                    let actual = i16::from_le_bytes(pair);
+                    assert_eq!(actual, want, "start={start} len={len} sample[{i}]={s:?}");
+                }
+            }
+        }
+        // Full slice check covering every constructed sample.
+        let mut got_dispatch = vec![0u8; samples.len() * 2];
+        let mut got_scalar = vec![0u8; samples.len() * 2];
+        encode_samples(&samples, &mut got_dispatch, WavSampleFormat::Pcm16);
+        encode_pcm16_scalar(&samples, &mut got_scalar);
+        assert_eq!(got_dispatch, got_scalar);
     }
 }

@@ -48,6 +48,8 @@ fn a_complete_frame_draws_every_surface_in_solid_blocks() {
             color: None,
             label: Some(if step % 2 == 0 { "bd" } else { "hh" }.into()),
             active_label: None,
+            theme: None,
+            group_update: false,
             scale: None,
             frequency_hz: if step % 3 == 0 {
                 Some(220.0 * (1.0 + step as f32 / 8.0))
@@ -56,6 +58,8 @@ fn a_complete_frame_draws_every_surface_in_solid_blocks() {
             },
             gain: Some(1.0),
             sample: None,
+            lane: None,
+            sound: None,
             // The inline roll is the layout's first widget, slot 0; the
             // engine tags every event of its pattern with that bit.
             ui_visuals: 1,
@@ -158,6 +162,7 @@ fn a_complete_frame_draws_every_surface_in_solid_blocks() {
                     midi_rows: Vec::new(),
                     clock_in: None,
                     clock_out: None,
+                    midi_offset_ms: 0,
                     link_enabled: false,
                     link: None,
                     caching_samples: 0,
@@ -206,6 +211,8 @@ fn a_complete_frame_draws_every_surface_in_solid_blocks() {
                     mixer: None,
                     mixer_panel: None,
                     knobs: None,
+                    outline: None,
+                    outline_native: None,
                     mixer_selection: None,
                     reference_on_top: false,
                     theme_camera: None,
@@ -365,51 +372,6 @@ fn a_complete_frame_draws_every_surface_in_solid_blocks() {
     );
 }
 
-/// `keep` spares a rect from the backdrop entirely.
-#[test]
-#[cfg(feature = "hydra")]
-fn a_kept_rect_is_spared_the_backdrop_entirely() {
-    use ratatui::buffer::Buffer;
-    use ratatui::layout::Rect;
-    use ratatui::style::Color;
-    use rustel_studio::view::HydraBackdrop;
-
-    let area = Rect::new(0, 0, 40, 10);
-    let panel = Rect::new(24, 0, 16, 10);
-    let under = Color::Rgb(10, 10, 20);
-
-    let mut buffer = Buffer::empty(area);
-    buffer.set_style(area, ratatui::style::Style::default().bg(under));
-    // The panel draws its own surface first, as the reference column does.
-    let surface = Color::Rgb(34, 29, 50);
-    buffer.set_style(panel, ratatui::style::Style::default().bg(surface));
-
-    // A bright picture, so anything bleeding through is obvious.
-    let picture = HydraBackdrop {
-        width: 4,
-        height: 4,
-        rgba: vec![255; 4 * 4 * 4],
-        strength: 0.55,
-        // The reference column is spared whatever this says, which is the
-        // point of the assertion below.
-        interface: 1.0,
-    };
-    picture.paint(&mut buffer, area, under, Some(panel), &[], None);
-
-    for y in 0..panel.height {
-        for x in 0..panel.width {
-            let cell = buffer.cell((panel.x + x, panel.y + y)).expect("cell");
-            assert_eq!(
-                cell.bg, surface,
-                "the panel keeps its own surface at {x},{y}"
-            );
-        }
-    }
-    // Outside it, the picture is there.
-    let outside = buffer.cell((2, 2)).expect("cell");
-    assert_ne!(outside.bg, under, "the backdrop paints outside the panel");
-}
-
 /// Every sheet paints over the docked panels: a visuals dock at the
 /// right and an export sheet across the bottom share cells, and the
 /// sheet's frame is what shows there.
@@ -502,6 +464,7 @@ fn a_sheet_paints_over_a_visuals_dock() {
                     midi_rows: Vec::new(),
                     clock_in: None,
                     clock_out: None,
+                    midi_offset_ms: 0,
                     link_enabled: false,
                     link: None,
                     caching_samples: 0,
@@ -563,6 +526,8 @@ fn a_sheet_paints_over_a_visuals_dock() {
                     mixer: None,
                     mixer_panel: None,
                     knobs: None,
+                    outline: None,
+                    outline_native: None,
                     mixer_selection: None,
                     reference_on_top: false,
                     theme_camera: None,

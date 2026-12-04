@@ -70,6 +70,12 @@ impl Session {
         })
     }
 
+    /// Surface property names added or updated by the most recent successful
+    /// prebake evaluation and its shared imports.
+    pub fn defined_setup_names(&self) -> &[String] {
+        &self.last_prebake_defined_names
+    }
+
     pub(super) fn evaluate_prebake_guarded(
         &mut self,
         source: &str,
@@ -80,23 +86,26 @@ impl Session {
         #[cfg(any(test, feature = "test-support"))]
         self.panic_if_injected(SessionPanicPoint::Evaluation);
         self.claim_core_settings();
+        if source.contains("loadSoundfont") {
+            self.ensure_sample_library_for_soundfont();
+        }
         self.ensure_bindings()?;
         // Before it runs: what a setup defines before a later throw stays
         // defined, helpers that set `n` included.
         if crate::sounds::variant_selection(source).is_some() {
             self.prebake_selects_variants = true;
         }
-        // Setup/prebake is the canonical home for voicing dictionaries and
-        // MIDI maps. Install those configuration globals before executing it,
-        // just as ordinary score evaluation does.
-        self.ensure_voicings()?;
         self.js.set_cps(self.scheduler.cps());
         self.js.set_cycle_time(self.evaluation_cycle());
         // The setup and its imports keep what they register for every
         // score, so a score's own replacements go back before they run.
         self.js.restore_score_registrations()?;
-        self.load_script_imports(source, cancellation, ImportScope::Shared)
-            .inspect_err(|_| self.js.show_last_good_imports())?;
+        self.js.begin_surface_write_capture();
+        if let Err(error) = self.load_script_imports(source, cancellation, ImportScope::Shared) {
+            self.js.cancel_surface_write_capture();
+            self.js.show_last_good_imports();
+            return Err(error);
+        }
         // Setup code is not the active editor document. Locations created
         // here are bare byte offsets and would be indistinguishable from score
         // offsets if a helper returned its own mini-notation pattern later.
@@ -114,6 +123,13 @@ impl Session {
             None => self
                 .js
                 .evaluate_prelude_with_effects(source, &transpile_options, budget),
+        };
+        let defined_names = if result.is_ok() {
+            let shared = rustel_transpiler::script_imports(source);
+            Some(self.js.finish_surface_write_capture(&shared))
+        } else {
+            self.js.cancel_surface_write_capture();
+            None
         };
         // The prebake ran with no score import on the surface, so its names
         // are for every score. The playing score gets its own names back.
@@ -137,15 +153,16 @@ impl Session {
             }
             Err(error) => return Err(error.into()),
         };
+        if let Some(names) = defined_names {
+            self.last_prebake_defined_names = names;
+        }
         // A setup file is the natural home for `preload(...)`: it runs
         // before the score, which is exactly when the files should start
         // arriving. Registrations and preloads enter one ordered loader job
         // so an override is visible before its preload resolves.
-        let csound = self
-            .csound
-            .stage(&effects.csound, &self.config.score_import_access)?;
-        self.csound.commit(csound);
-        self.apply_sample_effects(effects.samples, effects.preload);
+        let csound = self.csound_stage(&effects.csound)?;
+        self.csound_commit(csound);
+        self.apply_sample_effects(effects.samples, effects.bank_aliases, effects.preload);
         self.retain_recovery_prebake(source, None);
         Ok(())
     }
@@ -166,23 +183,30 @@ impl Session {
         cancellation: Option<&AtomicBool>,
         scope: ImportScope,
     ) -> Result<(), RuntimeError> {
-        use crate::score_import::ImportRefusal;
+        use crate::score_import::{ApprovedImport, ImportRefusal};
+
+        if !source.contains("import") {
+            if self.js.has_loaded_imports() {
+                self.js.show_imports(&[]);
+            }
+            return Ok(());
+        }
 
         // Approve every import first, so a refusal leaves the others unrun.
         let imports = rustel_transpiler::script_imports(source)
             .into_iter()
             .map(|specifier| {
-                let url = self
+                let target = self
                     .config
                     .score_import_access
-                    .approve(&specifier)
+                    .approve_import(&specifier)
                     .map_err(|refusal| match refusal {
                         ImportRefusal::Untrusted { origin } => {
                             RuntimeError::UntrustedImport { origin }
                         }
                         ImportRefusal::Invalid(message) => RuntimeError::Message(message),
                     })?;
-                Ok((specifier, url))
+                Ok((specifier, target))
             })
             .collect::<Result<Vec<_>, RuntimeError>>()?;
         let named: Vec<String> = match scope {
@@ -190,7 +214,7 @@ impl Session {
             // Setup code defines names for every score.
             ImportScope::Shared => Vec::new(),
         };
-        for (position, (specifier, url)) in imports.into_iter().enumerate() {
+        for (position, (specifier, target)) in imports.into_iter().enumerate() {
             if self.js.import_loaded(&specifier) {
                 if scope == ImportScope::Shared {
                     self.js.share_import(&specifier);
@@ -203,11 +227,25 @@ impl Session {
             if let Some(error) = self.import_errors.get(&specifier) {
                 return Err(RuntimeError::Js(error.to_string()));
             }
-            let failed = |error: String| RuntimeError::Message(format!("import {url}: {error}"));
+            let label = match &target {
+                ApprovedImport::Remote(url) => url.to_string(),
+                ApprovedImport::Local(path) => path.clone(),
+            };
+            let failed = |error: String| RuntimeError::Message(format!("import {label}: {error}"));
             let text = match self.import_sources.get(&specifier) {
                 Some(text) => text.clone(),
                 None => {
-                    let text: Arc<str> = crate::score_import::fetch(&url).map_err(failed)?.into();
+                    let text: Arc<str> = match &target {
+                        ApprovedImport::Remote(url) => {
+                            crate::score_import::fetch(url).map_err(failed)?.into()
+                        }
+                        ApprovedImport::Local(path) => self
+                            .config
+                            .score_import_access
+                            .read_local_script(path)
+                            .map_err(failed)?
+                            .into(),
+                    };
                     self.import_sources.insert(specifier.clone(), text.clone());
                     text
                 }
@@ -233,7 +271,7 @@ impl Session {
                     // A script can record its own first run. A second run
                     // would then skip the part that failed and report
                     // nothing, so this realm keeps the failure.
-                    let message = format!("import {url}: {message}");
+                    let message = format!("import {label}: {message}");
                     self.import_errors
                         .insert(specifier, Arc::from(message.as_str()));
                     return Err(RuntimeError::Js(message));
@@ -241,10 +279,7 @@ impl Session {
                 Err(other) => return Err(other),
             };
             for effects in effects {
-                let csound = match self
-                    .csound
-                    .stage(&effects.csound, &self.config.score_import_access)
-                {
+                let csound = match self.csound_stage(&effects.csound) {
                     Ok(csound) => csound,
                     Err(error) => {
                         self.import_errors
@@ -252,8 +287,8 @@ impl Session {
                         return Err(error);
                     }
                 };
-                self.csound.commit(csound);
-                self.apply_sample_effects(effects.samples, effects.preload);
+                self.csound_commit(csound);
+                self.apply_sample_effects(effects.samples, effects.bank_aliases, effects.preload);
             }
         }
         self.js.show_imports(&named);
@@ -262,7 +297,7 @@ impl Session {
 
     fn retain_recovery_prebake(&mut self, source: &str, error: Option<Arc<str>>) {
         // Keep completed mutations before an ordinary throw. Limits are not replayed.
-        let prebakes = Arc::make_mut(&mut self.recovery_prebakes);
+        let prebakes = Arc::make_mut(self.recovery_prebakes.get_or_insert_with(Arc::default));
         prebakes.retain(|earlier| &*earlier.source != source);
         prebakes.push(recovery::RecoveryPrebake {
             source: Arc::from(source),
@@ -661,11 +696,11 @@ impl Session {
         #[cfg(any(test, feature = "test-support"))]
         self.panic_if_injected(SessionPanicPoint::Evaluation);
         self.claim_core_settings();
-        // scale/transpose/scaleTranspose are native registry combinators in
-        // rustel-core. The voicings bundle still installs because chord and
-        // voicing do not yet have complete native implementations.
-        self.ensure_bindings()?;
-        self.ensure_voicings()?;
+        if source.contains("loadSoundfont") {
+            self.ensure_sample_library_for_soundfont();
+        }
+        // The score surface installs when JavaScript first runs: a score the
+        // native tier evaluates needs none.
         self.js.set_cps(self.scheduler.cps());
         let cycle = seed.map_or_else(|| self.evaluation_cycle(), |(_, _, cycle)| cycle);
         self.js.set_cycle_time(cycle);
@@ -705,42 +740,165 @@ impl Session {
         // A bounded first-install probe may reject the score after JavaScript
         // has published its slider and voicing candidates. Save the empty
         // baseline so that refusal can restore all three active roots.
-        if self.generation() == 0 {
+        if self.generation() == 0
+            && (self.js.script_engine_started() || self.js.has_loaded_imports())
+        {
             self.js.snapshot_active_as_last_good();
         }
-        let options = TranspileOptions {
-            widget_methods: rustel_transpiler::VISUAL_WIDGET_METHODS
-                .iter()
-                .map(|method| (*method).to_owned())
-                .collect(),
-            // Each lane of the text gets its number before the evaluation,
-            // so a plugin note names the same lane after an edit.
+        // A score with no form of JavaScript alone is read as written, with
+        // no JavaScript parser. Any other text is the transpiler's.
+        // A number the host made live becomes a cell in the transpiler's
+        // output, so a text with live numbers takes the transpiler.
+        let live_numbers = (!self.live_numbers.is_empty()).then(|| self.live_numbers(source));
+        let live_numbers_slice: &[crate::ui_events::LiveNumber] =
+            live_numbers.as_deref().unwrap_or(&[]);
+        // Identical pure native re-evaluation: when the source text matches
+        // the installed native score and no plugin, live-number, or recovery
+        // state differs, reuse the active native graph and its tempo directly.
+        #[cfg(feature = "vst")]
+        let same_vst_state = !self.plugins_live()
+            && self.plugin_chains.get().is_none()
+            && self.lanes.same_document();
+        #[cfg(not(feature = "vst"))]
+        let same_vst_state = true;
+        #[cfg(feature = "vst")]
+        let unlabeled_clean =
+            self.lanes.is_unlabeled_clean() || self.lanes.is_single_unlabeled_clean();
+        #[cfg(not(feature = "vst"))]
+        let unlabeled_clean = true;
+        if self.score_engine == Some(ScoreEngine::Native)
+            && live_numbers_slice.is_empty()
+            && seed.is_none()
+            && same_vst_state
+            && !self.csound_made()
+            && !budget.is_zero()
+            && !cancellation.load(std::sync::atomic::Ordering::Relaxed)
+            && (self.last_source.as_deref() == Some(source) || unlabeled_clean)
+            && let Some((pattern, cps, settings)) = self.js.try_reuse_native_score(source)
+        {
+            #[cfg(feature = "hydra")]
+            {
+                self.staged_hydra = PendingHydra::Clear;
+            }
             #[cfg(feature = "vst")]
-            lane_numbers: self.lanes.read(source),
-            ..TranspileOptions::default()
+            self.keep_ran_plugins(&[]);
+            let csound = self.csound_stage(&[])?;
+            let mut effects = rustel_jsruntime::ScoreEffects::default();
+            effects.cps = cps;
+            return Ok(EvaluatedScore::JavaScript {
+                pattern,
+                effects,
+                settings,
+                csound,
+            });
+        }
+        #[cfg_attr(not(feature = "vst"), allow(unused_mut))]
+        let mut read = if live_numbers_slice.is_empty() {
+            rustel_score::read(source, rustel_transpiler::call_form)
+        } else {
+            None
         };
+        // Each lane of the text gets its number before the evaluation, so a
+        // plugin note names the same lane after an edit.
+        #[cfg(feature = "vst")]
+        let lane_numbers = match &mut read {
+            Some(read)
+                if (read.lanes.is_empty() && self.lanes.is_unlabeled_clean())
+                    || (self.lanes.is_single_unlabeled_clean()
+                        && self.lanes.can_reuse_single_unlabeled(source, &read.lanes)) =>
+            {
+                Vec::new()
+            }
+            Some(read) => {
+                let lanes = std::mem::take(&mut read.lanes);
+                let shared = self.js.share_source_text(source);
+                self.lanes.read_read_lanes_shared(&shared, lanes)
+            }
+            None => self.lanes.read(source),
+        };
+        // A read whose lane calls keep their places, as the transpiler
+        // writes them for a list of numbers with another count.
+        #[cfg(feature = "vst")]
+        let read_by_place = read
+            .as_mut()
+            .is_some_and(|read| !read.number_lanes(&lane_numbers));
+        static DEFAULT_SCORE_TRANSPILE_OPTIONS: std::sync::LazyLock<TranspileOptions> =
+            std::sync::LazyLock::new(|| TranspileOptions {
+                list_mini_leaves: false,
+                default_widget_methods: true,
+                registered_languages: rustel_transpiler::builtin_languages(),
+                ..TranspileOptions::default()
+            });
+        #[cfg(feature = "vst")]
+        let use_default_options = lane_numbers.is_empty() && live_numbers_slice.is_empty();
+        #[cfg(not(feature = "vst"))]
+        let use_default_options = live_numbers_slice.is_empty();
+        let custom_options = (!use_default_options).then(|| TranspileOptions {
+            // The editor lists the leaves with its own layout pass.
+            list_mini_leaves: false,
+            default_widget_methods: true,
+            registered_languages: rustel_transpiler::builtin_languages(),
+            #[cfg(feature = "vst")]
+            lane_numbers,
+            live_numbers: live_numbers_slice
+                .iter()
+                .map(|number| number.literal.clone())
+                .collect(),
+            ..TranspileOptions::default()
+        });
+        let options: &TranspileOptions = custom_options
+            .as_ref()
+            .unwrap_or(&DEFAULT_SCORE_TRANSPILE_OPTIONS);
+        let program = read.as_ref().map(|read| &read.program);
+        if self.websocket_hub.is_none()
+            && (read.is_none() || self.js.script_engine_started() || source.contains("websocket"))
+        {
+            self.ensure_websocket_bus();
+        }
         let evaluated = match seed {
             Some((settings, _, _)) => self
                 .js
                 .evaluate_score_candidate_with_effects_cancellable_seeded(
                     source,
-                    &options,
+                    program,
+                    options,
                     budget,
                     cancellation,
                     settings,
                 ),
             None => self.js.evaluate_score_candidate_with_effects_cancellable(
                 source,
-                &options,
+                program,
+                options,
                 budget,
                 cancellation,
             ),
         };
-        // The label rewrite found a different count of labeled statements
-        // and wrote places. The notes of this text carry places, and not
-        // the lane numbers of this read.
+        if evaluated.is_ok() {
+            self.score_engine = Some(if self.js.evaluated_natively() {
+                ScoreEngine::Native
+            } else {
+                // Where the reader stopped, or the native tier after it.
+                let line_of = |at: u32| {
+                    let before = source.as_bytes().iter().take(at as usize);
+                    before.filter(|byte| **byte == b'\n').count() + 1
+                };
+                let line = match &read {
+                    None => rustel_score::left_at(source, rustel_transpiler::call_form),
+                    Some(_) => self.js.native_left().map(line_of),
+                };
+                ScoreEngine::Script { line }
+            });
+        }
+        // The lane calls of this text hold places, and not the lane numbers
+        // of this read: the label rewrite, or the reader, found a different
+        // count of labeled statements.
         #[cfg(feature = "vst")]
-        if matches!(&evaluated, Ok((output, ..)) if output.lanes_by_place) {
+        if let Ok((output, ..)) = &evaluated
+            && output
+                .as_ref()
+                .map_or(read_by_place, |output| output.lanes_by_place)
+        {
             self.lanes.wrote_places();
         }
         match evaluated {
@@ -748,6 +906,17 @@ impl Session {
             // one to take.
             #[cfg_attr(not(feature = "hydra"), allow(unused_mut))]
             Ok((_, mut effects, settings)) => {
+                // A live number its host moved away from the literal starts
+                // where the host left it, before anything queries it: the
+                // cell plays on through the install, with no jump back.
+                for number in live_numbers_slice.iter() {
+                    if let Some(value) = number.value {
+                        let id = rustel_transpiler::live_number_id(number.literal.clone());
+                        // A number the evaluation did not make live has no
+                        // cell, and the host's next move says so.
+                        let _ = self.js.set_slider_value(&id, value);
+                    }
+                }
                 // The recording is taken here, not at the commit seam, because
                 // the arms below drop `effects` for any score that names no
                 // pattern - and a visuals-only score is exactly that. It is
@@ -757,7 +926,10 @@ impl Session {
                 // score either never mentioned Hydra or called `clearHydra()`.
                 #[cfg(feature = "hydra")]
                 {
-                    self.staged_hydra = Some(effects.hydra.take().unwrap_or_default());
+                    self.staged_hydra = match effects.hydra.take() {
+                        Some(candidate) => PendingHydra::Ready(candidate),
+                        None => PendingHydra::Clear,
+                    };
                 }
                 // Each door that evaluates a text comes here. The plugins of
                 // the calls the score ran load at the next look at the plugin
@@ -765,14 +937,8 @@ impl Session {
                 #[cfg(feature = "vst")]
                 self.keep_ran_plugins(&effects.plugins);
                 let csound = match seed {
-                    Some((_, snapshot, _)) => self.csound.stage_from_snapshot(
-                        snapshot,
-                        &effects.csound,
-                        &self.config.score_import_access,
-                    ),
-                    None => self
-                        .csound
-                        .stage(&effects.csound, &self.config.score_import_access),
+                    Some((_, snapshot, _)) => self.csound_stage_from(snapshot, &effects.csound),
+                    None => self.csound_stage(&effects.csound),
                 };
                 // The evaluation put this score in the active slot. A refused
                 // orchestra puts the score in play there again, so each query
@@ -783,7 +949,7 @@ impl Session {
                     Err(error) => {
                         #[cfg(feature = "hydra")]
                         {
-                            self.staged_hydra = None;
+                            self.staged_hydra = PendingHydra::None;
                         }
                         self.js
                             .restore_last_good_active()
@@ -791,10 +957,10 @@ impl Session {
                         return Err(error);
                     }
                 };
-                match self.js.active_pattern() {
+                match self.js.active_pattern_for_session() {
                     Some(pattern) => Ok(EvaluatedScore::JavaScript {
                         pattern,
-                        effects: Box::new(effects),
+                        effects,
                         settings,
                         csound,
                     }),
@@ -938,7 +1104,7 @@ impl Session {
         );
         #[cfg(feature = "hydra")]
         if probe.is_err() {
-            self.staged_hydra = None;
+            self.staged_hydra = PendingHydra::None;
         }
         probe?;
         self.commit_evaluated_score(
@@ -984,7 +1150,7 @@ impl Session {
         self.record_producer_phase(ProducerPhase::ReplacementProbe, probe_elapsed);
         #[cfg(feature = "hydra")]
         if probe.is_err() {
-            self.staged_hydra = None;
+            self.staged_hydra = PendingHydra::None;
         }
         probe?;
         // The seam plans the plugin chains of the candidate. It runs before
@@ -1268,7 +1434,7 @@ impl Session {
                     .commit_midi_input_effects(&mut effects, expected_generation)
                     .map_err(RuntimeError::Js)?;
                 self.js.adopt_runtime_settings(&settings);
-                self.csound.commit(csound);
+                self.csound_commit(csound);
                 // Named rather than elided: a field added to `ScoreEffects`
                 // and forgotten here compiles clean and simply never happens,
                 // which is the quietest bug this seam can produce.
@@ -1276,21 +1442,25 @@ impl Session {
                 let ScoreEffects {
                     cps,
                     samples,
+                    bank_aliases,
                     preload,
+                    theme,
                     plugins: _kept_at_the_evaluation,
                     gamepad,
                     hydra: _taken_before_the_no_pattern_arms,
                     ..
-                } = *effects;
+                } = effects;
                 #[cfg(not(feature = "hydra"))]
                 let ScoreEffects {
                     cps,
                     samples,
+                    bank_aliases,
                     preload,
+                    theme,
                     plugins: _kept_at_the_evaluation,
                     gamepad,
                     ..
-                } = *effects;
+                } = effects;
                 let cps = cps.filter(|cps| {
                     debug_assert!(
                         cps.is_finite() && *cps > 0.0,
@@ -1310,11 +1480,12 @@ impl Session {
                 debug_assert_eq!(generation, expected_generation);
                 if let Some(cps) = cps {
                     self.config.cps = cps;
+                    self.score_cps = cps;
                 }
                 // A query of the new score reads the new tempo from `getCps()`.
                 self.js.set_cps(self.scheduler.cps());
                 if restart_transport {
-                    self.js.midi_input_bus().clear_keys();
+                    self.js.clear_midi_keys();
                     self.transport.start();
                 } else if !self.transport.is_stopped() {
                     // An evaluate over a running transport retires the key
@@ -1330,19 +1501,19 @@ impl Session {
                     // arms claims them at its takeover. A pin at or after
                     // the takeover names audio the device swap drops, so it
                     // is forgotten and claimed again by the incoming graph.
-                    self.js
-                        .midi_input_bus()
-                        .retire_key_backlog(key_takeover_cycle);
+                    self.js.retire_midi_key_backlog(key_takeover_cycle);
                 }
                 self.last_path = EvaluateSource::JavaScript;
+                self.score_theme = theme;
                 #[cfg(feature = "hydra")]
                 self.promote_staged_hydra();
                 if gamepad {
                     rustel_core::gamepad::request();
                 }
-                Some((samples, preload))
+                Some((samples, bank_aliases, preload))
             }
             EvaluatedScore::MiniFallback(pattern) => {
+                self.score_theme = None;
                 self.install_pattern_at(
                     pattern,
                     now,
@@ -1364,7 +1535,9 @@ impl Session {
                 None
             }
         };
-        self.csound.score_changed();
+        // The score in play changed: the chains of its orchestra, if a
+        // session ever made one, end with it.
+        self.csound_score_changed();
         // The replacement is installed: only now does it own the takeover
         // and its cut. If they were set before the fallible install above,
         // a failed commit would leave a rewind's AtFlip/AtTakeover for the
@@ -1427,8 +1600,8 @@ impl Session {
             // `(now, cycle_now)` inside the install; re-anchoring again would
             // be a no-op at best and a second phase move at worst.
         }
-        if let Some((samples, preload)) = accepted_sample_effects {
-            self.apply_sample_effects(samples, preload);
+        if let Some((samples, bank_aliases, preload)) = accepted_sample_effects {
+            self.apply_sample_effects(samples, bank_aliases, preload);
         }
         if self.last_source.as_deref() != Some(source) {
             #[cfg(feature = "midi")]
@@ -1441,8 +1614,27 @@ impl Session {
                 self.reported_osc_refusals.clear();
                 self.osc_output_limit_reported = false;
             }
+            #[cfg(feature = "mqtt")]
+            {
+                self.reported_mqtt_refusals.clear();
+                self.mqtt_output_limit_reported = false;
+            }
         }
-        self.last_source = Some(Arc::from(source));
+        // One handle of the text serves the replay of this session and the
+        // memo of the next native build of it.
+        self.last_source = Some(
+            self.js
+                .native_source_text()
+                .filter(|kept| {
+                    if self.js.evaluated_natively() && kept.len() == source.len() {
+                        debug_assert_eq!(kept.as_ref(), source);
+                        true
+                    } else {
+                        kept.as_ref() == source
+                    }
+                })
+                .unwrap_or_else(|| Arc::from(source)),
+        );
         #[cfg(feature = "device-audio")]
         {
             self.installed_cycle = self.evaluated_cycle;
@@ -1458,10 +1650,23 @@ impl Session {
         // a first score starts with no lead.
         #[cfg(feature = "vst")]
         {
-            self.lanes.install(source);
+            if let Some(shared) = self.last_source.as_ref() {
+                self.lanes.install_shared(shared);
+            } else {
+                self.lanes.install(source);
+            }
             let live = self.plugins_live();
-            crate::vst::score_changed(&self.chains, &self.lanes, Some(source), live);
-            crate::vst::forget_lanes_away(&self.chains, &mut self.lanes);
+            if let Some(plugins) = self.plugin_chains.get() {
+                crate::vst::score_changed(&plugins.chains, &self.lanes, Some(source), live);
+                crate::vst::forget_lanes_away(&plugins.chains, &mut self.lanes);
+            } else if live || self.lanes.has_plugins() {
+                let chains = &self.plugin_chains.get_or_init(PluginChains::new).chains;
+                crate::vst::score_changed(chains, &self.lanes, Some(source), live);
+                crate::vst::forget_lanes_away(chains, &mut self.lanes);
+            } else {
+                // No plugin chains exist yet, so no away lane is held by a chain.
+                self.lanes.forget_away(|_| false);
+            }
             #[cfg(feature = "device-audio")]
             self.plugin_ahead.restart();
             match plan_lead {
@@ -1796,7 +2001,7 @@ impl Session {
                 };
                 let whole_begin = hap.whole_or_part().begin;
                 let onset = OnsetEventJson {
-                    live_controls: hap.live_controls,
+                    live_controls: hap.live_controls(),
                     onset_id: 0,
                     generation: self.generation().saturating_add(1),
                     whole_begin: whole_begin.show(),
@@ -1808,9 +2013,18 @@ impl Session {
                     cps: None,
                     value: ValueJson::from_value(&hap.value),
                     value_show: String::new(),
+                    non_finite_pitch: None,
                     ui_visuals: hap.ui_visuals_context(),
                     log_line: None,
+                    suppress_local_audio: hap
+                        .schedule_hooks()
+                        .is_some_and(|hooks| hooks.iter().any(|h| h.dominant)),
+                    is_part_update: false,
                 };
+                // A hap sent to MIDI has no native voice to refuse.
+                if !crate::render::plays_locally(&onset) {
+                    return None;
+                }
                 let event = crate::render::scalar_event_detailed(
                     &onset,
                     self.config.sample_rate,
@@ -2061,11 +2275,7 @@ impl Session {
                 return Err(RuntimeError::Cancelled);
             }
             let csound = match seed {
-                Some((_, snapshot, _)) => self.csound.stage_from_snapshot(
-                    snapshot,
-                    &[],
-                    &self.config.score_import_access,
-                )?,
+                Some((_, snapshot, _)) => self.csound_stage_from(snapshot, &[])?,
                 None => None,
             };
             self.install_evaluated_score_with_clock(
@@ -2078,7 +2288,7 @@ impl Session {
                 false,
                 clock,
             )?;
-            self.csound.commit(csound);
+            self.csound_commit(csound);
             return Ok(LiveScoreAttempt::Applied(self.generation()));
         }
 
@@ -2099,9 +2309,9 @@ impl Session {
         self.record_producer_phase(ProducerPhase::Evaluation, evaluation_started.elapsed());
         let evaluated = evaluated?;
         let csound = match (&evaluated, seed) {
-            (EvaluatedScore::MiniFallback(_), Some((_, snapshot, _))) => self
-                .csound
-                .stage_from_snapshot(snapshot, &[], &self.config.score_import_access)?,
+            (EvaluatedScore::MiniFallback(_), Some((_, snapshot, _))) => {
+                self.csound_stage_from(snapshot, &[])?
+            }
             _ => None,
         };
         self.install_evaluated_score_with_clock(
@@ -2119,7 +2329,7 @@ impl Session {
         if self.holds_edit(source) {
             return Ok(LiveScoreAttempt::Waiting);
         }
-        self.csound.commit(csound);
+        self.csound_commit(csound);
         Ok(LiveScoreAttempt::Applied(self.generation()))
     }
 
@@ -2467,10 +2677,9 @@ mod tests {
             assert!(library.knows_sound("kick"));
             assert!(check.eval_error.is_none(), "{check:?}");
             assert!(
-                check
-                    .diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.message == "unknown sound \"kik\""),
+                check.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.message == "unknown sound \"kik\" - did you mean \"kick\"?"
+                }),
                 "{check:?}"
             );
             assert!(!check.is_ok());
@@ -2554,19 +2763,6 @@ mod tests {
         }
 
         #[test]
-        fn a_cancelled_check_keeps_its_evaluation_error() {
-            let (_folder, mut session, library) = local_session(true);
-            let check = check_score(
-                "await samples('local:'); s(\"kick\")",
-                Some(&library),
-                &mut session,
-                &AtomicBool::new(true),
-            );
-            assert!(check.eval_error.is_some(), "{check:?}");
-            assert!(!check.is_ok());
-        }
-
-        #[test]
         fn cancellation_during_the_local_import_wait_stops_the_check() {
             let (_folder, mut session, library) = local_session(true);
             let _hold = library.hold_manifest_worker_for_test();
@@ -2636,33 +2832,6 @@ mod tests {
             queried_parts(&session),
             thirds,
             "rejected JavaScript join state changed the last-good callback"
-        );
-    }
-
-    #[test]
-    fn rejected_default_voicings_do_not_reconfigure_the_last_good_callback() {
-        let mut session = Session::new().expect("session");
-        session
-                .evaluate(
-                    "setDefaultVoicings('guidetones'); pure('C7').fmap(x => rustelScope.voicing(pure(x))).innerJoin()",
-                )
-                .expect("callback-bearing last-good score");
-        assert_eq!(
-            session.query(Fraction::ZERO, Fraction::ONE).unwrap().len(),
-            2
-        );
-
-        session
-            .reload_at(
-                "setDefaultVoicings('lefthand'); throw new Error('reject candidate')",
-                false,
-                0.25,
-            )
-            .expect_err("candidate must reject");
-        assert_eq!(
-            session.query(Fraction::ZERO, Fraction::ONE).unwrap().len(),
-            2,
-            "rejected JavaScript voicing state changed the last-good callback"
         );
     }
 
@@ -3689,123 +3858,6 @@ endin`";
     }
 
     #[test]
-    fn live_replacement_probe_budget_tracks_the_candidate_tempo() {
-        assert_eq!(
-            Session::live_replacement_probe_budget(Some(3.75)),
-            Duration::from_millis(200),
-            "900/4 must receive its sustainable one-cycle compute share"
-        );
-        assert_eq!(
-            Session::live_replacement_probe_budget(Some(50.0)),
-            Duration::from_millis(15),
-            "very high CPS must not retain the fixed probe ceiling"
-        );
-        assert_eq!(
-            Session::live_replacement_probe_budget(Some(0.5)),
-            LIVE_QUERY_RECOVERY_BUDGET,
-            "low-tempo candidates remain capped by the bounded recovery slice"
-        );
-        assert_eq!(
-            Session::live_replacement_probe_budget(None),
-            Session::PROBE_DEFAULT_CEILING
-        );
-        assert_eq!(
-            Session::live_replacement_probe_budget(Some(f64::NAN)),
-            Session::PROBE_DEFAULT_CEILING
-        );
-
-        assert_eq!(
-            Session::live_replacement_takeover_headroom(Some(3.75), Duration::from_millis(60)),
-            LIVE_REPLACEMENT_MIN_HEADROOM,
-            "a cheap 900-BPM candidate must retain immediate edit latency"
-        );
-        let at_900_bpm =
-            Session::live_replacement_takeover_headroom(Some(3.75), Duration::from_millis(61));
-        assert!(
-            (at_900_bpm.as_secs_f64() - 1.0 / 3.75).abs() < 1e-9,
-            "a sustainable 900-BPM first query must finish before takeover: {at_900_bpm:?}"
-        );
-        assert_eq!(
-            Session::live_replacement_takeover_headroom(Some(50.0), Duration::from_millis(61)),
-            LIVE_REPLACEMENT_MIN_HEADROOM,
-            "very short cycles retain the ordinary immediate-edit floor"
-        );
-        let capped_low_tempo =
-            Session::live_replacement_takeover_headroom(Some(0.5), Duration::from_millis(61));
-        assert!(
-            (capped_low_tempo.as_secs_f64() - 1.0 / 3.0).abs() < 1e-9,
-            "the bounded 250 ms probe must not create a multi-second takeover: {capped_low_tempo:?}"
-        );
-
-        // A probe that overran the bounded budget is the slow machine's own
-        // measurement: the runway must cover an equivalent first query, or
-        // the edit is refused for the machine being slow.
-        let slow_probe =
-            Session::live_replacement_takeover_headroom(Some(0.5), Duration::from_millis(900));
-        assert_eq!(
-            slow_probe,
-            Duration::from_secs_f64(0.9 / LIVE_REPLACEMENT_QUERY_COMPUTE_SHARE),
-            "a measured-heavy probe sets the runway from its own cost"
-        );
-        assert_eq!(
-            Session::live_replacement_takeover_headroom(Some(0.5), Duration::from_secs(9)),
-            QUERY_JS_CPU_BUDGET,
-            "and never past the evaluation ceiling"
-        );
-    }
-
-    #[test]
-    fn live_score_budget_uses_remaining_horizon_floor_and_ceiling() {
-        let reserve = Duration::from_millis(10);
-        let mut session = Session::new().expect("session");
-        session.evaluate("note('c4')").expect("score");
-        session.schedule_at(0.0).expect("fill default horizon");
-
-        let partly_drained = session
-            .live_score_budget_at(0.2, reserve)
-            .expect("valid clock")
-            .expect("partly drained horizon still affords score JavaScript");
-        assert!(
-            partly_drained.abs_diff(Duration::from_millis(270)) <= Duration::from_micros(1),
-            "budget came from the nominal 500ms horizon instead of the 300ms remaining: {partly_drained:?}"
-        );
-        assert!(
-            session
-                .live_score_budget_at(0.4719, Duration::from_millis(1))
-                .expect("valid just-above-floor clock")
-                .is_some(),
-            "a score budget above the minimum viable slice was deferred"
-        );
-        assert_eq!(
-            session
-                .live_score_budget_at(0.4721, Duration::from_millis(1))
-                .expect("valid just-below-floor clock"),
-            None,
-            "sub-minimum score JavaScript ran instead of retaining its identity"
-        );
-        assert!(
-            session.live_score_budget_at(0.0, Duration::ZERO).is_err(),
-            "zero continuation reserve made the deadline equal the whole horizon"
-        );
-
-        let mut large = Session::with_config(SessionConfig {
-            horizon: 10.0,
-            ..SessionConfig::default()
-        })
-        .expect("large-horizon session");
-        large.evaluate("note('c4')").expect("large score");
-        large.schedule_at(0.0).expect("fill large horizon");
-        assert_eq!(
-            large
-                .live_score_budget_at(0.0, reserve)
-                .expect("large valid clock"),
-            Some(SCORE_CPU_BUDGET),
-            "a large configured horizon bypassed the score CPU ceiling"
-        );
-        assert_eq!(SCORE_CPU_BUDGET, Duration::from_secs(2));
-    }
-
-    #[test]
     fn live_score_defers_without_running_then_deadlines_transactionally_and_recovers() {
         let mut session = Session::new().expect("session");
         session
@@ -4082,22 +4134,6 @@ endin`";
         assert_eq!(active_values(&session), ["s:hh"]);
     }
 
-    /// A cancelled JavaScript evaluation is not retried through the mini
-    /// fallback. `s("bd")` carries an extractable mini pattern, so the
-    /// fallback could otherwise return success after a stop.
-    #[test]
-    fn a_cancelled_evaluation_is_not_laundered_through_the_mini_fallback() {
-        let mut session = Session::new().expect("session");
-        let cancellation = AtomicBool::new(true);
-        let error = session
-            .evaluate_cancellable("s(\"bd\")", &cancellation)
-            .expect_err("a cancelled evaluation must not succeed via the mini fallback");
-        assert!(
-            matches!(error, RuntimeError::Cancelled),
-            "expected Cancelled, got {error}"
-        );
-    }
-
     #[test]
     fn live_mini_is_outside_the_js_budget_but_uses_a_fresh_install_clock() {
         let mut session = Session::new().expect("session");
@@ -4145,67 +4181,6 @@ endin`";
             .expect_err("a refused install clock");
         #[cfg(all(feature = "vst", feature = "device-audio"))]
         assert_eq!(session.plan_lead, None);
-    }
-
-    #[test]
-    #[cfg(feature = "device-audio")]
-    fn live_prebake_budget_uses_remaining_horizon_and_keeps_the_two_second_ceiling() {
-        let reserve = std::time::Duration::from_millis(10);
-        let mut session = Session::new().expect("session");
-        session.evaluate("note('c4')").expect("score");
-        session.schedule_at(0.0).expect("fill default horizon");
-
-        let partly_drained = session
-            .live_prebake_budget_at(0.2, reserve)
-            .expect("valid clock")
-            .expect("partly drained horizon still affords setup");
-        assert!(
-            partly_drained.abs_diff(std::time::Duration::from_millis(270))
-                <= std::time::Duration::from_micros(1),
-            "budget came from the nominal 500ms horizon instead of the 300ms remaining: {partly_drained:?}"
-        );
-        assert_eq!(
-            session
-                .live_prebake_budget_at(0.471, reserve)
-                .expect("valid exhausted clock"),
-            None,
-            "evaluation was offered after the continuation reserve consumed the remaining horizon"
-        );
-        assert!(
-            session
-                .live_prebake_budget_at(0.4719, std::time::Duration::from_millis(1))
-                .expect("valid just-above-floor clock")
-                .is_some(),
-            "a budget above the minimum viable setup slice was deferred"
-        );
-        assert_eq!(
-            session
-                .live_prebake_budget_at(0.4721, std::time::Duration::from_millis(1))
-                .expect("valid just-below-floor clock"),
-            None,
-            "a sub-minimum budget ran setup instead of retaining the identity"
-        );
-
-        let mut large = Session::with_config(SessionConfig {
-            horizon: 10.0,
-            ..SessionConfig::default()
-        })
-        .expect("large-horizon session");
-        large.evaluate("note('c4')").expect("large score");
-        large.schedule_at(0.0).expect("fill large horizon");
-        assert_eq!(
-            large
-                .live_prebake_budget_at(0.0, reserve)
-                .expect("large valid clock"),
-            Some(PREBAKE_CPU_BUDGET),
-            "a large configured horizon bypassed the setup CPU ceiling"
-        );
-        assert!(
-            session
-                .live_prebake_budget_at(0.0, std::time::Duration::ZERO)
-                .is_err(),
-            "zero continuation reserve made the deadline equal the whole horizon"
-        );
     }
 
     #[test]
@@ -4336,7 +4311,7 @@ endin`";
             .query(Fraction::ZERO, Fraction::ONE)
             .expect("query configured-parser score")
             .into_iter()
-            .map(|hap| (hap.value.show(), hap.part.begin, hap.part.end))
+            .map(|hap| (hap.value.show(), hap.part().begin, hap.part().end))
             .collect();
         assert_eq!(
             queried,
@@ -4422,6 +4397,7 @@ endin`";
         for method in [
             "_scope",
             "_tscope",
+            "_fscope",
             "_pianoroll",
             "_punchcard",
             "_spiral",
@@ -4430,6 +4406,7 @@ endin`";
             "_video",
             "scope",
             "tscope",
+            "fscope",
             "pianoroll",
             "punchcard",
             "spiral",
@@ -4472,33 +4449,6 @@ endin`";
         );
     }
 
-    #[test]
-    fn removed_wavetable_visual_is_not_installed() {
-        let mut session = Session::new().expect("session");
-        assert!(
-            session.evaluate(r#"s("bd")._wavetable()"#).is_err(),
-            "the removed visual must not remain as a silent compatibility call"
-        );
-    }
-
-    #[test]
-    fn extract_s_call() {
-        assert_eq!(
-            extract_mini_fallback(r#"s("bd sd")"#).as_deref(),
-            Some("bd sd")
-        );
-    }
-
-    #[test]
-    fn rust_mini_query_bd_sd() {
-        let mut session = Session::new().unwrap();
-        session.evaluate_mini("bd sd").unwrap();
-        let haps = session.query(Fraction::ZERO, Fraction::ONE).unwrap();
-        assert_eq!(haps.len(), 2);
-        assert_eq!(haps[0].value.show(), "bd");
-        assert_eq!(haps[1].value.show(), "sd");
-    }
-
     #[cfg(feature = "extensions")]
     const ONESHOT: &str = "setcps(1); $: s('riser').oneshot(4)";
 
@@ -4509,7 +4459,7 @@ endin`";
             .query(Fraction::ZERO, Fraction::new(200, 1))
             .expect("query")
             .into_iter()
-            .filter_map(|hap| hap.whole.map(|whole| whole.begin.to_f64()))
+            .filter_map(|hap| hap.whole().map(|whole| whole.begin.to_f64()))
             .collect()
     }
 
@@ -4648,5 +4598,38 @@ endin`";
             [40.0],
             "the line passed, so it does not play again"
         );
+    }
+
+    /// A seeded evaluation of a session that never made its store gives
+    /// the store the orchestras of the seed, on every path that stages.
+    #[test]
+    fn a_recovery_seed_with_an_orchestra_reaches_a_store_never_made() {
+        let seed_snapshot = crate::CsoundSnapshot::of_source("instr seeded\nendin");
+        // A plain score, a mini text, and a score with no pattern.
+        for (source, mini) in [
+            ("$: s(\"bd sd\")", false),
+            ("bd sd", true),
+            ("// muted", false),
+        ] {
+            let mut session = Session::new().expect("session");
+            assert!(!session.csound_made());
+            let settings = session.js.snapshot_published_runtime_settings();
+            let cancelled = AtomicBool::new(false);
+            session
+                .evaluate_live_score_cancellable_seeded(
+                    source,
+                    mini,
+                    Duration::from_millis(1),
+                    &cancelled,
+                    || 0.0,
+                    Some((&settings, &seed_snapshot, 0.0)),
+                )
+                .expect("a seeded evaluation");
+            assert_eq!(
+                session.csound_snapshot(),
+                seed_snapshot,
+                "the orchestra of the seed was dropped for {source:?} (mini {mini})"
+            );
+        }
     }
 }

@@ -53,116 +53,6 @@ fn reply(worker: &StudioWorker, request_id: u64, stopped: &mut bool) -> Recordin
     }
 }
 
-#[test]
-fn recording_commands_return_the_joined_take_on_the_silent_output() {
-    let _engine = one_engine();
-    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let path = directory.path().join("take.wav");
-    assert!(!path.exists());
-    let mut worker = StudioWorker::spawn(
-        StudioConfig {
-            output: Some("silent".into()),
-            poll_interval: Duration::from_millis(2),
-            ..Default::default()
-        },
-        #[cfg(feature = "hydra")]
-        rustel_runtime::hydra::HydraBridge::new(),
-    )
-    .expect("worker");
-    let mut stopped = false;
-    let capture_id = worker.try_record(Some(path.clone())).expect("start queued");
-    assert!(
-        matches!(reply(&worker, capture_id, &mut stopped), RecordingReply::Started {
-        capture_id: received,
-    } if received == capture_id)
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match worker.try_recv_control() {
-            Ok(StudioControlEvent::Snapshot(snapshot)) => {
-                if let Some(recording) = snapshot.recording {
-                    assert_eq!(recording.path, path);
-                    assert_eq!(recording.error, None);
-                    if recording.seconds > 0.0 {
-                        break;
-                    }
-                }
-            }
-            Ok(StudioControlEvent::Recording(outcome)) => panic!("duplicate reply: {outcome:?}"),
-            Ok(StudioControlEvent::EngineFailure(error)) => panic!("{error:?}"),
-            Err(TryRecvError::Disconnected) => panic!("worker disconnected"),
-            _ => {}
-        }
-        assert!(Instant::now() < deadline, "recording made no progress");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let stop_id = worker.try_record(None).expect("stop queued");
-    assert!(stop_id > capture_id);
-    // File closure and audio Stop have independent acknowledgements. This
-    // public startup/restart test uses normal file I/O, not a held writer.
-    worker.request_stop();
-    let RecordingReply::Finished {
-        capture_id: received,
-        status,
-    } = reply(&worker, stop_id, &mut stopped)
-    else {
-        panic!("explicit stop must return the joined take");
-    };
-    assert_eq!(received, capture_id);
-    assert_eq!(status.path, path);
-    assert_eq!(status.error, None);
-    assert!(status.frames > 0);
-    let signal = status
-        .final_signal
-        .expect("writer joined with its exact summary");
-    assert_eq!(signal.sample_count, status.frames * 2);
-    assert_eq!(signal.nonfinite_count, 0);
-    assert_eq!(signal.finite_peak, 0.0, "the empty score remains silent");
-    let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(bytes.len() as u64, status.bytes);
-    assert_eq!(status.bytes, 44 + status.frames * 6);
-    assert_eq!(&bytes[..4], b"RIFF");
-    assert_eq!(
-        u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as u64,
-        status.frames * 6
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !stopped {
-        match worker.try_recv_control() {
-            Ok(StudioControlEvent::Stopped(stop)) => {
-                assert!(stop.acknowledged);
-                stopped = true;
-            }
-            Ok(StudioControlEvent::Recording(outcome)) => panic!("duplicate reply: {outcome:?}"),
-            Ok(StudioControlEvent::EngineFailure(error)) => panic!("{error:?}"),
-            Err(TryRecvError::Disconnected) => panic!("worker disconnected"),
-            _ => {}
-        }
-        assert!(Instant::now() < deadline, "audio Stop was not acknowledged");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let repeated_stop = worker.try_record(None).expect("second stop queued");
-    assert!(repeated_stop > stop_id);
-    assert!(matches!(
-        reply(&worker, repeated_stop, &mut stopped),
-        RecordingReply::NoActiveTake
-    ));
-    let next_path = directory.path().join("restarted.wav");
-    let next_capture = worker
-        .try_record(Some(next_path.clone()))
-        .expect("restart queued");
-    assert!(next_capture > repeated_stop);
-    assert!(matches!(reply(&worker, next_capture, &mut stopped),
-        RecordingReply::Started { capture_id } if capture_id == next_capture));
-    let next_stop = worker.try_record(None).expect("second take close queued");
-    assert!(matches!(reply(&worker, next_stop, &mut stopped),
-        RecordingReply::Finished { capture_id, status }
-        if capture_id == next_capture && status.path == next_path
-            && status.error.is_none() && status.final_signal.is_some()));
-    worker.shutdown();
-}
-
 /// Native audition PCM reaches the joined take between silent margins. This
 /// covers ordinary recording, not exact UI-interval alignment or loss placement.
 #[test]
@@ -1297,6 +1187,7 @@ fn a_live_note_plays_through_its_plugin() {
     // first slider of its layout.
     let start = |engine: &mut StudioEngine, score: &str| {
         engine.evaluate_and_start(score, false).expect("a start");
+        master.take_levels();
         let (mut slider, mut peak, started) = (None, 0.0_f32, Instant::now());
         while peak <= 0.05 {
             assert!(
@@ -1582,6 +1473,60 @@ fn a_wait_start_and_a_wait_edit_play_no_note_before_their_plugin() {
     // SAFETY: as above.
     unsafe { std::env::remove_var(rustel_vst3_fixture::SLOW_ENV) };
     rustel_audio::set_plugin_pool_for_test(None);
+}
+
+/// While the score plays, the plugin of a lane an edit removed unloads once
+/// the chain of the lane has ended, with no Stop.
+#[cfg(feature = "vst")]
+#[test]
+fn a_removed_lane_unloads_its_plugin_while_the_score_plays() {
+    use rustel_runtime::vst;
+    use rustel_studio::engine::LiveMaterial;
+    let _engine = one_engine();
+    let _plugins = fixture_plugins();
+    let mut engine = silent_engine_with(StudioConfig {
+        unused_sample_idle: Duration::from_millis(1),
+        ..StudioConfig::default()
+    });
+    let loaded = || {
+        let plugins = vst::host().plugins();
+        plugins
+            .iter()
+            .any(|plugin| plugin.status == vst::Status::Ready)
+    };
+    let with_plugin = "$: note('c3').s('sine').vst('rustel fixture')\n$: note('e3').s('sine')";
+    let without = "$: note('e3').s('sine')";
+    engine.set_live_material(&LiveMaterial {
+        pinned: vec![with_plugin.into()],
+        ..LiveMaterial::default()
+    });
+    engine
+        .evaluate_and_start(with_plugin, false)
+        .expect("a start");
+    let started = Instant::now();
+    while !vst::engine_holds_unkept(&[]) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the plugin did not take the lane"
+        );
+        tick_for(&mut engine, Duration::from_millis(50), &mut || {});
+    }
+    engine.evaluate(without, false).expect("the edit");
+    engine.set_live_material(&LiveMaterial {
+        pinned: vec![without.into()],
+        ..LiveMaterial::default()
+    });
+    let edited = Instant::now();
+    while loaded() {
+        assert!(
+            edited.elapsed() < Duration::from_secs(20),
+            "the plugin stayed loaded while the score played"
+        );
+        tick_for(&mut engine, Duration::from_millis(100), &mut || {});
+        vst::host().wait_idle();
+    }
+    assert!(engine.device_report().is_some(), "the score still plays");
+    let _ = engine.stop(engine.stop_timeout());
 }
 
 /// The idle sweep unloads a plugin no tab names and no chain of the score

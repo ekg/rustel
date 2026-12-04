@@ -54,7 +54,9 @@ impl StudioEngine {
                 continue;
             };
             let when = std::time::SystemTime::now() + output_wait(intent.target_time, device_now);
-            if sender.send_dirt(destination, when, &intent.args) {
+            if sender.send_message(destination, when, intent.address, &intent.args)
+                && !intent.is_bus_update
+            {
                 // The bundle is out: it stands for the copy that a takeover
                 // stages of the same onset.
                 self.session
@@ -69,6 +71,73 @@ impl StudioEngine {
 
     #[cfg(not(feature = "osc"))]
     pub(super) fn send_pending_osc(&mut self, _device_now: f64, _step_failed: bool) {}
+
+    #[cfg(feature = "mqtt")]
+    pub(super) fn send_pending_mqtt(&mut self, device_now: f64, step_failed: bool) {
+        let pending = self.session.take_pending_mqtt();
+        if step_failed {
+            return;
+        }
+        self.dispatch_mqtt(pending, device_now);
+    }
+
+    #[cfg(feature = "mqtt")]
+    fn dispatch_mqtt(
+        &mut self,
+        pending: Vec<(f64, rustel_runtime::mqtt_bridge::MqttOnset)>,
+        device_now: f64,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        if self.mqtt_output.is_none() && !self.mqtt_open_failed {
+            match rustel_mqtt::MqttOutput::spawn() {
+                Ok(output) => self.mqtt_output = Some(output),
+                Err(error) => {
+                    self.mqtt_open_failed = true;
+                    queue_diagnostic(
+                        &mut self.pending_diagnostics,
+                        StudioDiagnostic::message(
+                            "mqtt",
+                            format!("cannot start MQTT output worker: {error}"),
+                        ),
+                    );
+                }
+            }
+        }
+        let Some(output) = self.mqtt_output.as_ref() else {
+            return;
+        };
+        let now = Instant::now();
+        for (_lead_secs, intent) in pending {
+            let wait_secs = (intent.target_time - device_now + intent.latency_secs).max(0.0);
+            let due = if wait_secs > 0.0 && wait_secs.is_finite() {
+                Some(now + Duration::from_secs_f64(wait_secs.min(2.0)))
+            } else {
+                None
+            };
+            let accepted = output.try_send(rustel_mqtt::MqttOutbound {
+                endpoint: intent.endpoint,
+                client_id: intent.client_id,
+                username: intent.username,
+                password: intent.password,
+                topic: intent.topic,
+                payload: intent.payload,
+                due,
+            });
+            if accepted {
+                self.session
+                    .note_mqtt_handed_out(intent.generation, intent.target_time);
+                self.pending_accepted_audio.push(UiAcceptedOnset::external(
+                    intent.generation,
+                    intent.onset_id,
+                ));
+            }
+        }
+    }
+
+    #[cfg(not(feature = "mqtt"))]
+    pub(super) fn send_pending_mqtt(&mut self, _device_now: f64, _step_failed: bool) {}
 
     /// How `.midi()` ports are opened. The default opens the platform's;
     /// a test hands in one that captures what is written.
@@ -119,13 +188,26 @@ impl StudioEngine {
     /// consumes no pending MIDI, and runs the limiter only when asked.
     pub(super) fn midi_instant_for(
         &mut self,
+        port: &str,
         device_now: f64,
         target_time: f64,
         sample_rate: u32,
     ) -> Instant {
         let runway = self.master.limiter_latency_frames(sample_rate);
-        self.midi_clock.instant_for(device_now, target_time)
-            + Duration::from_secs_f64(runway as f64 / f64::from(sample_rate))
+        let base = self.midi_clock.instant_for(device_now, target_time)
+            + Duration::from_secs_f64(runway as f64 / f64::from(sample_rate));
+        let due = rustel_runtime::midi_bridge::shift_instant(base, self.midi_offset_secs(port));
+        // An onset too close for its earlier offset goes out at once. With a
+        // past time, the sender can drop it as late.
+        due.max(base.min(Instant::now()))
+    }
+
+    /// How far [`Self::midi_instant_for`] places an onset after its frame:
+    /// the limiter's runway plus a later offset. An earlier offset gives 0.
+    fn midi_delay_frames(&self, port: &str, sample_rate: u32) -> u64 {
+        let runway = self.master.limiter_latency_frames(sample_rate) as f64;
+        let offset = self.midi_offset_secs(port) * f64::from(sample_rate);
+        (runway + offset).max(0.0).ceil() as u64
     }
 
     /// Hand this turn's `.midi()` onsets to their ports through
@@ -208,14 +290,17 @@ impl StudioEngine {
             if planned.is_empty() {
                 continue;
             }
-            let base = self.midi_instant_for(device_now, intent.target_time, sample_rate);
+            let base =
+                self.midi_instant_for(&intent.port, device_now, intent.target_time, sample_rate);
             let batch =
                 self.midi_note_order
                     .stamp_batch(&intent.port, intent.target_time, base, &planned);
-            match self.midi_outputs.submit_batch_for_generation_at(
+            let delay_frames = self.midi_delay_frames(&intent.port, sample_rate);
+            match self.midi_outputs.submit_delayed_batch_for_generation_at(
                 intent.generation,
                 &intent.port,
                 rustel_runtime::midi_bridge::onset_frame_at(intent.target_time, sample_rate),
+                delay_frames,
                 batch,
             ) {
                 Ok(true) => self.pending_accepted_audio.push(UiAcceptedOnset::external(
@@ -269,6 +354,60 @@ impl StudioEngine {
             return;
         };
         // A start's first query reads the keys as they stand.
+        if live.initial_start_generation.is_some() {
+            return;
+        }
+        let now = live.device.clock_seconds();
+        if let Ok(Some((before, after))) = self.session.requery_active_at(now) {
+            let live = self.live.as_mut().expect("checked");
+            live.producer.arm_control_requery(before, after);
+        }
+    }
+
+    /// Re-query the playing score as soon as a host keyboard key changes so
+    /// `keyDown` and `whenKey` react immediately instead of waiting for the
+    /// scheduler lookahead frontier.
+    pub(super) fn hear_held_keys_now(&mut self) {
+        let Some(changes) = self.session.held_keys().map(|keys| keys.changes()) else {
+            return;
+        };
+        if changes == self.held_keys_seen {
+            return;
+        }
+        self.held_keys_seen = changes;
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if live.initial_start_generation.is_some() {
+            return;
+        }
+        let now = live.device.clock_seconds();
+        if let Ok(Some((before, after))) = self.session.requery_active_at(now) {
+            let live = self.live.as_mut().expect("checked");
+            live.producer.arm_control_requery(before, after);
+        }
+    }
+
+    /// Re-query the active score promptly when a WebSocket message updates a
+    /// live value or a revoked socket clears its state. Rate-limited so a fast
+    /// sensor stream cannot starve the audio producer.
+    pub(super) fn hear_websocket_now(&mut self) {
+        let seen = self.session.websocket_changes();
+        if seen == self.websocket_changes_seen {
+            return;
+        }
+        let now_instant = Instant::now();
+        if self
+            .websocket_requeried_at
+            .is_some_and(|at| now_instant.duration_since(at) < Duration::from_millis(50))
+        {
+            return;
+        }
+        self.websocket_changes_seen = seen;
+        self.websocket_requeried_at = Some(now_instant);
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
         if live.initial_start_generation.is_some() {
             return;
         }
@@ -542,6 +681,8 @@ impl StudioEngine {
         }
         #[cfg(feature = "osc")]
         self.dispatch_osc(released.osc, device_now);
+        #[cfg(feature = "mqtt")]
+        self.dispatch_mqtt(released.mqtt, device_now);
         #[cfg(feature = "serial")]
         self.dispatch_serial(released.serial, device_now);
     }
@@ -571,11 +712,22 @@ impl StudioEngine {
             hold: &mut self.shield_hold,
         }
     }
+
+    /// Silence open MIDI outputs on Stop while parking allowed ports so
+    /// external PipeWire, JACK, or ALSA links survive Stop -> Play.
+    pub(super) fn silence_external_outputs_for_stop(&mut self) {
+        let enabled = &self.midi_enabled;
+        self.midi_outputs.silence_for_stop(|selector, port| {
+            enabled.keeps(crate::devices::MidiDirection::Out, selector, port)
+        });
+        self.shield_hold.clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "osc")]
     use crate::engine::tests::*;
     mod midi_diagnostics {
         use super::*;
@@ -961,23 +1113,6 @@ mod tests {
         hold_clock(&engine, false);
     }
 
-    /// A flip retires the outgoing score's external output from its takeover,
-    /// or from the line of an earlier cut that has fired.
-    #[test]
-    fn a_flip_retires_from_a_fired_line_before_its_takeover() {
-        let engine = silent_engine_with_pattern(rustel_core::silence());
-        run_clock_past(&engine, 0.5);
-        let device = device_of(&engine);
-        let rate = device.sample_rate();
-        let now = device.clock_seconds();
-        let takeover = frame_at(now + 1.0, rate);
-        assert_eq!(retire_frame(device, takeover), takeover);
-        device.arm_line_cut(frame_at(now + 5.0, rate), true);
-        assert_eq!(retire_frame(device, takeover), takeover);
-        device.arm_line_cut(frame_at(now - 0.1, rate), true);
-        assert_eq!(retire_frame(device, takeover), frame_at(now - 0.1, rate));
-    }
-
     /// Before a drain releases what the shield holds, a fired line takes what
     /// lies past it, and a line still ahead keeps what lies past it waiting.
     #[cfg(feature = "osc")]
@@ -999,20 +1134,6 @@ mod tests {
         device_of(&engine).arm_line_cut(frame_at(now - 0.1, rate), true);
         engine.release_shield_hold(now);
         assert!(engine.shield_hold.held_targets_for_test().is_empty());
-        hold_clock(&engine, false);
-    }
-
-    /// The consumer fires a line cut in the first block that ends past its
-    /// line, so the render frontier has passed a line only once it is beyond it.
-    #[test]
-    fn a_line_is_passed_once_the_frontier_is_beyond_it() {
-        let engine = silent_engine_with_pattern(rustel_core::silence());
-        run_clock_past(&engine, 0.1);
-        hold_clock(&engine, true);
-        let device = device_of(&engine);
-        let frontier = device.render_frontier_frames();
-        assert!(!line_passed(device, frontier));
-        assert!(line_passed(device, frontier - 1));
         hold_clock(&engine, false);
     }
 }

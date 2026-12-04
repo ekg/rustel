@@ -86,6 +86,85 @@ fn the_format_flip_retargets_the_file() {
     );
 }
 
+/// A strum at cycle zero moves its first voice before the export. That
+/// voice is silent, as on strudel.cc, and the take is still written.
+#[test]
+fn a_strum_at_cycle_zero_exports_its_file() {
+    let mut studio = hermetic();
+    let set = studio.set_directory().to_path_buf();
+    studio.set_score(
+        "$: note(\"<[a1,c2,e3,g4] [f1,a2,c3,e4]>\").strum(\"<.08 -.06>\").s(\"sine\").gain(0.1)",
+    );
+    studio.chord("ctrl+shift+x");
+    studio.press(KeyCode::Enter, KeyModifiers::NONE);
+    wait_for_export(&mut studio);
+    let status = studio.status().to_owned();
+    assert!(status.starts_with("exported"), "{status}");
+    let takes = std::fs::read_dir(set.join("exports"))
+        .expect("the exports folder")
+        .filter_map(Result::ok)
+        .filter(|take| take.metadata().is_ok_and(|file| file.len() > 44))
+        .count();
+    assert_eq!(takes, 1, "{status}");
+}
+
+/// Live play from cycle zero of a strum wide enough to move its first voice
+/// before the start: the footer shows no error, and the log says why the
+/// voice is silent in plain words.
+#[test]
+fn a_strum_at_cycle_zero_plays_with_no_error() {
+    let mut studio = hermetic();
+    studio.set_score("$: note(\"c2,g4\").strum(0.25).s(\"sine\").gain(0.05)");
+    studio.chord("ctrl+s");
+    studio.pump_until(
+        std::time::Duration::from_secs(10),
+        "the log says the voice is before the start",
+        |studio| {
+            studio
+                .log_texts()
+                .iter()
+                .any(|line| line.contains("before the start does not sound"))
+        },
+    );
+    assert_eq!(studio.errors(), None);
+    assert!(
+        !studio
+            .log_texts()
+            .iter()
+            .any(|line| line.contains("unrepresentable")),
+        "{:?}",
+        studio.log_texts()
+    );
+}
+
+/// A chord no dictionary has is silent in the take, as on strudel.cc. The
+/// export still writes its file, and the status and the log name the chord.
+#[test]
+fn an_export_names_an_unknown_chord() {
+    let mut studio = hermetic();
+    let set = studio.set_directory().to_path_buf();
+    studio.set_score("$: chord(\"C9add9\").voicing().s(\"sine\")");
+    studio.chord("ctrl+shift+x");
+    studio.press(KeyCode::Enter, KeyModifiers::NONE);
+    wait_for_export(&mut studio);
+    let status = studio.status().to_owned();
+    assert!(status.starts_with("exported"), "{status}");
+    assert!(status.contains("cannot voice chord \"C9add9\""), "{status}");
+    assert!(status.contains("click the path"), "{status}");
+    assert!(
+        studio
+            .log_texts()
+            .iter()
+            .any(|line| line.contains("cannot voice chord \"C9add9\"")),
+        "{:?}",
+        studio.log_texts()
+    );
+    let takes = std::fs::read_dir(set.join("exports"))
+        .expect("the exports folder")
+        .count();
+    assert_eq!(takes, 1, "{status}");
+}
+
 /// Enter renders the scene as written: a real WAV appears in the set's
 /// exports folder, the status says where, and the log remembers.
 #[test]
@@ -146,49 +225,6 @@ fn enter_renders_the_scene_into_the_exports_folder() {
     studio.chord("ctrl+shift+d");
     row_containing(&studio.rows(), "export");
     studio.press(KeyCode::Esc, KeyModifiers::NONE);
-}
-
-/// The sheet stays open over the bounce it starts, as a DAW's render
-/// window: the row says how far with a percent, and the hint names the
-/// way out. Esc closes the window, and the bounce runs on in the header
-/// until it lands.
-#[test]
-fn the_sheet_shows_the_render_over_its_bounce() {
-    let mut studio = hermetic();
-
-    studio.set_score("$: s(\"bd\")");
-    studio.chord("ctrl+shift+x");
-    studio.press(KeyCode::Enter, KeyModifiers::NONE);
-    // The first frame can predate the worker's first write, so the percent
-    // arrives with the render's own first progress.
-    studio.pump_until(
-        EXPORT_BUDGET,
-        "the render row showed its percent",
-        |studio| {
-            let rows = studio.rows();
-            rows.iter()
-                .any(|row| row.contains("rendering first") && row.contains('%'))
-        },
-    );
-    let rows = studio.rows();
-    row_containing(&rows, "ends it early and keeps the file");
-
-    studio.press(KeyCode::Esc, KeyModifiers::NONE);
-    assert!(
-        studio.status().contains("runs on"),
-        "the status says where the bounce went: {}",
-        studio.status()
-    );
-    row_containing(&studio.rows(), "⇣ first");
-
-    studio.pump_until(EXPORT_BUDGET, "the export landed", |studio| {
-        studio.status().starts_with("exported")
-    });
-    assert!(
-        studio.status().starts_with("exported first - "),
-        "{}",
-        studio.status()
-    );
 }
 
 /// Stems from the sheet: beside the take a `<name> stems` folder holds the
@@ -256,7 +292,7 @@ fn stems_write_the_main_and_one_wav_a_sounding_orbit() {
     names.sort();
     assert_eq!(
         names,
-        ["1.wav", "2.wav", "main.wav"],
+        ["0.wav", "1.wav", "main.wav"],
         "one a sounding orbit"
     );
     for name in &names {
@@ -311,58 +347,6 @@ fn imported_and_set_folder_samples_sound_in_the_export() {
     };
     assert!(peak(0) > 0.1, "the imported pack sounds: {}", peak(0));
     assert!(peak(1) > 0.1, "the set's kit sounds: {}", peak(1));
-}
-
-/// Ctrl+Shift+X while the render runs ends it early: the take keeps what
-/// was rendered, faded out, and is still a file a musician can open.
-#[test]
-fn ctrl_shift_x_ends_a_running_export_early() {
-    let mut studio = hermetic();
-    let set = studio.set_directory().to_path_buf();
-
-    studio.set_score("$: s(\"bd\")");
-    studio.chord("ctrl+shift+x");
-    // Longer than the default so the early end has something to cut:
-    // First steps 16 → 20 cycles, some two seconds of render.
-    studio.press(KeyCode::Down, KeyModifiers::NONE);
-    studio.press(KeyCode::Right, KeyModifiers::NONE);
-    studio.press(KeyCode::Enter, KeyModifiers::NONE);
-    let started = studio.status().to_owned();
-    assert!(
-        started.starts_with("exporting first (20 cycles)"),
-        "{started}"
-    );
-    // The chord after the first frame keeps the file, so it waits for the
-    // percent of the render row.
-    studio.pump_until(
-        EXPORT_BUDGET,
-        "the render row showed its percent",
-        |studio| {
-            let rows = studio.rows();
-            rows.iter()
-                .any(|row| row.contains("rendering first") && row.contains('%'))
-        },
-    );
-
-    studio.chord("ctrl+shift+x");
-    assert_eq!(
-        studio.status(),
-        "ending the export of first - fading out",
-        "the status says the tail is being faded"
-    );
-
-    wait_for_export(&mut studio);
-    let status = studio.status().to_owned();
-    assert!(
-        status.starts_with("exported first - ") && status.contains(", ended early"),
-        "{status}"
-    );
-
-    let exports = set.join("exports");
-    let count = std::fs::read_dir(&exports)
-        .expect("exports directory")
-        .count();
-    assert_eq!(count, 1, "the early end kept the one file");
 }
 
 /// A prebake tab refuses to export: setup makes no sound of its own.

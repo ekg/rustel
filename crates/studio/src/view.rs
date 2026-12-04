@@ -121,6 +121,8 @@ pub enum PanelKind {
     /// The knobs column, a rail for each numeric parameter of the call
     /// at the caret.
     Knobs,
+    /// The score outline column.
+    Outline,
 }
 
 impl PanelKind {
@@ -140,6 +142,7 @@ impl PanelKind {
             Self::Mixer => "mixer",
             Self::Memory => "memory",
             Self::Knobs => "knobs",
+            Self::Outline => "outline",
         }
     }
 }
@@ -716,6 +719,7 @@ pub struct StudioView<'a> {
     /// The clock ports, for the MIDI tab's two clock rows.
     pub clock_in: Option<&'a str>,
     pub clock_out: Option<&'a str>,
+    pub midi_offset_ms: i32,
     /// Whether the Link session was asked for, and what it last said,
     /// for the Link tab.
     pub link_enabled: bool,
@@ -793,6 +797,10 @@ pub struct StudioView<'a> {
     /// The knobs column, while it is open: each frame's reading of the
     /// call at the caret, and what the hand is doing to it.
     pub knobs: Option<super::knobs_panel::KnobsData<'a>>,
+    /// The score outline column, while it is open.
+    pub outline: Option<&'a super::outline_panel::OutlinePanel>,
+    /// What ran the score last, for the outline's title.
+    pub outline_native: Option<bool>,
     /// A drag selection over the mixer's devices block, painted while its
     /// rows are still the ones on screen.
     pub mixer_selection: Option<&'a super::mixer_panel::MixerSelection>,
@@ -976,6 +984,7 @@ pub fn render(frame: &mut Frame<'_>, view: StudioView<'_>, chrome: StudioChrome<
         view.log.and_then(|(_, panel)| log_dock(panel, area)),
         view.memory.as_ref().map(|(_, dock)| *dock),
         view.knobs.is_some(),
+        view.outline.is_some(),
         u16::from(chrome.error.is_some()) + u16::from(chrome.audio_warning.is_some()),
         chrome.piano_notes.is_some(),
     );
@@ -1318,9 +1327,24 @@ pub fn render(frame: &mut Frame<'_>, view: StudioView<'_>, chrome: StudioChrome<
                 knobs: knobs.knobs,
                 presets: knobs.presets,
                 panel: knobs.panel,
+                fine_lock: knobs.fine_lock,
                 theme,
                 focused: view.focused_panel == Some(PanelKind::Knobs),
                 area: layout.knobs,
+            },
+            area,
+        );
+    }
+    if let Some(panel) = view.outline
+        && !layout.outline.is_empty()
+    {
+        frame.render_widget(
+            super::outline_panel::OutlineView {
+                panel,
+                theme,
+                focused: view.focused_panel == Some(PanelKind::Outline),
+                area: layout.outline,
+                native: view.outline_native,
             },
             area,
         );
@@ -1417,6 +1441,7 @@ pub fn render(frame: &mut Frame<'_>, view: StudioView<'_>, chrome: StudioChrome<
                 midi_rows: &view.midi_rows,
                 clock_in: view.clock_in,
                 clock_out: view.clock_out,
+                midi_offset_ms: view.midi_offset_ms,
                 link_enabled: view.link_enabled,
                 link: view.link,
                 panel,
@@ -2231,6 +2256,7 @@ mod tests {
                 band(Edge::Bottom, 13),
                 memory,
                 false,
+                false,
                 0,
                 false,
             )
@@ -2594,6 +2620,7 @@ mod tests {
                 log,
                 None,
                 false,
+                false,
                 0,
                 false,
             )
@@ -2945,6 +2972,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
                 0,
                 false,
             )
@@ -3028,6 +3056,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 false,
                 notices,
                 piano,
@@ -3189,6 +3218,7 @@ mod tests {
                         midi_rows: Vec::new(),
                         clock_in: None,
                         clock_out: None,
+                        midi_offset_ms: 0,
                         link_enabled: false,
                         link: None,
                         prebake_rows: [PrebakeRow::default(); 2],
@@ -3256,6 +3286,8 @@ mod tests {
                         mixer: None,
                         mixer_panel: None,
                         knobs: None,
+                        outline: None,
+                        outline_native: None,
                         mixer_selection: None,
                         reference_on_top: false,
                         theme_camera: None,
@@ -3316,6 +3348,7 @@ mod tests {
                         midi_rows: Vec::new(),
                         clock_in: None,
                         clock_out: None,
+                        midi_offset_ms: 0,
                         link_enabled: false,
                         link: None,
                         prebake_rows: [PrebakeRow::default(); 2],
@@ -3383,6 +3416,8 @@ mod tests {
                         mixer: None,
                         mixer_panel: None,
                         knobs: None,
+                        outline: None,
+                        outline_native: None,
                         mixer_selection: None,
                         reference_on_top: false,
                         theme_camera: None,
@@ -3431,6 +3466,7 @@ mod tests {
                         midi_rows: Vec::new(),
                         clock_in: None,
                         clock_out: None,
+                        midi_offset_ms: 0,
                         link_enabled: false,
                         link: None,
                         prebake_rows: [PrebakeRow::default(); 2],
@@ -3498,6 +3534,8 @@ mod tests {
                         mixer: None,
                         mixer_panel: None,
                         knobs: None,
+                        outline: None,
+                        outline_native: None,
                         mixer_selection: None,
                         reference_on_top: false,
                         theme_camera: None,
@@ -3549,6 +3587,7 @@ mod tests {
                         midi_rows: Vec::new(),
                         clock_in: None,
                         clock_out: None,
+                        midi_offset_ms: 0,
                         link_enabled: false,
                         link: None,
                         prebake_rows: [PrebakeRow::default(); 2],
@@ -3634,6 +3673,8 @@ mod tests {
                         mixer: None,
                         mixer_panel: None,
                         knobs: None,
+                        outline: None,
+                        outline_native: None,
                         mixer_selection: None,
                         reference_on_top: false,
                         theme_camera: None,

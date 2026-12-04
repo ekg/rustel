@@ -26,7 +26,8 @@ use std::time::Duration;
 
 use rustel_audio::InsertControls;
 pub use rustel_vst3::{
-    Host, ParamInfo, ParamRole, PluginInfo, Resolved, ScanProgress, Status, canonical, serve,
+    Host, MidiCcInfo, ParamInfo, ParamRole, PluginInfo, Resolved, ScanProgress, Status, canonical,
+    serve,
 };
 
 /// Folders with plugins, in place of the standard VST3 folders of the
@@ -128,7 +129,9 @@ pub fn folders() -> Vec<PathBuf> {
 }
 
 /// Test support: these folders take the place of [`standard_folders`], so a
-/// test never reads the plugins of the machine.
+/// test never reads the plugins of the machine. A host that starts after
+/// the pin keeps its scan cache and preset folders in a folder of the test
+/// process: see [`presets_folder`].
 #[cfg(any(test, feature = "test-support"))]
 pub fn pin_standard_folders(folders: Vec<PathBuf>) {
     *PINNED_FOLDERS.lock().expect("plugin folders") = Some(folders);
@@ -138,9 +141,27 @@ pub fn pin_standard_folders(folders: Vec<PathBuf>) {
     }
 }
 
-/// The folder with the preset folders: `~/.rustel/vst`.
+/// The folder with the preset folders and the scan cache: `~/.rustel/vst`.
+/// After [`pin_standard_folders`], a folder of the test process, so a test
+/// never writes the plugin data of the user.
 pub fn presets_folder() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    if PINNED_FOLDERS.lock().expect("plugin folders").is_some() {
+        return Some(test_presets_folder().to_owned());
+    }
     crate::config_dir::canonical().map(|data| data.join(PRESETS_DIRECTORY_NAME))
+}
+
+/// The preset folder of this test process. A new process id can be the id
+/// of an old run, so the first use empties the folder.
+#[cfg(any(test, feature = "test-support"))]
+fn test_presets_folder() -> &'static std::path::Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER.get_or_init(|| {
+        let folder = std::env::temp_dir().join(format!("rustel-test-vst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        folder
+    })
 }
 
 /// The folders with `.vstpreset` files the player added, in any folder
@@ -408,6 +429,12 @@ pub(crate) fn controls(
         rustel_voice::plugin_value_skipped(request, &reason);
     }
     Ok(Some(controls))
+}
+
+/// Resolves a parameter or mapped MIDI controller name on an already-loaded
+/// plugin without starting the plugin host or waiting on a load.
+pub(crate) fn param(name: &str, instrument: bool, param: &str) -> Option<(u32, f64)> {
+    started()?.param(name, instrument, param)
 }
 
 /// The provider of the plugin copies of a render to a file: see

@@ -21,10 +21,10 @@ use crate::sample::{
 use crate::wavetable_kernel::WavetableKernel;
 use effects::apply_fx_stage;
 use effects::bandpass_coefs;
-use effects::inline_reverb;
 use effects::notch_coefs;
 use effects::reserve_fx_reverb_returns;
 use effects::voice_fx_pre_distort;
+use effects::{InlineResponses, inline_reverb};
 use inserts::InlineRoom;
 use inserts::InsertClock;
 use inserts::chain_room_delay;
@@ -35,6 +35,7 @@ use inserts::displace_insert;
 pub(crate) use inserts::drain_insert_block;
 pub(crate) use inserts::effect_stage_wakes;
 pub(crate) use inserts::fade_effect_stage;
+use inserts::moved;
 use inserts::order_insert_stages;
 pub(crate) use inserts::ordered_stages;
 pub(crate) use inserts::render_leaving_insert;
@@ -45,6 +46,7 @@ pub(crate) use kabelsalat::kabel_controls;
 #[cfg(feature = "device-audio")]
 pub(crate) use kabelsalat::kabel_graph_bytes;
 use kabelsalat::lease_kabel;
+use modulation::InsertModBuffer;
 use modulation::env_mod_value;
 use modulation::first_open_quantum;
 use modulation::js_clamp;
@@ -57,7 +59,7 @@ use modulation::lfo_waveshape_f64;
 use modulation::nan_param_default;
 use modulation::postgain_moves;
 use modulation::wrap_phase;
-use orbit::stereo_pan;
+use orbit::{stereo_pan, stereo_pan_gains};
 pub(crate) use render::enable_denormal_flush;
 use std::sync::Arc;
 use voice::VoiceEnd;
@@ -77,7 +79,9 @@ use voice::supersaw_spread_geometry;
 pub(crate) use voice::{next_saw_phase, render_static_supersaw_lanes, saw_blep, saw_step};
 
 use crate::biquad::FilterChain;
-use crate::periodic_wave::{PeriodicWaveTables, TableSelection, prepared_tables};
+use crate::periodic_wave::{
+    PeriodicWaveTables, TableSelection, prepared_tables, prepared_tables_lazy,
+};
 #[cfg(feature = "device-audio")]
 use crate::pressure::RealtimePressureObservation;
 use crate::pressure::{REALTIME_POOL_COUNT, RealtimePool};
@@ -106,6 +110,7 @@ struct OrbitDelayBlock {
     input: [[f32; crate::reverb::REVERB_BLOCK]; 2],
     time_mod: [f32; crate::reverb::REVERB_BLOCK],
     feedback_mod: [f32; crate::reverb::REVERB_BLOCK],
+    modulated: bool,
 }
 
 /// One `.FX()` stage's inline feedback delay.
@@ -218,13 +223,12 @@ struct KabelState {
     time: f64,
 }
 
-// Each stereo reverb accounts for at least one partition, matching history,
-// work and accumulator per channel, even for an empty IR. Scratch and tails
-// only increase that minimum. Reserve return slots for every box the existing
-// byte budget can admit, including boxes currently leased to voices.
+// Each stereo reverb accounts for at least one Hermitian head partition,
+// matching history, work and accumulator per channel, even for an empty IR.
+// Scratch and tails only increase that minimum. Reserve return slots for every
+// box the existing byte budget can admit, including boxes currently leased.
 const MIN_FX_REVERB_BYTES: usize = 2
-    * 4
-    * (2 * crate::reverb::REVERB_BLOCK)
+    * (2 * (crate::reverb::REVERB_BLOCK + 1) + 2 * (2 * crate::reverb::REVERB_BLOCK))
     * std::mem::size_of::<rustfft::num_complex::Complex<f32>>();
 const MAX_INSTALLED_FX_REVERBS: usize = MAX_FX_REVERB_BYTES / MIN_FX_REVERB_BYTES;
 
@@ -326,6 +330,8 @@ struct Voice {
     /// The direct FM route's index; see [`VoiceSource`] for the routes it
     /// rides. Inert while the voice carries no such route.
     live_fm_index: crate::live_control::Ramp,
+    /// The group whose updates move the ramps above.
+    group: Option<f32>,
     /// Frame at which the connected graph begins producing output. This is
     /// normally the source onset. SBD is the exception: its graph begins one
     /// scheduler lead earlier because its asymmetric WaveShaper curve produces
@@ -359,6 +365,15 @@ struct Voice {
     ui_visuals: u64,
     preview_epoch: u64,
     piano: bool,
+    /// Immutable eligibility for the tight sample path, computed once at voice
+    /// creation. Dynamic mid-life changes (fades, sub-quantum skips) are
+    /// checked per block in `plain_sample_voice`.
+    plain_base: bool,
+    /// Immutable 1-operator unenveloped sine FM `(harmonicity, amount)`,
+    /// computed once at voice creation.
+    simple_fm_base: Option<(f32, f32)>,
+    /// Immutable flag for whether this voice reads a bus as source or modulator.
+    reads_bus: bool,
     /// Whether the tight sample path of `render_plain_stereo_sample` may
     /// render this voice; recomputed every render by `plain_sample_voice`.
     plain: bool,
@@ -817,6 +832,8 @@ struct CompressorState {
     db_yknee_threshold: f32,
     slope: f32,
     linear_post_gain: f32,
+    cached_sr: f32,
+    sat_release_rate_floor: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1290,6 +1307,12 @@ struct PendingEvents {
     slots: Vec<PendingEventSlot>,
     order: Vec<usize>,
     free: Option<usize>,
+    /// Earliest `onset_frame` among queued events, or `None` when empty.
+    min_onset: Option<u64>,
+    /// True while any queued event is an `Sbd` voice (which activates early).
+    has_sbd: bool,
+    /// The queued group updates, which take no voice.
+    updates: usize,
 }
 
 struct PendingEventSlot {
@@ -1653,6 +1676,25 @@ struct InstrumentGainChange {
     value: InstrumentGain,
 }
 
+/// A group update and the frame it applies on.
+#[derive(Clone, Copy, PartialEq)]
+struct GroupChange {
+    frame: u64,
+    /// The frame the score asks for, which a late update is past. A note
+    /// that starts after it keeps its own values.
+    musical: u64,
+    group: f32,
+    /// A preview and the score never change each other.
+    preview_epoch: u64,
+    update: crate::backend::GroupUpdate,
+    /// The slider of each value, in the order of
+    /// [`OscillatorControls::live_controls`](crate::OscillatorControls).
+    bindings: [u64; 4],
+}
+
+/// Group updates that one render holds without an allocation.
+const MAX_GROUP_CHANGES: usize = 256;
+
 /// The level a note with an output lead gives its chain on the frame of its
 /// output. A voice shorter than its lead ends before its output, so the
 /// voice does not set the level itself.
@@ -1779,6 +1821,8 @@ pub struct ScalarBackend {
     /// hold point it contains, so order and timing match the live path.
     pending_ducks: Vec<PendingDuck>,
     orbit_reverbs: Vec<Option<Box<crate::reverb::OrbitReverb>>>,
+    /// The responses an offline render made for its orbit reverbs.
+    inline_responses: InlineResponses,
     /// The room of the chain of each bus: see [`ChainRoom`].
     chain_rooms: Vec<Option<Box<ChainRoom>>>,
     /// The rooms of the chains that left their bus, on their way back to the
@@ -1883,6 +1927,8 @@ pub struct ScalarBackend {
     /// instrument, in the order of bus and frame. A change leaves the list
     /// when it applies. Reserved before rendering.
     instrument_gain_changes: Vec<InstrumentGainChange>,
+    /// The group updates of the render in progress.
+    group_changes: Vec<GroupChange>,
     /// Offline only: builds a missing insert at activation, as the inline
     /// reverb does.
     insert_provider: Option<Arc<crate::insert::InsertProvider>>,
@@ -1920,6 +1966,8 @@ pub struct ScalarBackend {
     /// Per-orbit stereo reverb SEND accumulation (post-pan, scaled by wet).
     reverb_sends: Vec<[[f32; crate::reverb::REVERB_BLOCK]; 2]>,
     mode: RenderMode,
+    /// Bitmask of heavy voice pools already populated in [`RenderMode::Offline`].
+    offline_pools_warmed: u8,
     /// Onsets whose orbit reverb was not installed yet: the voice plays DRY
     /// this time, like a still-loading skip.
     missing_reverb_events: u64,
@@ -1941,6 +1989,11 @@ pub struct ScalarBackend {
     /// Independent, fixed release capacity: computer piano has 15 keys.
     /// Key-ups must still be admitted when the voice/pending pools are full.
     pending_chokes: [Option<(u64, u32)>; 16],
+    has_pending_chokes: bool,
+    /// True once any installed plugin insert, chain room, or insert note has
+    /// touched this backend. Setting a provider alone does not flip this flag.
+    /// When false, the render path skips insert bus scans.
+    has_any_inserts: bool,
     /// Mutable FM operator state, leased only by voices that use FM. The pool
     /// keeps every activation allocation-free without making ordinary voices
     /// stride over phases and noise generators they never read.
@@ -2013,6 +2066,8 @@ pub struct ScalarBackend {
     /// per activation on the audio thread, which this pool exists to avoid.
     #[allow(clippy::vec_box)]
     stretch_pool: Vec<Box<[crate::stretch::Stretch; 2]>>,
+    /// Shared analysis scratch for all pooled [`Stretch`] vocoders.
+    stretch_scratch: crate::stretch::StretchScratch,
     /// Empty containers for the rare per-voice `.FX()` state. Keeping the
     /// 6.7 KiB array inline made every ordinary voice carry and stride over
     /// it. Containers are allocated on the producer side and leased here.
@@ -2096,7 +2151,9 @@ impl ScalarBackend {
 
     /// Change a proven continuous binding without retriggering any voice.
     pub fn set_live_control(&mut self, update: crate::live_control::LiveControlUpdate) {
-        if update.binding == 0 || !update.value.is_finite() {
+        if matches!(update.binding, 0 | crate::live_control::GROUP_BINDING)
+            || !update.value.is_finite()
+        {
             return;
         }
         for voice in &mut self.voices {
@@ -2116,7 +2173,9 @@ impl ScalarBackend {
             .find(|target| target.binding == update.binding)
         {
             *target = update;
-        } else if self.live_control_targets.len() < self.live_control_targets.capacity() {
+        } else if (self.mode == RenderMode::Offline && self.sample_rate > 0)
+            || self.live_control_targets.len() < self.live_control_targets.capacity()
+        {
             self.live_control_targets.push(update);
         } else if !self.live_control_targets.is_empty() {
             // Bounded history: even an exceptionally large score cannot make
@@ -2161,7 +2220,9 @@ impl ScalarBackend {
                 .insert_values
                 .last_mut()
                 .expect("the list has the entry") = value;
-        } else if self.insert_values.len() < self.insert_values.capacity() {
+        } else if (self.mode == RenderMode::Offline && self.sample_rate > 0)
+            || self.insert_values.len() < self.insert_values.capacity()
+        {
             self.insert_values.push(value);
         } else if !self.insert_values.is_empty() {
             // Bounded, so a move never allocates in the callback.
@@ -2209,7 +2270,12 @@ impl ScalarBackend {
                         .map(crate::stretch::Stretch::heap_bytes)
                         .sum::<usize>()
             })
-            .sum();
+            .sum::<usize>()
+            + self
+                .stretch_pool
+                .first()
+                .map_or(0, |pair| pair[0].shared_window_bytes())
+            + self.stretch_scratch.heap_bytes();
         let tables = self
             .tables
             .as_ref()
@@ -2324,6 +2390,10 @@ impl ScalarBackend {
         self.bank.as_mut()?.clear(id)
     }
 
+    pub fn sample(&self, id: SampleId) -> Option<&DecodedSample> {
+        self.bank.as_ref()?.get(id)
+    }
+
     /// Events skipped because their sample was not installed at onset time.
     pub fn missing_sample_events(&self) -> u64 {
         self.missing_sample_events
@@ -2362,6 +2432,7 @@ impl ScalarBackend {
     pub fn reset_at(&mut self, frame: u64) {
         self.pending.clear();
         self.pending_chokes.fill(None);
+        self.has_pending_chokes = false;
         self.preview_epoch = 0;
         if let Some(stems) = self.stems.as_mut() {
             stems.reset();
@@ -2391,8 +2462,14 @@ impl ScalarBackend {
             *duck = OrbitDuck::default();
         }
         self.pending_ducks.clear();
-        for reverb in self.orbit_reverbs.iter_mut().flatten() {
-            reverb.reset();
+        let live = self.mode == RenderMode::Live;
+        for (orbit, slot) in self.orbit_reverbs.iter_mut().enumerate() {
+            if let Some(reverb) = slot {
+                reverb.reset();
+                if live {
+                    reverb.spread_tail_hops(frame, orbit);
+                }
+            }
         }
         // Each fade ends now: the copy in a leaving place goes back, and a
         // stage that fades out leaves the order. A copy with no place in the

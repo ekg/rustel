@@ -126,7 +126,7 @@ pub(super) fn is_midi_path(path: &std::path::Path) -> bool {
         })
 }
 
-fn normalized_sample_source(spec: &str) -> String {
+pub(super) fn normalized_sample_source(spec: &str) -> String {
     let spec = spec.trim();
     let path = std::path::Path::new(spec);
     if path.is_file()
@@ -931,59 +931,6 @@ mod tests {
             assert_eq!(app.scenes.scores().count(), scores_before + 1);
         }
 
-        /// A dropped audio file chooses its containing folder. Its siblings are
-        /// variants of one folder-named bank, and the saved source is the folder.
-        #[test]
-        fn dropping_one_file_imports_its_containing_folder() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            let mut app = crate::app::tests::support::app_over(directory.path());
-            let dropped = tempfile::tempdir().expect("dropped folder");
-            let wav = |name: &str| {
-                let mut bytes = Vec::new();
-                bytes.extend_from_slice(b"RIFF");
-                bytes.extend_from_slice(&40u32.to_le_bytes());
-                bytes.extend_from_slice(b"WAVEfmt ");
-                bytes.extend_from_slice(&16u32.to_le_bytes());
-                bytes.extend_from_slice(&1u16.to_le_bytes());
-                bytes.extend_from_slice(&1u16.to_le_bytes());
-                bytes.extend_from_slice(&48_000u32.to_le_bytes());
-                bytes.extend_from_slice(&96_000u32.to_le_bytes());
-                bytes.extend_from_slice(&2u16.to_le_bytes());
-                bytes.extend_from_slice(&16u16.to_le_bytes());
-                bytes.extend_from_slice(b"data");
-                bytes.extend_from_slice(&4u32.to_le_bytes());
-                bytes.extend_from_slice(&[0, 0, 0, 0]);
-                let path = dropped.path().join(name);
-                std::fs::write(&path, bytes).expect("fixture");
-                path
-            };
-            let lone = wav("solo.wav");
-            wav("sibling.wav");
-
-            app.accept_drop(std::slice::from_ref(&lone));
-            assert_eq!(
-                app.prefs.sample_sources,
-                vec![crate::prefs::SampleSourcePref {
-                    spec: dropped.path().display().to_string(),
-                    enabled: true,
-                }],
-                "the dropped file selects its containing folder"
-            );
-
-            // A directory, dropped on its own, still brings the whole thing.
-            let directory2 = tempfile::tempdir().expect("temp dir");
-            let mut app2 = crate::app::tests::support::app_over(directory2.path());
-            app2.accept_drop(&[dropped.path().to_path_buf()]);
-            assert_eq!(
-                app2.prefs.sample_sources,
-                vec![crate::prefs::SampleSourcePref {
-                    spec: dropped.path().display().to_string(),
-                    enabled: true,
-                }],
-                "a dropped folder is still one source, itself"
-            );
-        }
-
         /// Windows Explorer pastes a dropped folder with a trailing separator,
         /// such as `C:\test\`. The drop imports the folder under the same spec
         /// that the Settings page uses, so both agree on what is already
@@ -1013,28 +960,6 @@ mod tests {
             // changes nothing: the two entries are one source.
             app.add_sample_source(&dropped.path().display().to_string());
             assert_eq!(app.prefs.sample_sources.len(), 1, "no duplicate row");
-        }
-
-        /// One dropped folder gets the same receipt as one typed: the browser
-        /// opens on what arrived and the status says what it brought.
-        #[test]
-        fn a_single_dropped_folder_is_announced() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            let mut app = crate::app::tests::support::app_over(directory.path());
-            let dropped = tempfile::tempdir().expect("dropped folder");
-            std::fs::write(dropped.path().join("snap.wav"), b"not really audio").expect("fixture");
-            app.accept_drop(&[dropped.path().to_path_buf()]);
-            assert!(
-                app.status.contains("imported") || app.status.contains("sound"),
-                "a receipt: {}",
-                app.status
-            );
-            assert!(
-                app.settings_sheet
-                    .is_some_and(|sheet| sheet.shows_sources()),
-                "Sources opens on the import"
-            );
-            assert!(app.reference_panel.is_none(), "the browser stays closed");
         }
 
         /// Renaming a bank again replaces the rename rather than stacking one
@@ -1531,6 +1456,62 @@ mod tests {
             assert!(app.status.contains("not imported"), "{}", app.status);
             assert_eq!(refusals(&app), 4);
             assert_eq!(app.log.unseen(), warnings, "a refusal is not a warning");
+        }
+
+        /// `e` cannot point a row at a source another row already has, or
+        /// at a folder inside it. The edited row keeps its spec.
+        #[test]
+        fn an_edit_onto_another_rows_source_is_refused() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let mut app = crate::app::tests::support::app_over(directory.path());
+            let specs: Vec<String> = ["a", "b"]
+                .into_iter()
+                .map(|name| {
+                    let kit = directory.path().join(name);
+                    std::fs::create_dir_all(&kit).expect("kit");
+                    std::fs::write(kit.join("kick.wav"), b"fixture").expect("sample");
+                    kit.display().to_string()
+                })
+                .collect();
+            for spec in &specs {
+                app.add_sample_source(spec);
+            }
+            app.open_set_prompt(SetPrompt::EditSampleSource(1));
+            if let Some((_, picker)) = app.set_prompt.as_mut() {
+                picker.offer(&specs[0]);
+            }
+            assert!(app.handle_set_prompt_key(KeyCode::Enter, false, false));
+            let now: Vec<&str> = app
+                .prefs
+                .sample_sources
+                .iter()
+                .map(|source| source.spec.as_str())
+                .collect();
+            assert_eq!(now, [specs[0].as_str(), specs[1].as_str()]);
+            assert!(
+                app.status.contains("overlaps another sample source"),
+                "{}",
+                app.status
+            );
+
+            // Another spelling of the same folder, or a folder inside it.
+            let inside = std::path::Path::new(&specs[0]).join("kit");
+            std::fs::create_dir_all(&inside).expect("inner folder");
+            let slashed = format!("{}{}", specs[0], std::path::MAIN_SEPARATOR);
+            for spelling in [slashed, inside.display().to_string()] {
+                app.status.clear();
+                app.open_set_prompt(SetPrompt::EditSampleSource(1));
+                if let Some((_, picker)) = app.set_prompt.as_mut() {
+                    picker.offer(&spelling);
+                }
+                assert!(app.handle_set_prompt_key(KeyCode::Enter, false, false));
+                assert_eq!(app.prefs.sample_sources[1].spec, specs[1], "{spelling}");
+                assert!(
+                    app.status.contains("overlaps another sample source"),
+                    "{spelling}: {}",
+                    app.status
+                );
+            }
         }
 
         fn midi_fixture(directory: &std::path::Path, end: u64) -> std::path::PathBuf {

@@ -8,14 +8,25 @@ impl Session {
     /// loud-once sample failure channel; this only returns an error when the
     /// compiled manifest metadata or loader construction itself is invalid.
     pub fn enable_default_samples(&mut self) -> Result<(), RuntimeError> {
+        self.default_samples_on_demand = false;
         if self.samples.is_none() {
             let library = crate::samples::SampleLibrary::load_default_async_for_session()
                 .map_err(RuntimeError::Message)?;
             library.set_direct_diagnostic_logging(self.direct_diagnostic_logging);
             library.set_render_rate(self.config.sample_rate);
             self.samples = Some(std::sync::Arc::new(library));
+            self.sync_sample_duration_lookup();
+            self.sync_soundfont_loader();
         }
         Ok(())
+    }
+
+    /// Arm the default sample library for offline renders without starting its
+    /// manifest loader unless the rendered onsets actually request a sample.
+    pub fn enable_default_samples_on_demand(&mut self) {
+        if self.samples.is_none() {
+            self.default_samples_on_demand = true;
+        }
     }
 
     pub fn sample_library(&self) -> Option<&std::sync::Arc<crate::samples::SampleLibrary>> {
@@ -239,7 +250,7 @@ impl Session {
         (requested, started.elapsed() >= deadline)
     }
 
-    /// Apply one accepted evaluation's `samples(...)` registrations and
+    /// Apply one accepted evaluation's `samples(...)`, `aliasBank(...)`, and
     /// `preload(...)` requests as one ordered loader transaction.
     ///
     /// Registration failures are loud per-call logs, never evaluation
@@ -248,9 +259,10 @@ impl Session {
     pub(super) fn apply_sample_effects(
         &mut self,
         mut effects: rustel_jsruntime::SamplesEffects,
+        bank_aliases: rustel_jsruntime::BankAliasEffects,
         names: Vec<String>,
     ) {
-        if effects.is_empty() && names.is_empty() {
+        if effects.is_empty() && bank_aliases.is_empty() && names.is_empty() {
             return;
         }
         if !effects.is_empty() && self.config.score_sample_access.is_denied() {
@@ -266,7 +278,7 @@ impl Session {
                 }),
             );
             effects.clear();
-            if names.is_empty() {
+            if bank_aliases.is_empty() && names.is_empty() {
                 return;
             }
         }
@@ -283,6 +295,19 @@ impl Session {
         let Some(library) = self.samples.clone() else {
             return;
         };
+        if !bank_aliases.is_empty()
+            && let Err(error) =
+                library.register_score_bank_aliases(&bank_aliases, &self.config.score_sample_access)
+        {
+            self.report_diagnostic(
+                "samples-failed",
+                error.clone(),
+                serde_json::json!({ "samples_failed": { "message": &error } }),
+            );
+        }
+        if effects.is_empty() && names.is_empty() {
+            return;
+        }
         let requested = match library.register_score_batch_async_for_session(
             effects,
             &names,
@@ -303,14 +328,90 @@ impl Session {
         self.preload_requested = self.preload_requested.saturating_add(requested);
     }
 
-    pub(super) fn ensure_voicings(&mut self) -> Result<(), RuntimeError> {
-        if !self.voicings_ready {
-            self.js
-                .install_voicings_prebake()
-                .map_err(RuntimeError::Js)?;
-            self.voicings_ready = true;
+    /// Connect `JsRuntime`'s `getDuration(s, n?)` / `getDur(s, n?)` host lookup
+    /// to this Session's sample library and score access policy.
+    pub(super) fn sync_sample_duration_lookup(&self) {
+        let library = self.samples.clone();
+        let access = self.config.score_sample_access.clone();
+        self.js.set_sample_duration_lookup(Some(std::rc::Rc::new(
+            move |sound, index, staged_samples, staged_aliases| {
+                // Enforce host policy before touching any staged sources.
+                if !staged_samples.is_empty() && access.is_denied() {
+                    return Err(
+                        "setup/score samples() cannot access files or the network without a host grant"
+                            .to_owned(),
+                    );
+                }
+                let deadline = std::time::Duration::from_secs(5);
+                if let Some(lib) = library.as_ref() {
+                    for (map_json, base) in staged_samples {
+                        lib.register_score_custom(map_json, base.as_deref(), &access)?;
+                    }
+                    if !staged_aliases.is_empty() {
+                        lib.register_score_bank_aliases(staged_aliases, &access)?;
+                    }
+                    return lib.sample_duration_blocking(sound, index, deadline);
+                }
+                // Even without a full SampleLibrary (e.g. offline default session),
+                // bundled samples (`bd`, `sd`, `hh`, etc.) still resolve immediately.
+                if let rustel_voice::SampleResolution::Found { duration_secs, .. } =
+                    rustel_voice::SampleLookup::resolve(
+                        &rustel_voice::BundledOnly,
+                        sound,
+                        index as f64,
+                        36.0,
+                    )
+                {
+                    return Ok(duration_secs);
+                }
+                // If staged samples exist on a Session whose library hasn't started
+                // yet, spin up an isolated library respecting `access` so
+                // `samples('local:'); await getDuration('clip')` works on first run.
+                if !staged_samples.is_empty() || !staged_aliases.is_empty() {
+                    let temp = crate::samples::SampleLibrary::load_default_sources_async(Some(&[]))?;
+                    for (map_json, base) in staged_samples {
+                        temp.register_score_custom(map_json, base.as_deref(), &access)?;
+                    }
+                    if !staged_aliases.is_empty() {
+                        temp.register_score_bank_aliases(staged_aliases, &access)?;
+                    }
+                    return temp.sample_duration_blocking(sound, index, deadline);
+                }
+                Err(format!("getDuration(): unknown sample {sound:?}"))
+            },
+        )));
+    }
+
+    /// Connect `JsRuntime`'s `loadSoundfont(url)` host callback to this
+    /// Session's sample library and `ScoreSampleAccess` policy.
+    pub(super) fn sync_soundfont_loader(&self) {
+        let library = self.samples.clone();
+        let access = self.config.score_sample_access.clone();
+        self.js
+            .set_soundfont_loader(Some(std::rc::Rc::new(move |url| {
+                let Some(lib) = library.as_ref() else {
+                    return Err(
+                        "loadSoundfont() requires a sample library (enable samples first)"
+                            .to_owned(),
+                    );
+                };
+                lib.load_custom_soundfont(url, &access)
+            })));
+    }
+
+    /// Lazily attach an empty sample library when a score calls
+    /// `loadSoundfont(...)` on a session that has not enabled default samples.
+    pub(super) fn ensure_sample_library_for_soundfont(&mut self) {
+        if self.samples.is_none()
+            && let Ok(library) =
+                crate::samples::SampleLibrary::load_default_sources_async(Some(&[]))
+        {
+            library.set_direct_diagnostic_logging(self.direct_diagnostic_logging);
+            library.set_render_rate(self.config.sample_rate);
+            self.samples = Some(std::sync::Arc::new(library));
+            self.sync_sample_duration_lookup();
+            self.sync_soundfont_loader();
         }
-        Ok(())
     }
 
     // Only the device-audio play path consults this today; keep it compiling
@@ -516,7 +617,7 @@ impl Session {
         let (begin, end) = Self::window(from_cycle, cycles);
         let shadow = self.shadow_haps(begin, end, now + ceiling);
         let shadow = shadow.unwrap_or_default();
-        let wants = crate::vst::wants(&self.chains, &self.lanes, &self.csound, &haps, &shadow);
+        let wants = crate::vst::wants(self.chains(), &self.lanes, self.csound(), &haps, &shadow);
         let pending = if tries {
             let rate = self.plugin_rate.load(std::sync::atomic::Ordering::Relaxed);
             let (mut pending, mut lines) = crate::vst::ensure(&wants, rate);
@@ -551,7 +652,7 @@ impl Session {
             return 0;
         }
         let rate = self.plugin_rate.load(std::sync::atomic::Ordering::Relaxed);
-        crate::vst::returning(&self.chains, rate)
+        crate::vst::returning(self.chains(), rate)
     }
 
     /// The leads of the plugin chains of `wants` at the rate of the output,
@@ -639,8 +740,15 @@ impl Session {
             let crate::ValueJson::Raw(serde_json::Value::Object(object)) = &hap.value else {
                 continue;
             };
-            let Some(s) = object.get("s").and_then(|s| s.as_str()) else {
-                continue;
+            // `s("808")` is the number 808: name it as the voice does.
+            let spelled;
+            let s = match object.get("s") {
+                Some(serde_json::Value::String(s)) => s.as_str(),
+                Some(serde_json::Value::Number(number)) => {
+                    spelled = rustel_voice::js_number_spelling(number);
+                    spelled.as_str()
+                }
+                _ => continue,
             };
             let n = object.get("n").and_then(|n| n.as_f64()).unwrap_or(0.0);
             let midi = match object.get("note") {
@@ -809,5 +917,17 @@ mod tests {
             (2, 0),
             "one load each for hh and one"
         );
+    }
+
+    /// `s("808")` is a number in mini-notation, and its bank still warms.
+    #[test]
+    fn a_bank_named_by_digits_is_a_window_sound() {
+        let session = crate::session::test_support::quiet_session("s(\"808 bd\")");
+        let sounds: Vec<_> = session
+            .window_sounds(0.0, 1.0, Duration::from_secs(5))
+            .into_iter()
+            .map(|sound| sound.s)
+            .collect();
+        assert_eq!(sounds, ["808", "bd"]);
     }
 }

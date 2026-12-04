@@ -46,16 +46,17 @@ fn build<'js>(
             "KabelSalat source or input limit exceeded",
         ));
     }
-    let mut inputs = rustel_core::pure(Value::List(Vec::new()));
+    let mut inputs = rustel_core::pure(Value::list(Vec::new()));
     for argument in args.iter().skip(1) {
         let (pattern, owner) = reify_bridged(&ctx, argument)?;
         sidecars.push(owner);
         inputs = inputs.app_left_with(pattern, |left, right| {
-            let Value::List(mut values) = rustel_core::materialize_js_value(left) else {
+            let Value::List(values) = rustel_core::materialize_js_value(left) else {
                 return Value::Undefined;
             };
-            values.push(rustel_core::materialize_js_value(right));
-            Value::List(values)
+            let mut out = values.to_vec();
+            out.push(rustel_core::materialize_js_value(right));
+            Value::list(out)
         });
     }
     let pattern = receiver.outer_bind_controls(inputs, move |current, input| {
@@ -65,14 +66,14 @@ fn build<'js>(
             _ => rustel_core::OrderedMap::new(),
         };
         let mut inputs = match controls.get("workletInputs").cloned() {
-            Some(Value::List(inputs)) => inputs,
+            Some(Value::List(inputs)) => inputs.to_vec(),
             _ => Vec::new(),
         };
         if let Value::List(values) = rustel_core::materialize_js_value(input) {
-            inputs.extend(values);
+            inputs.extend_from_slice(&values);
         }
-        controls.insert("workletSrc".into(), Value::Str(source.clone()));
-        controls.insert("workletInputs".into(), Value::List(inputs));
+        controls.insert("workletSrc".into(), Value::Str(source.as_str().into()));
+        controls.insert("workletInputs".into(), Value::list(inputs));
         Value::Object(controls)
     });
     // Keep graph compilation on the bounded score thread, after later controls.
@@ -198,8 +199,21 @@ fn compile_stage<'js>(
                 "KabelSalat pattern inputs exceed 1024 values",
             ));
         }
-        for value in array.iter::<rquickjs::Coerced<f64>>() {
-            inputs.push(value?.0);
+        for value in array.iter::<rquickjs::Value>() {
+            let value = value?;
+            let number = rquickjs::Coerced::<f64>::from_js(ctx, value.clone())?.0;
+            // A word where a number belongs is most often a persistent delay
+            // ID, which K() does not have: name it rather than a bare NaN.
+            if let Some(text) = value.as_string().filter(|_| !number.is_finite()) {
+                return Err(rquickjs::Exception::throw_type(
+                    ctx,
+                    &format!(
+                        "KabelSalat input {:?} is not a number; K() has no persistent delay IDs, use delay(input, seconds)",
+                        text.to_string()?
+                    ),
+                ));
+            }
+            inputs.push(number);
         }
     }
     let graph = super::kabelsalat::compile_graph(ctx, &source, &inputs, freq)?;

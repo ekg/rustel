@@ -47,7 +47,14 @@ type Shape = (Option<TimeSpan>, TimeSpan, String, Vec<(usize, usize)>);
 /// The observable shape of an answer.
 fn shape(haps: &[Hap]) -> Vec<Shape> {
     haps.iter()
-        .map(|hap| (hap.whole, hap.part, hap.value.show(), hap.context.to_vec()))
+        .map(|hap| {
+            (
+                hap.whole(),
+                hap.part(),
+                hap.value.show(),
+                hap.context.to_vec(),
+            )
+        })
         .collect()
 }
 
@@ -270,9 +277,9 @@ fn a_kept_answer_goes_with_the_compiled_callback_it_applied() {
     let program = PatternTransformProgram::new([])
         .expect("the identity program")
         .with_standings([standing.clone()]);
-    let callback = pure(Value::Function(Box::new(FunctionRef::lowered_js(
-        1, program,
-    ))));
+    let callback = pure(Value::Function(std::sync::Arc::new(
+        FunctionRef::lowered_js(1, program),
+    )));
     let asked = Arc::new(AtomicUsize::new(0));
     let child = rustel_ext::default_registry()
         .get("sometimesBy")

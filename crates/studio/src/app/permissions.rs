@@ -120,6 +120,68 @@ impl App {
         true
     }
 
+    /// Put what the engine refused a score's `websocket(url)` on the page.
+    /// The status line names the newest.
+    pub(super) fn note_refused_websockets(&mut self) {
+        let refused = self
+            .options
+            .session
+            .score_websocket_access
+            .take_refused_addresses();
+        if let Some(address) = refused
+            .into_iter()
+            .filter(|address| self.note_refused_websocket(address))
+            .last()
+        {
+            self.status = format!(
+                "{address} is not allowed for websocket - Settings → Permissions allows it"
+            );
+        }
+    }
+
+    fn note_refused_websocket(&mut self, address: &str) -> bool {
+        let mut allowed = rustel_runtime::ScoreWebSocketAccess::denied();
+        for kept in &self.prefs.websocket_addresses {
+            let _ = allowed.permit_address(kept);
+        }
+        if allowed.allows(address) {
+            return false;
+        }
+        note_blocked(&mut self.blocked_websockets, address);
+        true
+    }
+
+    /// The WebSocket rows: saved addresses, command-line addresses, then refused.
+    fn websocket_rows(&self) -> impl Iterator<Item = PermissionRow> + '_ {
+        let host = self.options.session.score_websocket_access.addresses();
+        let added = self
+            .prefs
+            .websocket_addresses
+            .iter()
+            .map(|address| PermissionRow::WebSocket {
+                address: address.clone(),
+                allowed: true,
+                fixed: false,
+            });
+        let command_line = host
+            .iter()
+            .filter(|address| !self.prefs.websocket_addresses.contains(address))
+            .map(|address| PermissionRow::WebSocket {
+                address: address.clone(),
+                allowed: true,
+                fixed: true,
+            });
+        let refused = self
+            .blocked_websockets
+            .iter()
+            .map(|address| PermissionRow::WebSocket {
+                address: address.clone(),
+                allowed: false,
+                fixed: false,
+            });
+        added.chain(command_line).chain(refused)
+    }
+
     /// The source rows: the player's sources, the ones the command line
     /// named, then the refused. The built-in sources have no row.
     fn sample_source_rows(&self) -> impl Iterator<Item = PermissionRow> + '_ {
@@ -176,6 +238,7 @@ impl App {
     pub(super) fn permission_rows(&self) -> Vec<PermissionRow> {
         let mut rows: Vec<_> = self.sample_source_rows().collect();
         rows.extend(self.local_folder_row());
+        rows.extend(self.websocket_rows());
         let trusted = self
             .prefs
             .import_origins
@@ -210,7 +273,8 @@ impl App {
         match self.permission_rows().into_iter().nth(at) {
             Some(
                 PermissionRow::Source { fixed: true, .. }
-                | PermissionRow::LocalFolder { fixed: true, .. },
+                | PermissionRow::LocalFolder { fixed: true, .. }
+                | PermissionRow::WebSocket { fixed: true, .. },
             ) => {
                 self.status = "the command line set this for the run".into();
             }
@@ -223,6 +287,14 @@ impl App {
             }
             Some(PermissionRow::Source { rule, .. }) => self.allow_source(&rule),
             Some(PermissionRow::LocalFolder { .. }) => {}
+            Some(PermissionRow::WebSocket {
+                address,
+                allowed: true,
+                ..
+            }) => {
+                self.status = format!("{address} is allowed · Space turns it off");
+            }
+            Some(PermissionRow::WebSocket { address, .. }) => self.allow_websocket(&address),
             Some(PermissionRow::Origin {
                 origin,
                 allowed: true,
@@ -274,6 +346,18 @@ impl App {
                 note_blocked(&mut self.blocked_imports, &origin);
                 self.status = format!("{origin} off · its scripts no longer load");
             }
+            Some(PermissionRow::WebSocket {
+                address,
+                allowed: true,
+                fixed: false,
+            }) => {
+                self.prefs
+                    .websocket_addresses
+                    .retain(|kept| *kept != address);
+                self.websocket_addresses_changed();
+                note_blocked(&mut self.blocked_websockets, &address);
+                self.status = format!("{address} off · websocket disconnected");
+            }
             Some(PermissionRow::Csound { allowed }) => {
                 let unblocked = self.set_csound(!allowed);
                 if allowed {
@@ -299,7 +383,8 @@ impl App {
         match self.permission_rows().into_iter().nth(at) {
             Some(
                 PermissionRow::Source { fixed: true, .. }
-                | PermissionRow::LocalFolder { fixed: true, .. },
+                | PermissionRow::LocalFolder { fixed: true, .. }
+                | PermissionRow::WebSocket { fixed: true, .. },
             ) => self.permit_row(at),
             Some(PermissionRow::Source {
                 rule,
@@ -319,6 +404,22 @@ impl App {
                     self.sample_grants_changed();
                 }
                 self.status = "local folder forgotten · samples('local:') reads nothing".into();
+            }
+            Some(PermissionRow::WebSocket {
+                address,
+                allowed: true,
+                ..
+            }) => {
+                self.prefs
+                    .websocket_addresses
+                    .retain(|kept| *kept != address);
+                self.websocket_addresses_changed();
+                self.status = format!("{address} removed · websocket disconnected");
+            }
+            Some(PermissionRow::WebSocket { address, .. }) => {
+                self.blocked_websockets
+                    .retain(|blocked| *blocked != address);
+                self.status = format!("{address} dismissed");
             }
             Some(PermissionRow::Origin {
                 origin,
@@ -357,7 +458,8 @@ impl App {
                 self.editing_source = Some(rule.clone());
                 Some(rule)
             }
-            Some(PermissionRow::Source { fixed: true, .. }) => {
+            Some(PermissionRow::Source { fixed: true, .. })
+            | Some(PermissionRow::WebSocket { fixed: true, .. }) => {
                 self.status = "the command line set this for the run".into();
                 None
             }
@@ -430,6 +532,27 @@ impl App {
         };
     }
 
+    /// Allow one refused WebSocket address.
+    fn allow_websocket(&mut self, address: &str) {
+        let mut rule = rustel_runtime::ScoreWebSocketAccess::denied();
+        let canonical = match rule.permit_address(address) {
+            Ok(canonical) => canonical,
+            Err(_) => return,
+        };
+        self.blocked_websockets
+            .retain(|blocked| blocked != &canonical && !rule.allows(blocked));
+        if !self
+            .prefs
+            .websocket_addresses
+            .iter()
+            .any(|kept| kept == &canonical)
+        {
+            self.prefs.websocket_addresses.push(canonical.clone());
+        }
+        self.websocket_addresses_changed();
+        self.status = format!("{canonical} allowed · connecting websocket");
+    }
+
     /// Trust one refused script origin.
     fn trust_origin(&mut self, origin: &str) {
         self.blocked_imports.retain(|blocked| blocked != origin);
@@ -482,6 +605,16 @@ impl App {
                 unblocked = true;
             }
         }
+        // The check refuses an update without a footer error of these
+        // owners - an unknown sound from a source not allowed yet - and a
+        // refused voice arrives under another owner. Whatever refused the
+        // update in front of the player, a new permission may lift it: the
+        // re-run reads the buffer again, and only if it is still the one
+        // refused.
+        let current = self.scenes.current();
+        unblocked |= self.update_failure.is_some_and(|(scene, revision)| {
+            current.id == scene && current.is_score() && current.editor.revision() == revision
+        });
         if unblocked {
             self.refused_update_owed = true;
         }
@@ -520,13 +653,39 @@ impl App {
     /// Give the engine the page's sample grants, when it does not have
     /// them yet.
     pub(super) fn send_sample_grants(&mut self) {
-        if self.sample_grants_owed
-            && self
-                .worker
-                .try_set_sample_grants(self.prefs.sample_grants())
+        if !self.sample_grants_owed {
+            return;
+        }
+        let taken = self
+            .worker
+            .library()
+            .map(|library| library.policies_taken());
+        if self
+            .worker
+            .try_set_sample_grants(self.prefs.sample_grants())
         {
             self.sample_grants_owed = false;
+            self.sample_grants_sent_at = match (self.sample_grants_sent_at, taken) {
+                (Some((before, sent)), _) => Some((before, sent + 1)),
+                (None, taken) => taken.map(|before| (before, 1)),
+            };
         }
+    }
+
+    /// Whether the engine holds the grants last sent. A check reads the
+    /// library, and before then it reads the maps of the old grants.
+    pub(super) fn sample_grants_in_force(&mut self) -> bool {
+        let Some((before, sent)) = self.sample_grants_sent_at else {
+            return true;
+        };
+        let in_force = self
+            .worker
+            .library()
+            .is_none_or(|library| library.policies_taken() >= before + sent);
+        if in_force {
+            self.sample_grants_sent_at = None;
+        }
+        in_force
     }
 
     /// Give the engine the orchestra switch, when it does not have it yet.
@@ -550,6 +709,24 @@ impl App {
                 .try_set_import_origins(self.prefs.import_origins.clone())
         {
             self.import_origins_owed = false;
+        }
+    }
+
+    fn websocket_addresses_changed(&mut self) {
+        self.save_prefs_soon();
+        self.websocket_addresses_owed = true;
+        self.send_websocket_addresses();
+    }
+
+    /// Give the engine the permitted WebSocket addresses, when it does not
+    /// have them yet.
+    pub(super) fn send_websocket_addresses(&mut self) {
+        if self.websocket_addresses_owed
+            && self
+                .worker
+                .try_set_websocket_addresses(self.prefs.websocket_addresses.clone())
+        {
+            self.websocket_addresses_owed = false;
         }
     }
 }
@@ -621,6 +798,29 @@ mod tests {
             assert_eq!(csound(&app), Some(PermissionRow::Csound { allowed: false }));
         }
 
+        /// A sample source allowed after the check refused the update - an
+        /// unknown sound, with no footer error naming the source - re-runs
+        /// that update too, as the docs promise.
+        #[test]
+        fn allowing_a_source_reruns_an_update_the_check_refused() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let mut app = app_over(directory.path());
+            let scene = app.scenes.current().id;
+            let revision = app.editor().revision();
+            app.update_failure = Some((scene, revision));
+            app.allow_source("http://localhost:5432");
+            assert!(app.refused_update_owed, "the re-run is owed");
+            assert!(app.status.contains("updating the score"), "{}", app.status);
+
+            // An edit since the refusal is the next update's to run.
+            let mut app = app_over(directory.path());
+            app.update_failure = Some((app.scenes.current().id, app.editor().revision()));
+            app.dispatch_editor(crate::editor::Command::InsertText("x".into()))
+                .expect("an edit");
+            app.allow_source("http://localhost:5433");
+            assert!(!app.refused_update_owed);
+        }
+
         /// Enter on the switch after a refusal re-runs the refused update by
         /// itself, so permitting is the whole walk. The re-run is owed, not
         /// fired: the engine must hold the permission first, or the re-run
@@ -628,7 +828,9 @@ mod tests {
         #[test]
         fn a_permit_that_unblocked_a_refused_update_runs_it_again() {
             let directory = tempfile::tempdir().expect("temp dir");
-            let mut app = app_over(directory.path());
+            // No sample names: the re-run's check must not hang on how far
+            // the default sound banks have come in.
+            let mut app = app_over_score(directory.path(), "$: note(\"c3\")\n");
             // Space takes the switch back, as a player does who wants no
             // native code this run.
             app.toggle_row(csound_row(&app));
@@ -659,9 +861,12 @@ mod tests {
             app.send_csound();
             assert!(!app.csound_owed);
             app.retry_refused_update();
+            // The request waits its turn when the engine has not yet taken
+            // the switch.
             let rerun = app
                 .inflight
                 .values()
+                .chain(app.pending_evaluation.iter())
                 .find(|pending| pending.scene == scene)
                 .expect("the refused update re-ran");
             assert_eq!(rerun.editor_revision, revision);

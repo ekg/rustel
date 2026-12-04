@@ -70,6 +70,7 @@ pub(super) fn run_musician(
         &input.sample_access,
     )?)?;
     session.set_direct_diagnostic_logging(output.structured());
+    session.set_lane_tracking_enabled(ui_events);
     // Only a replay sets `anchored`. A replay plays each save at its time
     // on the tape.
     #[cfg(all(feature = "vst", feature = "device-audio"))]
@@ -246,23 +247,49 @@ pub(super) fn build_live_producer(
     )
 }
 
-#[cfg(feature = "device-audio")]
+#[cfg(all(test, feature = "device-audio"))]
 pub(super) fn observe_ui_layout_if_audible(
     delivery: &mut UiLayoutDelivery,
     source: &str,
     session_generation: u64,
     audible_generation: u64,
 ) -> Result<bool, rustel_runtime::ui_events::UiLayoutValidationError> {
-    if session_generation != audible_generation {
-        return Ok(false);
-    }
-    delivery.observe(source, session_generation)
+    observe_ui_layout_if_audible_with_lanes(
+        delivery,
+        source,
+        Vec::new(),
+        session_generation,
+        audible_generation,
+    )
 }
 
 #[cfg(feature = "device-audio")]
+pub(super) fn observe_ui_layout_if_audible_with_lanes(
+    delivery: &mut UiLayoutDelivery,
+    source: &str,
+    lanes: Vec<rustel_runtime::ui_events::UiLane>,
+    session_generation: u64,
+    audible_generation: u64,
+) -> Result<bool, rustel_runtime::ui_events::UiLayoutValidationError> {
+    if session_generation != audible_generation {
+        return Ok(false);
+    }
+    delivery.observe_with_lanes(source, session_generation, lanes)
+}
+
+#[cfg(all(test, feature = "device-audio"))]
 pub(super) fn read_ui_controls(
+    reader: impl std::io::Read,
+    pending: &std::sync::Mutex<std::collections::BTreeMap<String, UiSliderControl>>,
+) {
+    read_ui_controls_with_commands(reader, pending, None);
+}
+
+#[cfg(feature = "device-audio")]
+pub(super) fn read_ui_controls_with_commands(
     mut reader: impl std::io::Read,
     pending: &std::sync::Mutex<std::collections::BTreeMap<String, UiSliderControl>>,
+    commands: Option<&std::sync::mpsc::SyncSender<UiDiscreteControl>>,
 ) {
     let mut chunk = [0u8; 4096];
     let mut line = Vec::with_capacity(1024);
@@ -300,18 +327,28 @@ pub(super) fn read_ui_controls(
                     if line.last() == Some(&b'\r') {
                         line.pop();
                     }
-                    if let Ok(envelope) = serde_json::from_slice::<UiSliderControlEnvelope>(&line)
-                        && envelope.ui_control.wire_valid()
+                    if let Ok(envelope) = serde_json::from_slice::<UiControlEnvelope>(&line)
+                        && let Some(parsed) = envelope.ui_control.into_validated()
                     {
-                        let control = envelope.ui_control;
-                        let mut pending_guard = match pending.lock() {
-                            Ok(guard) => guard,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        if pending_guard.contains_key(&control.id)
-                            || pending_guard.len() < MAX_PENDING_UI_SLIDERS
-                        {
-                            pending_guard.insert(control.id.clone(), control);
+                        match parsed {
+                            ParsedUiControl::Slider(control) => {
+                                let mut pending_guard = match pending.lock() {
+                                    Ok(guard) => guard,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                if pending_guard.contains_key(&control.id)
+                                    || pending_guard.len() < MAX_PENDING_UI_SLIDERS
+                                {
+                                    pending_guard.insert(control.id.clone(), control);
+                                }
+                            }
+                            ParsedUiControl::Discrete(command) => {
+                                if let Some(tx) = commands {
+                                    // Bounded backpressure: drop when the queue is full
+                                    // rather than blocking stdin reads or growing memory.
+                                    let _ = tx.try_send(command);
+                                }
+                            }
                         }
                     }
                 }
@@ -326,6 +363,152 @@ pub(super) fn read_ui_controls(
                 }
             }
         }
+    }
+}
+
+#[cfg(feature = "device-audio")]
+pub(super) struct UiDiscreteApplyOutcome {
+    pub(super) ack: Option<rustel_runtime::ui_events::UiControlAckEnvelope>,
+    pub(super) needs_requery: bool,
+    pub(super) needs_restart: bool,
+}
+
+#[cfg(feature = "device-audio")]
+pub(super) fn apply_ui_discrete_control(
+    session: &mut Session,
+    layout: &UiLayoutDelivery,
+    command: UiDiscreteControl,
+    clock_seconds: f64,
+    _schedule_lead_seconds: f64,
+    corrective_generation: Option<u64>,
+) -> UiDiscreteApplyOutcome {
+    let UiDiscreteControl {
+        kind,
+        generation: expected_generation,
+        source_revision: expected_revision,
+        request,
+    } = command;
+    let make_ack =
+        |request: Option<String>, accepted: bool, message: Option<String>, generation: u64| {
+            request.map(|request| {
+                rustel_runtime::ui_events::UiControlAckEnvelope::new(
+                    request, accepted, generation, message,
+                )
+            })
+        };
+
+    if let Some(expected_gen) = expected_generation {
+        let gen_ok =
+            expected_gen == session.generation() || corrective_generation == Some(expected_gen);
+        let delivered_ok = layout.delivered_generation == Some(expected_gen)
+            || corrective_generation == Some(expected_gen);
+        if !gen_ok || !delivered_ok {
+            return UiDiscreteApplyOutcome {
+                ack: make_ack(
+                    request,
+                    false,
+                    Some("stale generation".into()),
+                    session.generation(),
+                ),
+                needs_requery: false,
+                needs_restart: false,
+            };
+        }
+    }
+    if let Some(expected_rev) = expected_revision.as_deref()
+        && layout.source_revision.as_deref() != Some(expected_rev)
+    {
+        return UiDiscreteApplyOutcome {
+            ack: make_ack(
+                request,
+                false,
+                Some("stale source revision".into()),
+                session.generation(),
+            ),
+            needs_requery: false,
+            needs_restart: false,
+        };
+    }
+
+    let (accepted, needs_requery, needs_restart, message) = match kind {
+        UiDiscreteControlKind::LaneSolo { lane } => {
+            let changed = session.set_lane_solo(lane);
+            (true, changed, false, None)
+        }
+        UiDiscreteControlKind::LaneMute { lane, muted } => {
+            if session.set_lane_mute(lane, muted) {
+                (true, true, false, None)
+            } else if session.lane_controls().is_muted(lane) == muted {
+                (true, false, false, None)
+            } else {
+                (
+                    false,
+                    false,
+                    false,
+                    Some("lane control limit reached".into()),
+                )
+            }
+        }
+        UiDiscreteControlKind::LaneTranspose { lane, semitones } => {
+            if !(-48..=48).contains(&semitones) {
+                (
+                    false,
+                    false,
+                    false,
+                    Some("semitones must be within -48..=48".into()),
+                )
+            } else if session.set_lane_transpose(lane, semitones) {
+                (true, true, false, None)
+            } else if session.lane_controls().transpose_of(lane) == semitones {
+                (true, false, false, None)
+            } else {
+                (
+                    false,
+                    false,
+                    false,
+                    Some("lane control limit reached".into()),
+                )
+            }
+        }
+        UiDiscreteControlKind::Tempo { cps, bpm } => {
+            let target_cps = match (cps, bpm) {
+                (Some(cps), None) => Some(cps),
+                (None, Some(bpm)) => Some(bpm / 240.0),
+                _ => None,
+            };
+            match target_cps {
+                Some(cps) if cps.is_finite() && cps > 0.0 && cps <= MAX_UI_CONTROL_CPS => {
+                    let cycle = session.cycle_at_time(clock_seconds);
+                    session.retime(clock_seconds, cps, cycle);
+                    (true, true, false, None)
+                }
+                _ => (
+                    false,
+                    false,
+                    false,
+                    Some("provide a single positive finite cps or bpm".into()),
+                ),
+            }
+        }
+        UiDiscreteControlKind::Transport { action } => match action {
+            UiTransportAction::Stop => {
+                session.transport().stop();
+                (true, false, false, None)
+            }
+            UiTransportAction::Restart => (true, false, true, None),
+        },
+        UiDiscreteControlKind::Audition(_) | UiDiscreteControlKind::AuditionStop => (
+            false,
+            false,
+            false,
+            Some("audition requires an active audio device".into()),
+        ),
+    };
+
+    UiDiscreteApplyOutcome {
+        ack: make_ack(request, accepted, message, session.generation()),
+        needs_requery,
+        needs_restart,
     }
 }
 
@@ -366,17 +549,8 @@ pub(super) fn apply_ui_slider_control(
     }
 }
 
-#[cfg(all(
-    feature = "device-audio",
-    any(feature = "midi", feature = "osc", feature = "serial")
-))]
-// Read by the live player's OSC and serial deadlines, and by its test in any
-// build that has an external output at all.
-#[cfg(any(
-    all(feature = "device-audio", any(feature = "osc", feature = "serial")),
-    all(test, any(feature = "midi", feature = "osc", feature = "serial"))
-))]
-pub(super) fn remaining_output_delay(target_time: f64, device_time: f64) -> std::time::Duration {
+#[cfg(all(feature = "device-audio", any(feature = "osc", feature = "serial")))]
+fn remaining_output_delay(target_time: f64, device_time: f64) -> std::time::Duration {
     let remaining = target_time - device_time;
     std::time::Duration::from_secs_f64(if remaining.is_finite() {
         remaining.clamp(0.0, 3600.0)
@@ -1112,7 +1286,7 @@ fn live_step_error_event(error: &RuntimeError, stream_id: u64) -> serde_json::Va
 /// PCM is retained on the producer thread so a recycled device can be seeded
 /// without downloading or decoding it again.
 #[cfg(feature = "device-audio")]
-fn install_ready_samples(
+pub(super) fn install_ready_samples(
     library: &rustel_runtime::samples::SampleLibrary,
     retained: &mut std::collections::HashMap<rustel_audio::SampleId, rustel_audio::DecodedSample>,
     install: impl FnMut(
@@ -1320,7 +1494,12 @@ fn report_midi_clock_failure(
 /// so none of that work can escape on a later successful tick.
 #[cfg(all(
     feature = "device-audio",
-    any(feature = "midi", feature = "osc", feature = "serial")
+    any(
+        feature = "midi",
+        feature = "osc",
+        feature = "mqtt",
+        feature = "serial"
+    )
 ))]
 pub(super) fn take_tick_intents(session: &mut Session, step_failed: bool) -> TickIntents {
     let mut intents = TickIntents {
@@ -1328,6 +1507,8 @@ pub(super) fn take_tick_intents(session: &mut Session, step_failed: bool) -> Tic
         midi: session.take_pending_midi(),
         #[cfg(feature = "osc")]
         osc: session.take_pending_osc(),
+        #[cfg(feature = "mqtt")]
+        mqtt: session.take_pending_mqtt(),
         #[cfg(feature = "serial")]
         serial: session.take_pending_serial(),
     };
@@ -1336,6 +1517,8 @@ pub(super) fn take_tick_intents(session: &mut Session, step_failed: bool) -> Tic
         intents.midi.clear();
         #[cfg(feature = "osc")]
         intents.osc.clear();
+        #[cfg(feature = "mqtt")]
+        intents.mqtt.clear();
         #[cfg(feature = "serial")]
         intents.serial.clear();
     }
@@ -1431,10 +1614,15 @@ pub(super) fn play_live(
         None
     };
     session.set_schedule_trace_enabled(ui_events_enabled);
+    session.set_lane_tracking_enabled(ui_events_enabled);
     let mut ui_layout_delivery = UiLayoutDelivery::default();
     if ui_events_enabled
         && let Some(source) = session.active_source()
-        && let Err(error) = ui_layout_delivery.observe(source, session.generation())
+        && let Err(error) = ui_layout_delivery.observe_with_lanes(
+            source,
+            session.generation(),
+            session.active_ui_lanes(),
+        )
     {
         output.event(
             LiveDetail::Essential,
@@ -1450,7 +1638,7 @@ pub(super) fn play_live(
     }
     if let Some(sink) = ui_sink.as_ref() {
         ui_layout_delivery.try_deliver(|layout| {
-            sink.try_send_layout_recover(layout)
+            sink.try_send_layout_recover(*layout)
                 .map_err(|(_, layout)| layout)
         });
     }
@@ -1906,6 +2094,10 @@ pub(super) fn play_live(
     let mut osc_sender: Option<rustel_osc::OscSender> = None;
     #[cfg(feature = "osc")]
     let mut osc_open_failed = false;
+    #[cfg(feature = "mqtt")]
+    let mut mqtt_output: Option<rustel_mqtt::MqttOutput> = None;
+    #[cfg(feature = "mqtt")]
+    let mut mqtt_open_failed = false;
     let mut last_recycle = Instant::now() - Duration::from_secs(30);
     const RECYCLE_COOLDOWN: Duration = Duration::from_secs(8);
     let live_source_revision = ui_generation_sources
@@ -1918,6 +2110,8 @@ pub(super) fn play_live(
                 "status": "started",
                 "watch": reload,
                 "stream_id": device.stream_id(),
+                "engine": score_engine_name(session),
+                "script_line": script_line(session),
                 "generation": session.generation(),
                 "source_revision": live_source_revision,
                 "path": path.display().to_string(),
@@ -1992,6 +2186,9 @@ pub(super) fn play_live(
     let mut next_ui_trace_prune = Instant::now();
     let mut next_ui_audio = Instant::now();
     let mut pending_ui_control_cutover: Option<PendingUiControlCutover> = None;
+    let mut websocket_changes_seen: u64 = 0;
+    let mut websocket_requeried_at: Option<Instant> = None;
+    let mut ui_audition = rustel_runtime::audition::AuditionTracker::new();
     let mut last_slider_runtime_error: Option<String> = None;
     // Ten minutes at 48 kHz, after which the capture simply stops growing.
     const DEBUG_CAPTURE_MAX_SAMPLES: usize = 48_000 * 600;
@@ -2027,10 +2224,12 @@ pub(super) fn play_live(
         if pending_ui_control_cutover.is_some() && corrective_generation.is_none() {
             pending_ui_control_cutover = None;
         }
-        // stdin is parsed and coalesced on a separate bounded reader, but the
-        // QuickJS cell mutation happens here on the sole Session/producer
-        // thread. No control path can run on or wait for the audio callback.
-        let mut slider_changed = false;
+        // stdin is parsed and coalesced on a separate bounded reader, but
+        // Session mutations happen here on the sole Session/producer thread.
+        // No control path can run on or wait for the audio callback.
+        let mut control_changed = false;
+        let mut restart_requested = false;
+        let mut deferred_acks = Vec::new();
         let mut slider_runtime_failure: Option<String> = None;
         if let Some(controls) = ui_controls.as_ref() {
             for control in controls.drain() {
@@ -2043,18 +2242,71 @@ pub(super) fn play_live(
                     ))
                 });
                 match applied {
-                    Ok(UiSliderApplyStatus::Applied) => slider_changed = true,
+                    Ok(UiSliderApplyStatus::Applied) => control_changed = true,
                     Ok(UiSliderApplyStatus::RuntimeFailed(message)) => {
                         // The client stays silent per protocol v1, but the
                         // operator must learn that a drag did not take.
                         slider_runtime_failure.get_or_insert(message);
                     }
                     Err(error) => {
-                        slider_changed = false;
+                        control_changed = false;
                         slider_runtime_failure.get_or_insert(error.to_string());
                         break;
                     }
                     _ => {}
+                }
+            }
+            for command in controls.drain_commands() {
+                if matches!(
+                    command.kind,
+                    UiDiscreteControlKind::Audition(_) | UiDiscreteControlKind::AuditionStop
+                ) {
+                    if session.sample_library().is_none()
+                        && matches!(command.kind, UiDiscreteControlKind::Audition(_))
+                    {
+                        let _ = session.enable_default_samples();
+                        if let Some(library) = session.sample_library() {
+                            library.set_render_rate(device.sample_rate());
+                        }
+                    }
+                    let ack = audition::apply_ui_audition_command(
+                        &command.kind,
+                        command.request,
+                        session.sample_library().map(std::sync::Arc::as_ref),
+                        &session.config().score_sample_access,
+                        &device,
+                        &retained_samples,
+                        session.cps(),
+                        session.generation(),
+                        &mut ui_audition,
+                    );
+                    if let Some(ack) = ack
+                        && let Some(sink) = ui_sink.as_ref()
+                    {
+                        let _ = sink.try_send_control_ack(ack);
+                    }
+                    continue;
+                }
+                let outcome = apply_ui_discrete_control(
+                    session,
+                    &ui_layout_delivery,
+                    command,
+                    device.clock_seconds(),
+                    device.schedule_lead_seconds(),
+                    corrective_generation,
+                );
+                if outcome.needs_requery {
+                    control_changed = true;
+                }
+                if outcome.needs_restart {
+                    restart_requested = true;
+                }
+                if let Some(ack) = outcome.ack {
+                    if outcome.needs_requery || outcome.needs_restart {
+                        deferred_acks.push(ack);
+                    } else if let Some(sink) = ui_sink.as_ref() {
+                        let _ = sink.try_send_control_ack(ack);
+                    }
                 }
             }
         }
@@ -2076,8 +2328,22 @@ pub(super) fn play_live(
         } else if slider_runtime_failure.is_none() {
             last_slider_runtime_error = None;
         }
-        if slider_changed {
-            match session.requery_active_at(device.clock_seconds()) {
+        let ws_changes = session.websocket_changes();
+        if ws_changes != websocket_changes_seen
+            && websocket_requeried_at
+                .is_none_or(|at| Instant::now().duration_since(at) >= Duration::from_millis(50))
+        {
+            websocket_changes_seen = ws_changes;
+            websocket_requeried_at = Some(Instant::now());
+            control_changed = true;
+        }
+        if restart_requested || control_changed {
+            let transition = if restart_requested {
+                session.restart_active_at(device.clock_seconds())
+            } else {
+                session.requery_active_at(device.clock_seconds())
+            };
+            match transition {
                 Ok(Some((generation_before, generation_after))) => {
                     producer.arm_control_requery(generation_before, generation_after);
                     pending_ui_control_cutover = Some(PendingUiControlCutover {
@@ -2099,6 +2365,13 @@ pub(super) fn play_live(
                         }),
                     );
                 }
+            }
+        }
+        if let Some(sink) = ui_sink.as_ref() {
+            let current_generation = session.generation();
+            for mut ack in deferred_acks {
+                ack.ui_control_ack.generation = current_generation;
+                let _ = sink.try_send_control_ack(ack);
             }
         }
         if let Err(error) = device.check_health() {
@@ -2226,6 +2499,23 @@ pub(super) fn play_live(
             install_ready_samples(library, &mut retained_samples, |id, decoded| {
                 device.install_sample(id, decoded)
             });
+            device.reclaim_samples();
+            if let rustel_runtime::audition::AuditionPoll::Failed { sound, message } =
+                ui_audition.poll(library, &device, &retained_samples, session.cps())
+            {
+                output.event(
+                    LiveDetail::Essential,
+                    serde_json::json!({
+                        "live_error": {
+                            "kind": "audition",
+                            "sound": sound,
+                            "message": message,
+                            "recoverable": true,
+                            "stream_id": device.stream_id(),
+                        }
+                    }),
+                );
+            }
         }
         session.record_live_asset_preparation(asset_install_started.elapsed());
 
@@ -2475,12 +2765,19 @@ pub(super) fn play_live(
                 session.transport().stop();
             }
         }
-        #[cfg(any(feature = "midi", feature = "osc", feature = "serial"))]
+        #[cfg(any(
+            feature = "midi",
+            feature = "osc",
+            feature = "mqtt",
+            feature = "serial"
+        ))]
         let intents = take_tick_intents(session, step_result.is_err());
         #[cfg(feature = "midi")]
         let pending_midi = intents.midi;
         #[cfg(feature = "osc")]
         let pending_osc = intents.osc;
+        #[cfg(feature = "mqtt")]
+        let pending_mqtt = intents.mqtt;
         #[cfg(feature = "serial")]
         let pending_serial = intents.serial;
         // Reserve every route the successful step can actually emit before
@@ -2573,9 +2870,11 @@ pub(super) fn play_live(
                     ));
                 }
                 if let Some(source) = session.active_source() {
-                    match observe_ui_layout_if_audible(
+                    let lanes = session.active_ui_lanes();
+                    match observe_ui_layout_if_audible_with_lanes(
                         &mut ui_layout_delivery,
                         source,
+                        lanes,
                         session_generation,
                         audible_generation,
                     ) {
@@ -2624,7 +2923,7 @@ pub(super) fn play_live(
             // Keep retrying it while an unpublished candidate is prefetched.
             if let Some(sink) = ui_sink.as_ref() {
                 ui_layout_delivery.try_deliver(|layout| {
-                    sink.try_send_layout_recover(layout)
+                    sink.try_send_layout_recover(*layout)
                         .map_err(|(_, layout)| layout)
                 });
             }
@@ -2904,11 +3203,67 @@ pub(super) fn play_live(
                     };
                     let when = std::time::SystemTime::now()
                         + remaining_output_delay(intent.target_time, device.clock_seconds());
-                    let sent = sender.send_dirt(destination, when, &intent.args);
-                    if sent {
+                    let sent = sender.send_message(destination, when, intent.address, &intent.args);
+                    if sent && !intent.is_bus_update {
                         // The bundle is out: it stands for the copy that a
                         // takeover stages of the same onset.
                         session.note_osc_handed_out(intent.generation, intent.target_time);
+                    }
+                    if sent && !intent.is_bus_update && ui_events_enabled {
+                        accepted_external_ui_ids.push(
+                            rustel_runtime::ui_events::UiAcceptedOnset::external(
+                                intent.generation,
+                                intent.onset_id,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "mqtt")]
+        {
+            let pending = pending_mqtt;
+            if !pending.is_empty() && mqtt_output.is_none() && !mqtt_open_failed {
+                match rustel_mqtt::MqttOutput::spawn() {
+                    Ok(sender) => mqtt_output = Some(sender),
+                    Err(error) => {
+                        mqtt_open_failed = true;
+                        output.event(
+                            LiveDetail::Essential,
+                            serde_json::json!({
+                                "live_error": {
+                                    "kind": "mqtt",
+                                    "message": error.to_string(),
+                                    "recoverable": true,
+                                    "stream_id": device.stream_id(),
+                                }
+                            }),
+                        );
+                    }
+                }
+            }
+            if let Some(sender) = mqtt_output.as_ref() {
+                let now = Instant::now();
+                let clock = device.clock_seconds();
+                for (_lead_secs, intent) in pending {
+                    let wait_secs = (intent.target_time - clock + intent.latency_secs).max(0.0);
+                    let due = if wait_secs > 0.0 && wait_secs.is_finite() {
+                        Some(now + Duration::from_secs_f64(wait_secs.min(2.0)))
+                    } else {
+                        None
+                    };
+                    let sent = sender.try_send(rustel_mqtt::MqttOutbound {
+                        endpoint: intent.endpoint,
+                        client_id: intent.client_id,
+                        username: intent.username,
+                        password: intent.password,
+                        topic: intent.topic,
+                        payload: intent.payload,
+                        due,
+                    });
+                    if sent {
+                        session.note_mqtt_handed_out(intent.generation, intent.target_time);
                     }
                     if sent && ui_events_enabled {
                         accepted_external_ui_ids.push(
@@ -2921,6 +3276,8 @@ pub(super) fn play_live(
                 }
             }
         }
+
+        session.flush_due_trigger_hooks(device.clock_seconds());
 
         // Visuals are drawn behind the code, and this command has no code on
         // screen to draw behind. Say so once and carry on playing; `rustel
@@ -3117,6 +3474,9 @@ pub(super) fn play_live(
                         None
                     };
                     let device_report = live_device_report_value(device.report());
+                    // The session evaluated the score that a reload installed.
+                    let installed_score = event.status == ReloadStatus::Installed
+                        && matches!(event.target, WatchTarget::Score(_));
                     output.event(
                         LiveDetail::Essential,
                         serde_json::json!({
@@ -3131,6 +3491,8 @@ pub(super) fn play_live(
                                     ReloadStatus::Installed => "installed",
                                     ReloadStatus::Rejected => "rejected",
                                 },
+                                "engine": installed_score.then(|| score_engine_name(session)).flatten(),
+                                "script_line": installed_score.then(|| script_line(session)).flatten(),
                                 "generation_before": event.generation_before,
                                 "generation_after": event.generation_after,
                                 "source_revision": reload_source_revision,
@@ -3413,4 +3775,21 @@ pub(super) fn play(
     } else {
         session.play(duration)
     }
+}
+
+/// What evaluated the score in play, as a live event names it: `native`
+/// for a score that needs no JavaScript, `script` for one that the script
+/// engine runs. `None` before the first score.
+#[cfg(feature = "device-audio")]
+fn score_engine_name(session: &Session) -> Option<&'static str> {
+    session
+        .score_engine()
+        .map(rustel_runtime::ScoreEngine::name)
+}
+
+/// The line of the score in play that needs the script engine, when the
+/// session knows it.
+#[cfg(feature = "device-audio")]
+fn script_line(session: &Session) -> Option<usize> {
+    session.score_engine()?.script_line()
 }

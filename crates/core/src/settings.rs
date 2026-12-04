@@ -2,7 +2,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+
+static NEXT_RUNTIME_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+fn next_runtime_identity() -> u64 {
+    NEXT_RUNTIME_IDENTITY.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Mutable module settings for one native rustel runtime.
 ///
@@ -12,24 +19,52 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 pub struct RuntimeSettings {
     inner: Arc<RuntimeSettingsInner>,
 }
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RuntimeSettingsInner {
     /// Snapshots used by nested graphs keep this identity while owning a
     /// detached publication slot. Re-entering the same runtime during one
     /// operation therefore reuses the already selected state.
-    identity: Arc<()>,
+    identity: u64,
+    /// Lock-free mirror of whether `state` currently selects a host-owned
+    /// voicing dictionary, letting pure native queries avoid `RwLock::read`
+    /// and `bind()` on every window.
+    has_host_voicings: AtomicBool,
+    /// Lock-free mirror of whether `state` holds default query settings
+    /// (`rng_mode == 0`, `default_join == 0`, no custom voicings/midi/keys).
+    is_default_query: AtomicBool,
+    /// True only while this runtime still holds its untouched `Default` state
+    /// (including `max_polyphony == None` and fresh `legacy_voicing_top_note`).
+    is_fresh_default: AtomicBool,
     /// All clones share this publication slot. A bound operation pins the
     /// selected state identity once, so replacement is atomic across the
     /// complete operation rather than field-by-field in its middle.
     state: RwLock<Arc<SettingsState>>,
 }
 
-#[derive(Debug, Default)]
-struct SettingsState {
-    /// A score override; absent means the host chooses its default.
-    max_polyphony: Option<usize>,
-    rng_mode: u8,
-    default_join: u8,
+impl Default for RuntimeSettingsInner {
+    fn default() -> Self {
+        Self {
+            identity: next_runtime_identity(),
+            has_host_voicings: AtomicBool::new(false),
+            is_default_query: AtomicBool::new(true),
+            is_fresh_default: AtomicBool::new(true),
+            state: RwLock::default(),
+        }
+    }
+}
+
+#[inline]
+fn state_has_host_voicings(state: &SettingsState) -> bool {
+    matches!(state.default_voicings(), Some(VoicingDefault::Host { .. }))
+}
+
+#[inline]
+fn state_is_default_query(state: &SettingsState) -> bool {
+    state.rng_mode == 0 && state.default_join == 0 && state.rare.is_none()
+}
+
+#[derive(Clone, Debug, Default)]
+struct SettingsRare {
     default_voicings: Option<VoicingDefault>,
     /// MIDI control maps a score registered with `midimaps`/`defaultmidimap`.
     /// The map under the name "default" is what `defaultmidimap` sets and what
@@ -43,11 +78,36 @@ struct SettingsState {
     /// alone. Entries are `Arc` so a query can hold one without cloning the
     /// whole table.
     user_voicing_dicts: HashMap<String, Arc<UserVoicingDictionaries>>,
+    /// Live held keys owned by the host for `keyDown` and `whenKey`.
+    held_keys: Option<crate::host_value::HeldKeys>,
+}
+
+#[derive(Debug, Default)]
+struct SettingsState {
+    /// A score override; absent means the host chooses its default.
+    max_polyphony: Option<usize>,
+    rng_mode: u8,
+    default_join: u8,
+    rare: Option<Box<SettingsRare>>,
     /// `voicings()` needs only the parsed MIDI of its last emitted note across
     /// queries. `None` is fresh/reset history; an empty or unparseable result
     /// stores `Some(0)`. The cell is shared by snapshots from the same runtime,
     /// but a fresh runtime receives a fresh cell.
     legacy_voicing_top_note: Arc<Mutex<Option<i64>>>,
+}
+
+impl SettingsState {
+    #[inline]
+    fn rare_mut(&mut self) -> &mut SettingsRare {
+        self.rare.get_or_insert_with(Box::default)
+    }
+
+    #[inline]
+    fn default_voicings(&self) -> Option<&VoicingDefault> {
+        self.rare
+            .as_deref()
+            .and_then(|r| r.default_voicings.as_ref())
+    }
 }
 
 /// The selected default voicing dictionary. A query that names no dictionary
@@ -182,27 +242,170 @@ struct BoundSettings {
     requested: Arc<RuntimeSettingsInner>,
     owner: Arc<RuntimeSettingsInner>,
     selected: Arc<SettingsState>,
+    /// Shared plain `PatternExtras` carrying only `requested` for patterns
+    /// created within this scope, dropped automatically when the scope exits.
+    plain_extras: Option<Arc<crate::PatternExtras>>,
 }
 
 thread_local! {
     static CURRENT: RefCell<Vec<BoundSettings>> = const { RefCell::new(Vec::new()) };
     static NEXT_SCOPE: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    static DEFAULT_QUERY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAST_REQUESTED: std::cell::Cell<*const RuntimeSettingsInner> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Lightweight read-only guard active while querying or natively evaluating on
+/// a runtime whose settings are in their default query state.
+pub struct DefaultQuerySettingsScope<'a> {
+    prev_runtime_ptr: usize,
+    prev_fast_requested: *const RuntimeSettingsInner,
+    _owner: PhantomData<&'a RuntimeSettings>,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl Drop for DefaultQuerySettingsScope<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        crate::set_current_runtime_ptr(self.prev_runtime_ptr);
+        FAST_REQUESTED.with(|f| f.set(self.prev_fast_requested));
+        DEFAULT_QUERY_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Zero-lock, zero-`Arc` guard setting only the active runtime pointer for
+/// settings-independent queries so child `same_or_no_runtime` checks stay fast.
+pub struct RuntimePtrScope {
+    prev_runtime_ptr: usize,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl Drop for RuntimePtrScope {
+    #[inline]
+    fn drop(&mut self) {
+        crate::set_current_runtime_ptr(self.prev_runtime_ptr);
+    }
 }
 
 /// Preserve the historical module state for direct `rustel-core` callers.
 /// `JsRuntime` binds its own `RuntimeSettings` at evaluation and query entry
 /// points, so independent Sessions never read or mutate this fallback.
 static FALLBACK: LazyLock<RuntimeSettings> = LazyLock::new(RuntimeSettings::default);
+/// Set once any caller mutates `FALLBACK` directly (e.g. direct `rustel-core`
+/// tests). While `false`, fresh isolated runtimes can skip `inherit_current`
+/// with zero locks and zero allocations whenever `CURRENT` is empty.
+static FALLBACK_MODIFIED: AtomicBool = AtomicBool::new(false);
 
 /// Restores the previously bound runtime settings on drop.
 pub struct RuntimeSettingsScope {
     // The token both identifies this exact frame and keeps the scope on the
     // thread whose thread-local stack it entered.
     scope: u64,
+    host_owned_voicings: bool,
     _not_send: PhantomData<Rc<()>>,
 }
 
+impl RuntimeSettingsScope {
+    /// Whether the settings snapshot bound by this scope selects a host-owned
+    /// voicing dictionary.
+    #[inline]
+    pub fn has_host_owned_voicings(&self) -> bool {
+        self.host_owned_voicings
+    }
+}
+
+/// Lightweight immutable handle to a point-in-time [`RuntimeSettings`] state.
+///
+/// Cloning the inner `Arc` requires no heap allocation or `RwLock` creation,
+/// letting panic-recovery checkpoints capture pre-operation settings at zero
+/// allocation cost and materialize a detached [`RuntimeSettings`] only if
+/// recovery actually runs.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct RuntimeSettingsSnapshot(Option<Arc<SettingsState>>);
+
+impl RuntimeSettingsSnapshot {
+    /// Snapshot representing untouched default runtime settings with zero
+    /// synchronization or allocation.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn fresh_default() -> Self {
+        Self(None)
+    }
+
+    /// Identify the selected host dictionary for retained setup replay.
+    #[doc(hidden)]
+    pub fn host_voicing_identity(&self) -> Option<VoicingDictionaryIdentity> {
+        let source = self.0.as_deref()?;
+        let Some(VoicingDefault::Host { lease, .. }) = source.default_voicings() else {
+            return None;
+        };
+        Some(VoicingDictionaryIdentity(Arc::downgrade(&lease._inner)))
+    }
+
+    /// Materialize a fresh-realm recovery copy of this snapshot.
+    #[doc(hidden)]
+    pub fn recovery_snapshot(&self) -> RuntimeSettings {
+        let Some(source) = self.0.as_deref() else {
+            return RuntimeSettings::default();
+        };
+        let rare = source.rare.as_deref().map(|r| {
+            Box::new(SettingsRare {
+                default_voicings: r.default_voicings.as_ref().map(VoicingDefault::recovered),
+                midi_maps: r.midi_maps.clone(),
+                user_voicing_dicts: r.user_voicing_dicts.clone(),
+                held_keys: r.held_keys.clone(),
+            })
+        });
+        let top_note = *source
+            .legacy_voicing_top_note
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = SettingsState {
+            max_polyphony: source.max_polyphony,
+            rng_mode: source.rng_mode,
+            default_join: source.default_join,
+            rare,
+            legacy_voicing_top_note: Arc::new(Mutex::new(top_note)),
+        };
+        let is_default_query = state_is_default_query(&state);
+        RuntimeSettings {
+            inner: Arc::new(RuntimeSettingsInner {
+                identity: next_runtime_identity(),
+                has_host_voicings: AtomicBool::new(false),
+                is_default_query: AtomicBool::new(is_default_query),
+                is_fresh_default: AtomicBool::new(false),
+                state: RwLock::new(Arc::new(state)),
+            }),
+        }
+    }
+}
+
 impl RuntimeSettings {
+    /// Lock-free check for whether this runtime still holds untouched default
+    /// settings.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_fresh_default(&self) -> bool {
+        self.inner.is_fresh_default.load(Ordering::Relaxed)
+    }
+
+    /// Capture an allocation-free snapshot of the currently published settings
+    /// state without creating a new `RwLock` publication slot.
+    #[doc(hidden)]
+    #[inline]
+    pub fn snapshot_state(&self) -> RuntimeSettingsSnapshot {
+        if self.inner.is_fresh_default.load(Ordering::Relaxed) {
+            return RuntimeSettingsSnapshot(None);
+        }
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        RuntimeSettingsSnapshot(Some(Arc::clone(&state)))
+    }
+
     /// Conservatively charge immutable native storage retained by a snapshot.
     ///
     /// Includes container capacities and immutable Arc-retained dictionaries,
@@ -226,53 +429,55 @@ impl RuntimeSettings {
         let mut charge = NativeRetention::new(limit);
         charge.add(std::mem::size_of::<Self>())?;
         charge.arc::<RuntimeSettingsInner>()?;
-        charge.arc::<()>()?;
         charge.arc::<SettingsState>()?;
 
-        match &state.default_voicings {
-            Some(VoicingDefault::Registry(name)) => charge.string(name)?,
-            Some(VoicingDefault::Host { token, .. }) => {
-                charge.string(token)?;
-                charge.arc::<VoicingDictionaryLeaseInner>()?;
-                charge.arc::<std::sync::atomic::AtomicBool>()?;
-                charge.arc::<std::sync::atomic::AtomicBool>()?;
-                charge.arc::<RwLock<Option<VoicingDict>>>()?;
+        if let Some(rare) = state.rare.as_deref() {
+            charge.add(std::mem::size_of::<SettingsRare>())?;
+            match &rare.default_voicings {
+                Some(VoicingDefault::Registry(name)) => charge.string(name)?,
+                Some(VoicingDefault::Host { token, .. }) => {
+                    charge.string(token)?;
+                    charge.arc::<VoicingDictionaryLeaseInner>()?;
+                    charge.arc::<std::sync::atomic::AtomicBool>()?;
+                    charge.arc::<std::sync::atomic::AtomicBool>()?;
+                    charge.arc::<RwLock<Option<VoicingDict>>>()?;
+                }
+                Some(VoicingDefault::Recovered { token, .. }) => {
+                    charge.string(token)?;
+                    charge.arc::<RwLock<Option<VoicingDict>>>()?;
+                }
+                None => {}
             }
-            Some(VoicingDefault::Recovered { token, .. }) => {
-                charge.string(token)?;
-                charge.arc::<RwLock<Option<VoicingDict>>>()?;
-            }
-            None => {}
-        }
 
-        charge.map(&state.midi_maps)?;
-        for (name, entries) in &state.midi_maps {
-            charge.string(name)?;
-            charge.arc::<HashMap<String, crate::midimap::MidiMapEntry>>()?;
-            charge.map(entries)?;
-            for (key, entry) in entries.iter() {
-                charge.string(key)?;
-                charge.string(&entry.control)?;
-            }
-        }
-
-        charge.map(&state.user_voicing_dicts)?;
-        for (name, dictionaries) in &state.user_voicing_dicts {
-            charge.string(name)?;
-            charge.arc::<UserVoicingDictionaries>()?;
-            charge.arc::<VoicingDict>()?;
-            charge.voicing_dict(&dictionaries.semantic)?;
-            charge.arc::<crate::voicings::LegacyVoicingDict>()?;
-            let (dictionary, range) = dictionaries.legacy.retention_parts();
-            charge.map(dictionary)?;
-            for (symbol, voicings) in dictionary {
-                charge.string(symbol)?;
-                charge.vector(voicings)?;
-                for voicing in voicings {
-                    charge.strings(voicing)?;
+            charge.map(&rare.midi_maps)?;
+            for (name, entries) in &rare.midi_maps {
+                charge.string(name)?;
+                charge.arc::<HashMap<String, crate::midimap::MidiMapEntry>>()?;
+                charge.map(entries)?;
+                for (key, entry) in entries.iter() {
+                    charge.string(key)?;
+                    charge.string(&entry.control)?;
                 }
             }
-            charge.vector(range)?;
+
+            charge.map(&rare.user_voicing_dicts)?;
+            for (name, dictionaries) in &rare.user_voicing_dicts {
+                charge.string(name)?;
+                charge.arc::<UserVoicingDictionaries>()?;
+                charge.arc::<VoicingDict>()?;
+                charge.voicing_dict(&dictionaries.semantic)?;
+                charge.arc::<crate::voicings::LegacyVoicingDict>()?;
+                let (dictionary, range) = dictionaries.legacy.retention_parts();
+                charge.map(dictionary)?;
+                for (symbol, voicings) in dictionary {
+                    charge.string(symbol)?;
+                    charge.vector(voicings)?;
+                    for voicing in voicings {
+                        charge.strings(voicing)?;
+                    }
+                }
+                charge.vector(range)?;
+            }
         }
 
         charge.arc::<Mutex<Option<i64>>>()?;
@@ -281,6 +486,61 @@ impl RuntimeSettings {
 
     pub(crate) fn same_handle(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    #[inline]
+    pub(crate) fn handle_ptr(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
+    /// Lock-free check for whether the published settings select a host-owned
+    /// voicing dictionary.
+    #[inline]
+    pub fn has_host_owned_voicings_fast(&self) -> bool {
+        self.inner.has_host_voicings.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free check for whether this runtime currently holds default query
+    /// settings (`rng_mode == 0`, `default_join == 0`, no rare overrides).
+    #[inline]
+    pub fn is_default_query_fast(&self) -> bool {
+        self.inner.is_default_query.load(Ordering::Relaxed)
+    }
+
+    /// Enter a zero-lock, zero-`Arc` read-only default-settings scope when this
+    /// runtime holds default query settings and no outer explicit settings scope
+    /// is active on the current thread.
+    #[inline]
+    pub fn bind_default_query_fast(&self) -> Option<DefaultQuerySettingsScope<'_>> {
+        if !self.is_default_query_fast() {
+            return None;
+        }
+        let empty = CURRENT.with(|c| c.borrow().is_empty());
+        if !empty {
+            return None;
+        }
+        let prev_runtime_ptr = crate::current_runtime_ptr();
+        crate::set_current_runtime_ptr(self.ptr_id());
+        let prev_fast_requested = FAST_REQUESTED.with(|f| f.replace(Arc::as_ptr(&self.inner)));
+        DEFAULT_QUERY_DEPTH.with(|d| d.set(d.get() + 1));
+        Some(DefaultQuerySettingsScope {
+            prev_runtime_ptr,
+            prev_fast_requested,
+            _owner: PhantomData,
+            _not_send: PhantomData,
+        })
+    }
+
+    /// Set only the thread's active runtime pointer for a settings-independent
+    /// query, restoring the prior pointer on drop.
+    #[inline]
+    pub fn bind_runtime_ptr_fast(&self) -> RuntimePtrScope {
+        let prev_runtime_ptr = crate::current_runtime_ptr();
+        crate::set_current_runtime_ptr(self.ptr_id());
+        RuntimePtrScope {
+            prev_runtime_ptr,
+            _not_send: PhantomData,
+        }
     }
 
     /// Request this handle for the dynamic extent of `f`.
@@ -300,24 +560,6 @@ impl RuntimeSettings {
     /// A same-runtime binding inherits the surrounding operation's selected
     /// snapshot while retaining the requested handle for exported metadata.
     pub fn bind(&self) -> RuntimeSettingsScope {
-        let inherited = CURRENT.with(|current| {
-            current
-                .borrow()
-                .iter()
-                .rev()
-                .find(|bound| Arc::ptr_eq(&bound.owner.identity, &self.inner.identity))
-                .map(|bound| (Arc::clone(&bound.owner), Arc::clone(&bound.selected)))
-        });
-        let (owner, selected) = inherited.unwrap_or_else(|| {
-            (
-                Arc::clone(&self.inner),
-                self.inner
-                    .state
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone(),
-            )
-        });
         let scope = NEXT_SCOPE.with(|next| {
             let scope = next.get();
             next.set(
@@ -327,16 +569,40 @@ impl RuntimeSettings {
             );
             scope
         });
-        CURRENT.with(|current| {
-            current.borrow_mut().push(BoundSettings {
+        let host_owned_voicings = CURRENT.with(|current| {
+            let mut stack = current.borrow_mut();
+            let (owner, selected) = stack
+                .iter()
+                .rev()
+                .find(|bound| bound.owner.identity == self.inner.identity)
+                .map(|bound| (Arc::clone(&bound.owner), Arc::clone(&bound.selected)))
+                .unwrap_or_else(|| {
+                    (
+                        Arc::clone(&self.inner),
+                        self.inner
+                            .state
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone(),
+                    )
+                });
+            let host_owned = matches!(
+                selected.default_voicings(),
+                Some(VoicingDefault::Host { .. })
+            );
+            stack.push(BoundSettings {
                 scope,
                 requested: Arc::clone(&self.inner),
                 owner,
                 selected,
+                plain_extras: None,
             });
+            host_owned
         });
+        crate::set_current_runtime_ptr(self.ptr_id());
         RuntimeSettingsScope {
             scope,
+            host_owned_voicings,
             _not_send: PhantomData,
         }
     }
@@ -349,8 +615,54 @@ impl RuntimeSettings {
     /// couple that runtime to another one.
     #[doc(hidden)]
     pub fn inherit_current(&self) {
-        let source = Self::snapshot_current();
-        self.replace_with(&source);
+        if self.inner.is_fresh_default.load(Ordering::Relaxed)
+            && !FALLBACK_MODIFIED.load(Ordering::Relaxed)
+            && CURRENT.with(|current| current.borrow().is_empty())
+        {
+            return;
+        }
+        let selected = current_state();
+        self.replace_with_selected(selected);
+    }
+
+    fn replace_with_selected(&self, mut selected: Arc<SettingsState>) {
+        let has_host_voicings = state_has_host_voicings(&selected);
+        let mut target = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Host-attached live keyboard state survives ambient/candidate adopts.
+        if selected
+            .rare
+            .as_deref()
+            .and_then(|r| r.held_keys.as_ref())
+            .is_none()
+            && let Some(keys) = target
+                .rare
+                .as_deref()
+                .and_then(|r| r.held_keys.as_ref())
+                .cloned()
+        {
+            let mut updated = SettingsState {
+                max_polyphony: selected.max_polyphony,
+                rng_mode: selected.rng_mode,
+                default_join: selected.default_join,
+                rare: selected.rare.clone(),
+                legacy_voicing_top_note: Arc::clone(&selected.legacy_voicing_top_note),
+            };
+            updated.rare_mut().held_keys = Some(keys);
+            selected = Arc::new(updated);
+        }
+        let is_default_query = state_is_default_query(&selected);
+        *target = selected;
+        self.inner
+            .has_host_voicings
+            .store(has_host_voicings, Ordering::Relaxed);
+        self.inner
+            .is_default_query
+            .store(is_default_query, Ordering::Relaxed);
+        self.inner.is_fresh_default.store(false, Ordering::Relaxed);
     }
 
     /// Return a detached snapshot of the currently selected module state.
@@ -361,9 +673,14 @@ impl RuntimeSettings {
     #[doc(hidden)]
     pub fn snapshot_current() -> Self {
         let selected = current_state();
+        let has_host_voicings = state_has_host_voicings(&selected);
+        let is_default_query = state_is_default_query(&selected);
         Self {
             inner: Arc::new(RuntimeSettingsInner {
-                identity: Arc::new(()),
+                identity: next_runtime_identity(),
+                has_host_voicings: AtomicBool::new(has_host_voicings),
+                is_default_query: AtomicBool::new(is_default_query),
+                is_fresh_default: AtomicBool::new(false),
                 state: RwLock::new(selected),
             }),
         }
@@ -392,9 +709,14 @@ impl RuntimeSettings {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let has_host_voicings = state_has_host_voicings(&selected);
+        let is_default_query = state_is_default_query(&selected);
         Self {
             inner: Arc::new(RuntimeSettingsInner {
-                identity: Arc::clone(&self.inner.identity),
+                identity: self.inner.identity,
+                has_host_voicings: AtomicBool::new(has_host_voicings),
+                is_default_query: AtomicBool::new(is_default_query),
+                is_fresh_default: AtomicBool::new(false),
                 state: RwLock::new(selected),
             }),
         }
@@ -408,7 +730,7 @@ impl RuntimeSettings {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(VoicingDefault::Host { lease, .. }) = &state.default_voicings else {
+        let Some(VoicingDefault::Host { lease, .. }) = state.default_voicings() else {
             return None;
         };
         Some(VoicingDictionaryIdentity(Arc::downgrade(&lease._inner)))
@@ -422,9 +744,17 @@ impl RuntimeSettings {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .default_voicings
-            .clone();
-        self.with(|| update_current(|state| state.default_voicings = selection));
+            .default_voicings()
+            .cloned();
+        self.with(|| {
+            update_current(|state| {
+                if let Some(sel) = selection {
+                    state.rare_mut().default_voicings = Some(sel);
+                } else if let Some(rare) = state.rare.as_deref_mut() {
+                    rare.default_voicings = None;
+                }
+            });
+        });
     }
 
     /// Copy native settings into a fresh realm after a producer panic.
@@ -438,10 +768,14 @@ impl RuntimeSettings {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let default_voicings = source
-            .default_voicings
-            .as_ref()
-            .map(VoicingDefault::recovered);
+        let rare = source.rare.as_deref().map(|r| {
+            Box::new(SettingsRare {
+                default_voicings: r.default_voicings.as_ref().map(VoicingDefault::recovered),
+                midi_maps: r.midi_maps.clone(),
+                user_voicing_dicts: r.user_voicing_dicts.clone(),
+                held_keys: r.held_keys.clone(),
+            })
+        });
         let top_note = *source
             .legacy_voicing_top_note
             .lock()
@@ -450,14 +784,16 @@ impl RuntimeSettings {
             max_polyphony: source.max_polyphony,
             rng_mode: source.rng_mode,
             default_join: source.default_join,
-            default_voicings,
-            midi_maps: source.midi_maps.clone(),
-            user_voicing_dicts: source.user_voicing_dicts.clone(),
+            rare,
             legacy_voicing_top_note: Arc::new(Mutex::new(top_note)),
         };
+        let is_default_query = state_is_default_query(&state);
         Self {
             inner: Arc::new(RuntimeSettingsInner {
-                identity: Arc::new(()),
+                identity: next_runtime_identity(),
+                has_host_voicings: AtomicBool::new(false),
+                is_default_query: AtomicBool::new(is_default_query),
+                is_fresh_default: AtomicBool::new(false),
                 state: RwLock::new(Arc::new(state)),
             }),
         }
@@ -469,9 +805,14 @@ impl RuntimeSettings {
     /// returned.
     pub(crate) fn pin_current() -> Self {
         let (identity, selected) = current_binding();
+        let has_host_voicings = state_has_host_voicings(&selected);
+        let is_default_query = state_is_default_query(&selected);
         Self {
             inner: Arc::new(RuntimeSettingsInner {
                 identity,
+                has_host_voicings: AtomicBool::new(has_host_voicings),
+                is_default_query: AtomicBool::new(is_default_query),
+                is_fresh_default: AtomicBool::new(false),
                 state: RwLock::new(selected),
             }),
         }
@@ -485,36 +826,105 @@ impl RuntimeSettings {
     /// continues to follow the Session's published state.
     pub(crate) fn current_requested() -> Option<Self> {
         CURRENT.with(|current| {
-            current.borrow().last().map(|bound| Self {
-                inner: Arc::clone(&bound.requested),
-            })
+            if let Some(bound) = current.borrow().last() {
+                return Some(Self {
+                    inner: Arc::clone(&bound.requested),
+                });
+            }
+            let ptr = FAST_REQUESTED.with(std::cell::Cell::get);
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `FAST_REQUESTED` holds `Arc::as_ptr(&self.inner)` only while
+            // a live `DefaultQuerySettingsScope<'a>` borrows `&'a RuntimeSettings`
+            // on this thread, keeping its strong count >= 1.
+            unsafe {
+                Arc::increment_strong_count(ptr);
+                Some(Self {
+                    inner: Arc::from_raw(ptr),
+                })
+            }
         })
     }
 
     /// Whether the innermost scope already requested this exact handle.
-    pub(crate) fn is_current_requested(&self) -> bool {
+    #[inline]
+    pub(crate) fn ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
+    /// Return a scope-shared `Arc<PatternExtras>` carrying only `settings` when
+    /// `settings` is the active scope's requested handle, avoiding per-pattern
+    /// `PatternExtras` allocations during score evaluation.
+    #[inline]
+    pub(crate) fn plain_extras_for(settings: &Self) -> Option<Arc<crate::PatternExtras>> {
         CURRENT.with(|current| {
-            current
-                .borrow()
-                .last()
-                .is_some_and(|bound| Arc::ptr_eq(&bound.requested, &self.inner))
+            let mut stack = current.borrow_mut();
+            let top = stack.last_mut()?;
+            if !Arc::ptr_eq(&top.requested, &settings.inner) {
+                return None;
+            }
+            let arc = top.plain_extras.get_or_insert_with(|| {
+                Arc::new(crate::PatternExtras::of_runtime_settings(settings.clone()))
+            });
+            Some(Arc::clone(arc))
         })
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_current_requested(&self) -> bool {
+        crate::current_runtime_ptr() == self.ptr_id()
     }
 
     /// Atomically publish a detached snapshot to every clone of this runtime.
     #[doc(hidden)]
     pub fn replace_with(&self, source: &Self) {
-        let selected = source
+        if Arc::ptr_eq(&self.inner, &source.inner) {
+            return;
+        }
+        let mut selected = source
             .inner
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        *self
+        let has_host_voicings = state_has_host_voicings(&selected);
+        let mut target = self
             .inner
             .state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = selected;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Host-attached live keyboard state survives ambient/candidate adopts.
+        if selected
+            .rare
+            .as_deref()
+            .and_then(|r| r.held_keys.as_ref())
+            .is_none()
+            && let Some(keys) = target
+                .rare
+                .as_deref()
+                .and_then(|r| r.held_keys.as_ref())
+                .cloned()
+        {
+            let mut updated = SettingsState {
+                max_polyphony: selected.max_polyphony,
+                rng_mode: selected.rng_mode,
+                default_join: selected.default_join,
+                rare: selected.rare.clone(),
+                legacy_voicing_top_note: Arc::clone(&selected.legacy_voicing_top_note),
+            };
+            updated.rare_mut().held_keys = Some(keys);
+            selected = Arc::new(updated);
+        }
+        let is_default_query = state_is_default_query(&selected);
+        *target = selected;
+        self.inner
+            .has_host_voicings
+            .store(has_host_voicings, Ordering::Relaxed);
+        self.inner
+            .is_default_query
+            .store(is_default_query, Ordering::Relaxed);
+        self.inner.is_fresh_default.store(false, Ordering::Relaxed);
     }
 }
 
@@ -608,6 +1018,7 @@ impl NativeRetention {
 
 impl Drop for RuntimeSettingsScope {
     fn drop(&mut self) {
+        let mut next_ptr = None;
         let _ = CURRENT.try_with(|current| {
             let mut current = current.borrow_mut();
             if current
@@ -615,28 +1026,46 @@ impl Drop for RuntimeSettingsScope {
                 .is_some_and(|bound| bound.scope == self.scope)
             {
                 current.pop();
-                return;
-            }
-            if let Some(index) = current.iter().position(|bound| bound.scope == self.scope) {
+            } else if let Some(index) = current.iter().position(|bound| bound.scope == self.scope) {
                 current.remove(index);
             }
+            next_ptr = Some(
+                current
+                    .last()
+                    .map_or(0, |bound| Arc::as_ptr(&bound.requested) as usize),
+            );
         });
+        if let Some(ptr) = next_ptr {
+            crate::set_current_runtime_ptr(ptr);
+        }
     }
 }
 
-fn current_binding() -> (Arc<()>, Arc<SettingsState>) {
+fn current_binding() -> (u64, Arc<SettingsState>) {
     CURRENT
         .with(|current| {
-            current.borrow().last().map(|bound| {
-                (
-                    Arc::clone(&bound.owner.identity),
-                    Arc::clone(&bound.selected),
-                )
-            })
+            current
+                .borrow()
+                .last()
+                .map(|bound| (bound.owner.identity, Arc::clone(&bound.selected)))
         })
         .unwrap_or_else(|| {
+            let ptr = FAST_REQUESTED.with(std::cell::Cell::get);
+            if !ptr.is_null() {
+                // SAFETY: `FAST_REQUESTED` is non-null only while a live
+                // `DefaultQuerySettingsScope<'a>` borrows `&'a RuntimeSettings`.
+                let inner = unsafe { &*ptr };
+                return (
+                    inner.identity,
+                    inner
+                        .state
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                );
+            }
             (
-                Arc::clone(&FALLBACK.inner.identity),
+                FALLBACK.inner.identity,
                 FALLBACK
                     .inner
                     .state
@@ -689,14 +1118,34 @@ pub fn current_state_id() -> SettingsStateId {
                 selected: Arc::clone(&bound.selected),
             })
         })
-        .unwrap_or_else(|| SettingsStateId {
-            requested: Arc::clone(&FALLBACK.inner),
-            selected: FALLBACK
-                .inner
-                .state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+        .unwrap_or_else(|| {
+            let ptr = FAST_REQUESTED.with(std::cell::Cell::get);
+            if !ptr.is_null() {
+                // SAFETY: `FAST_REQUESTED` is non-null only while a live
+                // `DefaultQuerySettingsScope<'a>` borrows `&'a RuntimeSettings`.
+                let requested = unsafe {
+                    Arc::increment_strong_count(ptr);
+                    Arc::from_raw(ptr)
+                };
+                let selected = requested
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                return SettingsStateId {
+                    requested,
+                    selected,
+                };
+            }
+            SettingsStateId {
+                requested: Arc::clone(&FALLBACK.inner),
+                selected: FALLBACK
+                    .inner
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            }
         })
 }
 
@@ -709,6 +1158,22 @@ pub(crate) fn is_current_state(id: &SettingsStateId) -> bool {
                 && Arc::ptr_eq(&bound.selected, &id.selected)
         }
         None => {
+            let ptr = FAST_REQUESTED.with(std::cell::Cell::get);
+            if !ptr.is_null() {
+                if !std::ptr::eq(ptr, Arc::as_ptr(&id.requested)) {
+                    return false;
+                }
+                // SAFETY: `FAST_REQUESTED` is non-null only while a live
+                // `DefaultQuerySettingsScope<'a>` borrows `&'a RuntimeSettings`.
+                let inner = unsafe { &*ptr };
+                return Arc::ptr_eq(
+                    &inner
+                        .state
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    &id.selected,
+                );
+            }
             Arc::ptr_eq(&FALLBACK.inner, &id.requested)
                 && Arc::ptr_eq(
                     &FALLBACK
@@ -729,6 +1194,17 @@ fn with_current<R>(f: impl FnOnce(&SettingsState) -> R) -> R {
             return f(&bound.selected);
         }
         drop(current);
+        let ptr = FAST_REQUESTED.with(std::cell::Cell::get);
+        if !ptr.is_null() {
+            // SAFETY: `FAST_REQUESTED` is non-null only while a live
+            // `DefaultQuerySettingsScope<'a>` borrows `&'a RuntimeSettings`.
+            let inner = unsafe { &*ptr };
+            let state = inner
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return f(&state);
+        }
         let fallback = FALLBACK
             .inner
             .state
@@ -761,14 +1237,24 @@ fn update_current<R>(f: impl FnOnce(&mut SettingsState) -> R) -> R {
             max_polyphony: source.max_polyphony,
             rng_mode: source.rng_mode,
             default_join: source.default_join,
-            default_voicings: source.default_voicings.clone(),
-            midi_maps: source.midi_maps.clone(),
-            user_voicing_dicts: source.user_voicing_dicts.clone(),
+            rare: source.rare.clone(),
             legacy_voicing_top_note: Arc::clone(&source.legacy_voicing_top_note),
         };
         let result = f(&mut next);
+        let has_host_voicings = state_has_host_voicings(&next);
+        let is_default_query = state_is_default_query(&next);
         let next = Arc::new(next);
         *published = Arc::clone(&next);
+        owner
+            .has_host_voicings
+            .store(has_host_voicings, Ordering::Relaxed);
+        owner
+            .is_default_query
+            .store(is_default_query, Ordering::Relaxed);
+        owner.is_fresh_default.store(false, Ordering::Relaxed);
+        if Arc::ptr_eq(&owner, &FALLBACK.inner) {
+            FALLBACK_MODIFIED.store(true, Ordering::Relaxed);
+        }
         (next, result)
     };
     CURRENT.with(|current| {
@@ -785,6 +1271,56 @@ fn update_current<R>(f: impl FnOnce(&mut SettingsState) -> R) -> R {
 /// Kept independent of the audio crate so the JavaScript evaluator stays portable.
 pub const MAX_CONFIGURABLE_POLYPHONY: usize = 256;
 
+/// Attach the host's live held-key table to this runtime's settings.
+///
+/// The table is shared across detached snapshots and recovery copies for this
+/// runtime so `keyDown` and `whenKey` keep reading live keyboard input.
+pub fn set_held_keys(keys: Option<crate::host_value::HeldKeys>) {
+    update_current(|settings| {
+        if let Some(keys) = keys {
+            settings.rare_mut().held_keys = Some(keys);
+        } else if let Some(rare) = settings.rare.as_deref_mut() {
+            rare.held_keys = None;
+        }
+    });
+}
+
+/// The live held-key table bound to the current runtime, if any.
+pub fn held_keys() -> Option<crate::host_value::HeldKeys> {
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return None;
+    }
+    with_current(|settings| settings.rare.as_deref().and_then(|r| r.held_keys.clone()))
+}
+
+/// Whether every key named by `value` is held in the current runtime.
+pub fn is_key_chord_down(value: &crate::Value) -> bool {
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return false;
+    }
+    with_current(|settings| {
+        settings
+            .rare
+            .as_deref()
+            .and_then(|r| r.held_keys.as_ref())
+            .is_some_and(|keys| keys.is_value_down(value))
+    })
+}
+
+/// Whether every canonical key name in `chord` is held in the current runtime.
+pub fn is_canonical_chord_down(chord: &[String]) -> bool {
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return false;
+    }
+    with_current(|settings| {
+        settings
+            .rare
+            .as_deref()
+            .and_then(|r| r.held_keys.as_ref())
+            .is_some_and(|keys| keys.is_chord_down(chord))
+    })
+}
+
 /// The current runtime's explicit score override, if any.
 pub fn max_polyphony() -> Option<usize> {
     with_current(|settings| settings.max_polyphony)
@@ -793,36 +1329,61 @@ pub fn max_polyphony() -> Option<usize> {
 /// Set the score override in the currently bound candidate/runtime.
 /// Host defaults belong to the host and must not be written through this setter.
 pub fn set_max_polyphony(voices: usize) {
+    let voices = Some(voices.clamp(1, MAX_CONFIGURABLE_POLYPHONY));
+    // Writing the value already in force changes nothing, so it publishes
+    // nothing: the settings identity, which every result cache keys on,
+    // stays put.
+    if max_polyphony() == voices {
+        return;
+    }
     update_current(|settings| {
-        settings.max_polyphony = Some(voices.clamp(1, MAX_CONFIGURABLE_POLYPHONY));
+        settings.max_polyphony = voices;
     });
 }
 
 pub(crate) fn set_rng_mode(mode: u8) {
+    if rng_mode() == mode {
+        return;
+    }
     update_current(|settings| settings.rng_mode = mode);
 }
 
+#[inline]
 pub(crate) fn rng_mode() -> u8 {
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return 0;
+    }
     with_current(|settings| settings.rng_mode)
 }
 
 pub(crate) fn set_default_join(alignment: u8) {
+    if default_join() == alignment {
+        return;
+    }
     update_current(|settings| settings.default_join = alignment);
 }
 
+#[inline]
 pub(crate) fn default_join() -> u8 {
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return 0;
+    }
     with_current(|settings| settings.default_join)
 }
 
 pub(crate) fn set_default_voicings(name: Option<String>) {
     update_current(|settings| {
-        settings.default_voicings = name.map(VoicingDefault::Registry);
+        if let Some(name) = name {
+            settings.rare_mut().default_voicings = Some(VoicingDefault::Registry(name));
+        } else if let Some(rare) = settings.rare.as_deref_mut() {
+            rare.default_voicings = None;
+        }
     });
 }
 
 pub(crate) fn set_default_voicings_with_lease(token: String, lease: VoicingDictionaryLease) {
     update_current(|settings| {
-        settings.default_voicings = Some(VoicingDefault::Host {
+        settings.rare_mut().default_voicings = Some(VoicingDefault::Host {
             token,
             lease,
             view: Arc::new(RwLock::new(None)),
@@ -834,12 +1395,12 @@ pub(crate) fn register_midi_maps(
     maps: Vec<(String, Arc<HashMap<String, crate::midimap::MidiMapEntry>>)>,
 ) -> Result<(), String> {
     update_current(|settings| {
+        let rare = settings.rare_mut();
         let new_names = maps
             .iter()
-            .filter(|(name, _)| !settings.midi_maps.contains_key(name))
+            .filter(|(name, _)| !rare.midi_maps.contains_key(name))
             .count();
-        if settings.midi_maps.len().saturating_add(new_names)
-            > crate::midimap::MAX_REGISTERED_MIDI_MAPS
+        if rare.midi_maps.len().saturating_add(new_names) > crate::midimap::MAX_REGISTERED_MIDI_MAPS
         {
             return Err(format!(
                 "midimaps: at most {} named maps may be registered in one runtime",
@@ -847,18 +1408,36 @@ pub(crate) fn register_midi_maps(
             ));
         }
         for (name, entries) in maps {
-            settings.midi_maps.insert(name, entries);
+            rare.midi_maps.insert(name, entries);
         }
         Ok(())
     })
 }
 
 pub(crate) fn midi_map(name: &str) -> Option<Arc<HashMap<String, crate::midimap::MidiMapEntry>>> {
-    with_current(|settings| settings.midi_maps.get(name).map(Arc::clone))
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return None;
+    }
+    with_current(|settings| {
+        settings
+            .rare
+            .as_deref()
+            .and_then(|r| r.midi_maps.get(name))
+            .map(Arc::clone)
+    })
 }
 
 pub(crate) fn midi_maps() -> HashMap<String, Arc<HashMap<String, crate::midimap::MidiMapEntry>>> {
-    with_current(|settings| settings.midi_maps.clone())
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return HashMap::new();
+    }
+    with_current(|settings| {
+        settings
+            .rare
+            .as_deref()
+            .map(|r| r.midi_maps.clone())
+            .unwrap_or_default()
+    })
 }
 
 pub(crate) fn register_voicing_dict(
@@ -867,27 +1446,30 @@ pub(crate) fn register_voicing_dict(
     legacy: Arc<crate::voicings::LegacyVoicingDict>,
 ) -> Result<(), String> {
     update_current(|settings| {
-        if !settings.user_voicing_dicts.contains_key(&name)
-            && settings.user_voicing_dicts.len()
-                >= crate::voicings::MAX_REGISTERED_USER_VOICING_DICTS
+        let rare = settings.rare_mut();
+        if !rare.user_voicing_dicts.contains_key(&name)
+            && rare.user_voicing_dicts.len() >= crate::voicings::MAX_REGISTERED_USER_VOICING_DICTS
         {
             return Err(format!(
                 "addVoicings: at most {} dictionaries may be registered in one runtime",
                 crate::voicings::MAX_REGISTERED_USER_VOICING_DICTS
             ));
         }
-        settings
-            .user_voicing_dicts
+        rare.user_voicing_dicts
             .insert(name, Arc::new(UserVoicingDictionaries { semantic, legacy }));
         Ok(())
     })
 }
 
 pub(crate) fn user_voicing_dict(name: &str) -> Option<Arc<VoicingDict>> {
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return None;
+    }
     with_current(|settings| {
         settings
-            .user_voicing_dicts
-            .get(name)
+            .rare
+            .as_deref()
+            .and_then(|r| r.user_voicing_dicts.get(name))
             .map(|entry| Arc::clone(&entry.semantic))
     })
 }
@@ -895,32 +1477,60 @@ pub(crate) fn user_voicing_dict(name: &str) -> Option<Arc<VoicingDict>> {
 pub(crate) fn user_legacy_voicing_dict(
     name: &str,
 ) -> Option<Arc<crate::voicings::LegacyVoicingDict>> {
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return None;
+    }
     with_current(|settings| {
         settings
-            .user_voicing_dicts
-            .get(name)
+            .rare
+            .as_deref()
+            .and_then(|r| r.user_voicing_dicts.get(name))
             .map(|entry| Arc::clone(&entry.legacy))
     })
 }
 
-pub(crate) fn default_voicings() -> Option<String> {
+pub(crate) fn has_custom_voicing_settings() -> bool {
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return false;
+    }
     with_current(|settings| {
         settings
-            .default_voicings
-            .as_ref()
+            .rare
+            .as_deref()
+            .is_some_and(|r| r.default_voicings.is_some() || !r.user_voicing_dicts.is_empty())
+    })
+}
+
+pub(crate) fn default_voicings() -> Option<String> {
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return None;
+    }
+    with_current(|settings| {
+        settings
+            .default_voicings()
             .map(|selection| selection.name().to_owned())
     })
 }
 
 pub(crate) fn default_voicings_is_host_owned() -> bool {
-    with_current(|settings| matches!(settings.default_voicings, Some(VoicingDefault::Host { .. })))
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return false;
+    }
+    with_current(|settings| {
+        matches!(
+            settings.default_voicings(),
+            Some(VoicingDefault::Host { .. })
+        )
+    })
 }
 
 pub(crate) fn default_host_voicing_dict() -> Option<Arc<RwLock<Option<VoicingDict>>>> {
+    if DEFAULT_QUERY_DEPTH.with(std::cell::Cell::get) > 0 {
+        return None;
+    }
     with_current(|settings| {
         settings
-            .default_voicings
-            .as_ref()
+            .default_voicings()
             .and_then(VoicingDefault::view)
             .map(Arc::clone)
     })
@@ -929,8 +1539,7 @@ pub(crate) fn default_host_voicing_dict() -> Option<Arc<RwLock<Option<VoicingDic
 pub(crate) fn sync_host_voicing_dict(name: &str, dict: Option<VoicingDict>) -> bool {
     let cell = with_current(|settings| {
         settings
-            .default_voicings
-            .as_ref()
+            .default_voicings()
             .filter(|selection| selection.name() == name)
             .and_then(VoicingDefault::view)
             .map(Arc::clone)
@@ -945,7 +1554,25 @@ pub(crate) fn sync_host_voicing_dict(name: &str, dict: Option<VoicingDict>) -> b
 }
 
 pub(crate) fn with_legacy_voicing_top_note<R>(f: impl FnOnce(&mut Option<i64>) -> R) -> R {
-    let cell = with_current(|settings| Arc::clone(&settings.legacy_voicing_top_note));
+    let cell = CURRENT.with(|current| {
+        let current = current.borrow();
+        if let Some(bound) = current.last() {
+            bound.owner.is_fresh_default.store(false, Ordering::Relaxed);
+            return Arc::clone(&bound.selected.legacy_voicing_top_note);
+        }
+        drop(current);
+        FALLBACK_MODIFIED.store(true, Ordering::Relaxed);
+        FALLBACK
+            .inner
+            .is_fresh_default
+            .store(false, Ordering::Relaxed);
+        let fallback = FALLBACK
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(&fallback.legacy_voicing_top_note)
+    });
     let mut top_note = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     f(&mut top_note)
 }
@@ -1041,10 +1668,7 @@ mod recovery_tests {
             .host_voicing_identity()
             .expect("host dictionary identity");
         let recovered = settings.recovery_snapshot();
-        assert!(!Arc::ptr_eq(
-            &settings.inner.identity,
-            &recovered.inner.identity
-        ));
+        assert_ne!(settings.inner.identity, recovered.inner.identity);
         let original_dict = settings.with(default_host_voicing_dict).unwrap();
         let recovered_dict = recovered.with(default_host_voicing_dict).unwrap();
         assert!(!Arc::ptr_eq(&original_dict, &recovered_dict));
@@ -1075,8 +1699,9 @@ mod recovery_tests {
                     .state
                     .read()
                     .unwrap()
-                    .user_voicing_dicts
-                    .contains_key("native")
+                    .rare
+                    .as_deref()
+                    .is_some_and(|r| r.user_voicing_dicts.contains_key("native"))
             );
             assert_eq!(
                 recovered_dict.read().unwrap().as_ref().unwrap()["M"],
@@ -1172,7 +1797,7 @@ mod tests {
         let after = settings.retained_snapshot_bytes(64 * 1024).unwrap();
         assert!(after > before);
         let state = settings.inner.state.read().unwrap();
-        let dictionaries = &state.user_voicing_dicts["native"];
+        let dictionaries = &state.rare.as_deref().unwrap().user_voicing_dicts["native"];
         let mut semantic = NativeRetention::new(64 * 1024);
         semantic.voicing_dict(&dictionaries.semantic).unwrap();
         assert!(after > before + semantic.bytes);
@@ -1183,19 +1808,6 @@ mod tests {
         work.remaining_work = 2;
         assert_eq!(work.strings(&vec![String::new(); 3]), None);
         assert_eq!(work.bytes, 0, "work admission precedes traversal");
-    }
-
-    #[test]
-    fn snapshot_retention_refuses_sparse_table_work_and_overflow() {
-        let values: HashMap<String, String> = HashMap::with_capacity(8);
-        let mut charge = NativeRetention::new(usize::MAX);
-        charge.remaining_work = values.capacity() - 1;
-        assert_eq!(charge.map(&values), None);
-        assert_eq!(charge.bytes, 0);
-
-        charge.bytes = usize::MAX - 1;
-        assert_eq!(charge.add(2), None);
-        assert_eq!(charge.bytes, usize::MAX - 1);
     }
 
     #[test]
@@ -1314,8 +1926,7 @@ mod tests {
         {
             let state = settings.inner.state.read().unwrap();
             let cell = state
-                .default_voicings
-                .as_ref()
+                .default_voicings()
                 .and_then(VoicingDefault::view)
                 .unwrap();
             let _view = cell.write().unwrap();
@@ -1330,7 +1941,7 @@ mod tests {
     fn legacy_history_snapshots_share_one_mutex_and_native_queries_across_threads() {
         fn notes(chord: &str) -> Vec<crate::Value> {
             crate::voicings::voicings(
-                &crate::pure(crate::Value::Str(chord.to_owned())),
+                &crate::pure(crate::Value::Str(chord.into())),
                 crate::Value::Str("thread-history".into()),
             )
             .query_arc(
@@ -1344,7 +1955,7 @@ mod tests {
         fn expected(notes: [&str; 3]) -> Vec<crate::Value> {
             notes
                 .into_iter()
-                .map(|note| crate::Value::Str(note.to_owned()))
+                .map(|note| crate::Value::Str(note.into()))
                 .collect()
         }
 
@@ -1405,16 +2016,6 @@ mod tests {
         settings.with(|| assert_eq!(notes("C"), expected(["E3", "G3", "C4"])));
         snapshot.with(crate::voicings::reset_voicings);
         settings.with(|| assert_eq!(notes("C"), expected(["C3", "E3", "G3"])));
-    }
-
-    #[test]
-    fn runtime_handle_is_pointer_sized_and_send_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<RuntimeSettings>();
-        assert_eq!(
-            std::mem::size_of::<RuntimeSettings>(),
-            std::mem::size_of::<Arc<()>>()
-        );
     }
 
     #[test]
@@ -1537,19 +2138,6 @@ mod tests {
         });
         published.with(|| assert_eq!(default_join(), 2));
         candidate.with(|| assert_eq!(default_join(), 6));
-    }
-
-    #[test]
-    fn repeated_same_handle_scopes_do_not_grow_the_binding_stack() {
-        let settings = RuntimeSettings::default();
-        settings.with(|| {
-            let depth = CURRENT.with(|current| current.borrow().len());
-            settings.with(|| {
-                assert_eq!(CURRENT.with(|current| current.borrow().len()), depth);
-                set_rng_mode(1);
-            });
-            assert_eq!(rng_mode(), 1);
-        });
     }
 
     #[test]

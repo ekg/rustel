@@ -13,9 +13,11 @@ One small binary. No browser. No server.
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-c45ec8)](LICENSE)
 [![Platforms: Linux, macOS, Windows](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-6eb8c2)](rustelup/README.md)
 [![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-d8dde6)](docs/building.md)
-[![Donate: Ethereum](https://img.shields.io/badge/donate-Ethereum-8a92b2?logo=ethereum&logoColor=white)](#support-rustel)
+[![Discord](https://img.shields.io/badge/discord-TZFM-5865F2?logo=discord&logoColor=white)](https://discord.gg/C8kAUU48gR)
+[![Donate](https://img.shields.io/badge/donate-ETH%20%C2%B7%20SOL%20%C2%B7%20BTC-8a92b2)](#support-rustel)
 
 [Website](https://rustel.cc) ·
+[Discord](https://discord.gg/C8kAUU48gR) ·
 [Install](rustelup/README.md) ·
 [Studio guide](docs/studio.md) ·
 [CLI guide](docs/cli.md) ·
@@ -40,7 +42,7 @@ devices, add live visuals, and export audio. No browser is required.
 | **Strudel patterns** | Patterns, samples, synths, and effects from the Strudel language. See [compatibility](docs/compatibility.md) for the exceptions. |
 | **Studio** | A terminal editor with live update, visuals, a mixer, and a key reference. A bad update leaves the last good score playing. |
 | **Auto evaluate** | Apply valid edits after a typing pause while the set plays. Off by default. See [auto evaluate](docs/studio.md#auto-evaluate). |
-| **Your editor** | Run `rustel play song.strudel --watch` and edit in any editor. Audio keeps running across saves. |
+| **Your editor** | Run `rustel play song.strudel --watch` in any editor, with built-in `rustel lsp --stdio` (used by the [VS Code extension](https://github.com/tzfm/rustel-vscode)), `rustel doc --all --json`, and live `--ui-events` telemetry and controls. See [integrations](docs/integrations.md). |
 | **Session tapes** | Studio logs each installed update with its time. See [sessions](docs/sessions.md). |
 | **Hardware** | Speakers, audio input, MIDI, OSC, and serial. MIDI clock can follow or lead. See [hardware](docs/hardware.md). |
 | **Ableton Link** | Sync tempo with Ableton Live and other Link apps. Link also shares play and stop states. See [Link setup](docs/hardware.md#link). |
@@ -201,7 +203,7 @@ against the same goldens. Add that run when you change the DSP kernels.
 - [Studio guide](docs/studio.md) · [Installation and updates](rustelup/README.md)
 - [VST3 plugins](docs/plugins.md) · [Csound](docs/csound.md) · [Hardware](docs/hardware.md)
 - [Strudel compatibility](docs/compatibility.md) · [Engine overview](docs/overview.md)
-- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+- [Discord](https://discord.gg/C8kAUU48gR) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## Support Rustel
 
@@ -209,12 +211,17 @@ If Rustel is part of your music-making, consider a donation to support its
 development. Any amount is appreciated.
 
 **Ethereum and EVM chains**
-
 ```text
 0x6900e16f4322130c54Ced2D80c12D396aA6d190f
 ```
-
-[View on Etherscan](https://etherscan.io/address/0x6900e16f4322130c54Ced2D80c12D396aA6d190f)
+**Solana**
+```text
+G4CDtCk27aR1inbFreVKX6JGiAd1sS2RJG4fAatyWyva
+```
+**Bitcoin**
+```text
+bc1q37fzxnvrf9s9vlynq9hfmk5tn48qurhs8k78ws
+```
 
 ## License and credit
 

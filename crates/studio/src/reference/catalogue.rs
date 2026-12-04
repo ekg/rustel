@@ -53,11 +53,19 @@ impl From<&rustel_core::reference::ReferenceEntry> for Entry {
 }
 
 impl Entry {
+    /// Whether this entry names a vocabulary word or non-callable value
+    /// (sound, scale, chord, or global value) rather than a callable function.
+    fn is_vocabulary(&self) -> bool {
+        self.tags
+            .iter()
+            .any(|tag| matches!(tag.as_str(), "sound" | "value" | "scale" | "chord"))
+    }
+
     /// Whether insertion should add call parentheses. Non-callable globals,
-    /// sound names and snippets do not receive them.
+    /// sound/scale/chord names and snippets do not receive them.
     pub fn inserts_as_call(&self) -> bool {
         self.snippet.is_none()
-            && !self.tags.iter().any(|tag| tag == "sound" || tag == "value")
+            && !self.is_vocabulary()
             && (self.tags.iter().any(|tag| tag == "kabelsalat")
                 || self.is_hydra()
                 || !rustel_runtime::lint::global_values().contains(self.name.as_str()))
@@ -72,8 +80,9 @@ impl Entry {
 
     /// The signature line: `lpf(frequency)` plus its other names.
     pub fn signature(&self) -> String {
-        // A snippet is lines, not a call: its name is its heading.
-        if self.snippet.is_some() || self.tags.iter().any(|tag| tag == "value") {
+        // Snippets and vocabulary words (sounds, scales, chords, values) are
+        // not calls: their name is their heading.
+        if self.snippet.is_some() || self.is_vocabulary() {
             return self.name.clone();
         }
         let params = self
@@ -497,6 +506,18 @@ impl Reference {
         self.entries.get(index)
     }
 
+    /// All entries in installation order without copying.
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Whether the entry at `index` belongs to the KabelSalat graph namespace.
+    pub fn is_kabel_entry(&self, index: usize) -> bool {
+        self.entries
+            .get(index)
+            .is_some_and(|entry| self.by_kabel_name.get(&entry.name) == Some(&index))
+    }
+
     /// The entry a word names, by name or synonym. Exact first, then
     /// case-insensitive, so `LPF` still finds `lpf`. Inline painters keep
     /// their underscore, which determines where the visualization appears.
@@ -589,7 +610,9 @@ impl Reference {
 
     /// Entries matching a query, best first: the exact name, then names
     /// that start with it, then names and synonyms that contain it, then
-    /// summaries that mention it. An empty query lists ordinary entries,
+    /// summaries that mention it. The extended matches come after all of
+    /// these: entries whose text holds every typed
+    /// word, see [`ExtendedQuery`]. An empty query lists ordinary entries,
     /// hidden-from-completion entries last. Graph bypasses require an
     /// underscore query or `tag:bypass`. A [`Category`] the settings
     /// hide stays out unless a `tag:` word names the category.
@@ -618,8 +641,16 @@ impl Reference {
     /// Complete within one namespace. An explicit tag still browses every
     /// matching entry, including entries hidden in settings.
     pub fn search_in(&self, query: &str, snippets_last: bool, scope: ReferenceScope) -> Vec<usize> {
+        self.rank_in(query, snippets_last, scope).results
+    }
+
+    /// The same search, with the extended matches after the basic ones.
+    /// Every scope reads them: the reference opens in the caret's scope,
+    /// and a reader searching there asks the same question as anywhere.
+    pub fn rank_in(&self, query: &str, snippets_last: bool, scope: ReferenceScope) -> Ranked {
         let filter = TagFilter::parse(query);
         let query = filter.rest;
+        let extended = ExtendedQuery::parse(query);
         let mut ranked = self
             .entries
             .iter()
@@ -688,8 +719,12 @@ impl Reference {
                         .cloned()
                         .collect()
                 };
-                let score =
-                    super::super::fuzzy::score(query, &entry.name, &aliases, &entry.summary)?;
+                let basic =
+                    super::super::fuzzy::score(query, &entry.name, &aliases, &entry.summary);
+                let (tier, score) = match basic {
+                    Some(score) => (Tier::Basic, score),
+                    None => (Tier::Extended, extended.as_ref()?.score(entry)?),
+                };
                 // Deprioritize these entries when browsing without a query.
                 let score = if query.is_empty() && entry.no_autocomplete {
                     score - 30
@@ -716,23 +751,30 @@ impl Reference {
                 } else {
                     score
                 };
-                Some((score, index))
+                Some((tier, score, index))
             })
             .collect::<Vec<_>>();
         ranked.sort_by(|left, right| {
-            right.0.cmp(&left.0).then_with(|| {
-                // Break case-insensitive score ties with an exact name match:
-                // `s` selects the sound control; `S` selects the unsupported call.
-                let exact = |index: usize| self.entries[index].name == query;
-                exact(right.1).cmp(&exact(left.1)).then_with(|| {
-                    self.entries[left.1]
-                        .name
-                        .to_lowercase()
-                        .cmp(&self.entries[right.1].name.to_lowercase())
+            left.0
+                .cmp(&right.0)
+                .then(right.1.cmp(&left.1))
+                .then_with(|| {
+                    // Break case-insensitive score ties with an exact name match:
+                    // `s` selects the sound control; `S` selects the unsupported call.
+                    let exact = |index: usize| self.entries[index].name == query;
+                    exact(right.2).cmp(&exact(left.2)).then_with(|| {
+                        self.entries[left.2]
+                            .name
+                            .to_lowercase()
+                            .cmp(&self.entries[right.2].name.to_lowercase())
+                    })
                 })
-            })
         });
-        ranked.into_iter().map(|(_, index)| index).collect()
+        let extended_from = ranked.partition_point(|(tier, ..)| *tier == Tier::Basic);
+        Ranked {
+            results: ranked.into_iter().map(|(.., index)| index).collect(),
+            extended_from,
+        }
     }
 }
 

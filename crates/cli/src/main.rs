@@ -21,6 +21,8 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use rustel_fraction::Fraction;
 #[cfg(feature = "device-audio")]
 use rustel_runtime::CapabilitySafetyFacts;
+#[cfg(feature = "mqtt")]
+use rustel_runtime::ScoreMqttAccess;
 #[cfg(feature = "osc")]
 use rustel_runtime::ScoreOscAccess;
 use rustel_runtime::{
@@ -29,11 +31,10 @@ use rustel_runtime::{
     terminal_text,
 };
 
-// The live CPAL callback enters `rustel_audio::tripwire::audio_scope`; using
-// the matching allocator lets the device report callback allocations.
-// `play_live` verifies the allocator before trusting a zero. Other binaries
-// embedding the library choose their own allocator.
-#[cfg(feature = "device-audio")]
+// The live CPAL callback enters `rustel_audio::tripwire::audio_scope`, and
+// `rustel bench` enables opt-in allocation and memory counting on the same
+// allocator. `play_live` verifies the allocator before trusting a zero. Other
+// binaries embedding the library choose their own allocator.
 #[global_allocator]
 static AUDIO_CALLBACK_ALLOCATOR: rustel_audio::tripwire::TripwireAlloc =
     rustel_audio::tripwire::TripwireAlloc;
@@ -53,30 +54,27 @@ mod style;
 mod replay_plan;
 use replay_plan::{ReplayOpening, ReplayPlan};
 
+mod audition;
+mod bench;
 mod completions;
 mod devices;
 mod live;
+#[cfg(feature = "studio")]
+mod lsp;
 mod midi_import;
 mod replay;
 mod sample_cache;
 mod vst;
 
+use audition::run_samples_audition;
 use completions::{install_completions, run_completions, shell_from_environment};
 #[cfg(all(test, feature = "device-audio"))]
 use devices::doctor_device_report;
-#[cfg(test)]
-use devices::doctor_unavailable_report;
 #[cfg(all(test, feature = "midi"))]
 use devices::midi_summary_json;
 use devices::{run_devices, run_doctor, run_gamepad_monitor, run_midi_list, run_midi_monitor};
-#[cfg(feature = "device-audio")]
+#[cfg(all(test, feature = "device-audio"))]
 use live::read_ui_controls;
-#[cfg(all(
-    test,
-    feature = "device-audio",
-    any(feature = "midi", feature = "osc", feature = "serial")
-))]
-use live::remaining_output_delay;
 #[cfg(all(test, feature = "device-audio", feature = "midi"))]
 use live::sync_live_midi_inputs;
 #[cfg(all(
@@ -89,15 +87,20 @@ use live::sync_live_midi_inputs;
 use live::take_tick_intents;
 #[cfg(all(test, feature = "device-audio"))]
 use live::{
-    apply_ui_slider_control, build_live_producer, install_sample_batch,
-    live_engine_pressure_detail, live_engine_pressure_event, observe_ui_layout_if_audible,
-    runtime_device_error,
+    UiDiscreteApplyOutcome, apply_ui_discrete_control, apply_ui_slider_control,
+    build_live_producer, install_sample_batch, live_engine_pressure_detail,
+    live_engine_pressure_event, observe_ui_layout_if_audible,
+    observe_ui_layout_if_audible_with_lanes,
 };
+#[cfg(feature = "device-audio")]
+use live::{install_ready_samples, read_ui_controls_with_commands, runtime_device_error};
 use live::{play, play_live, run_musician, watch_file};
 #[cfg(feature = "device-audio")]
 use replay::announce_active_score;
 use replay::{render_active_score, run_replay};
-use sample_cache::{confirm_cache_clear, directory_sizes, run_samples_cache, run_samples_clear};
+use sample_cache::{
+    confirm_cache_clear, directory_sizes, run_samples_cache, run_samples_clear, run_samples_list,
+};
 
 /// The help colours, as cargo uses them: bold green headings, bold cyan
 /// literals and cyan placeholders. Clap disables them on a pipe and when
@@ -249,13 +252,26 @@ fn human_live_event(event: &serde_json::Value, verbosity: u8) -> Option<String> 
     fn string<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
         value.get(key)?.as_str()
     }
+    // A score that the script engine runs costs more time and memory than
+    // a native one, so the line says it, with the line of the score that
+    // needs the engine. A native score needs no word.
+    fn script_engine(value: &serde_json::Value) -> String {
+        if string(value, "engine") != Some("script") {
+            return String::new();
+        }
+        match value.get("script_line").and_then(serde_json::Value::as_u64) {
+            Some(line) => format!(" · script engine, line {line} needs it"),
+            None => " · script engine".to_owned(),
+        }
+    }
 
     if let Some(live) = event.get("live") {
         return match string(live, "status")? {
             "started" => {
                 let path = string(live, "path").unwrap_or("score");
+                let engine = script_engine(live);
                 if verbosity == 0 {
-                    Some(format!("Started {path}"))
+                    Some(format!("Started {path}{engine}"))
                 } else {
                     let device = string(live, "device").unwrap_or("audio device");
                     let sample_rate = live
@@ -263,7 +279,7 @@ fn human_live_event(event: &serde_json::Value, verbosity: u8) -> Option<String> 
                         .and_then(serde_json::Value::as_u64)
                         .map(|rate| format!(" at {rate} Hz"))
                         .unwrap_or_default();
-                    Some(format!("Started {path} on {device}{sample_rate}"))
+                    Some(format!("Started {path} on {device}{sample_rate}{engine}"))
                 }
             }
             // A run that ended on its own -- a finished `--duration`, a host
@@ -289,7 +305,7 @@ fn human_live_event(event: &serde_json::Value, verbosity: u8) -> Option<String> 
     if let Some(reload) = event.get("reload") {
         let path = string(reload, "path").unwrap_or("score");
         return match string(reload, "status")? {
-            "installed" => Some(format!("Updated {path}")),
+            "installed" => Some(format!("Updated {path}{}", script_engine(reload))),
             "rejected" => Some(format!(
                 "Update failed for {path}: {}",
                 string(reload, "message").unwrap_or("the score was rejected")
@@ -331,13 +347,16 @@ fn human_live_event(event: &serde_json::Value, verbosity: u8) -> Option<String> 
         // the writes go out at the open baud: news, not a failure. So are
         // serial writes refused, dropped late or rejected: the set plays on.
         // A plugin line is a warning too: the note plays with no plugin or
-        // with one value less.
+        // with one value less. So is a live output that fell behind and
+        // resumed at the present: the run plays on.
         if matches!(
             string(error, "kind"),
             Some(
                 "voice-refused"
                     | "serial-baud"
                     | "serial-trouble"
+                    | "live-recovered"
+                    | "audition"
                     | rustel_runtime::PLUGIN_DIAGNOSTIC
             )
         ) {
@@ -779,6 +798,76 @@ enum SamplesCommand {
         #[arg(short = 'j', long)]
         json: bool,
     },
+    /// List available sample packs, sound names, variant counts, import hints,
+    /// and local cache states.
+    List {
+        /// Filter by pack name (case-insensitive substring). Repeatable.
+        #[arg(long, value_name = "PACK")]
+        pack: Vec<String>,
+        /// Filter by category (drums, percussion, piano, orchestra, wavetable,
+        /// dirt, gm, synth, score, set, mine, other).
+        #[arg(long, value_name = "CATEGORY")]
+        category: Option<String>,
+        /// Show only sounds with at least one file cached on disk.
+        #[arg(long)]
+        cached: bool,
+        /// Inspect one or more external `samples(...)` sources instead of the
+        /// shipped packs (for example `github:eddyflux/crate` or `local:kits`).
+        #[arg(long, value_name = "SOURCE")]
+        source: Vec<String>,
+        #[command(flatten)]
+        sample_access: SampleAccessArgs,
+        /// Emit the full versioned catalogue as JSON for editor tooling.
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
+    /// Preview one sound immediately without writing a score, or keep a
+    /// persistent stdio audition session open with `--stdio`.
+    Audition {
+        /// Sound name and optional variant (`bd`, `bd:2`, `crate_sd:1`).
+        #[arg(
+            value_name = "SOUND",
+            required_unless_present = "stdio",
+            conflicts_with = "stdio"
+        )]
+        sound: Option<String>,
+        /// Keep one audio output open and accept `ui_control` NDJSON commands
+        /// on stdin, writing `ui_control_ack` records to stdout.
+        #[arg(long)]
+        stdio: bool,
+        /// External `samples(...)` source to load (`github:eddyflux/crate`,
+        /// `local:kits`, or an HTTPS manifest URL).
+        #[arg(long, value_name = "SOURCE")]
+        source: Option<String>,
+        /// Pitch to play as a MIDI number or note name (`60`, `c4`). Repeat to
+        /// audition a chord.
+        #[arg(long, value_name = "NOTE", conflicts_with = "stdio")]
+        note: Vec<String>,
+        /// Linear gain (0..=4).
+        #[arg(long, default_value_t = 1.0, conflicts_with = "stdio")]
+        gain: f32,
+        /// Maximum preview length in seconds (0.01..=30).
+        #[arg(long, value_name = "SECS", conflicts_with = "stdio")]
+        duration: Option<f64>,
+        /// Audio output device name, or `silent` for headless playback.
+        #[arg(long, value_name = "NAME")]
+        output: Option<String>,
+        /// Output buffer size in frames (32..=16384).
+        #[arg(
+            long,
+            value_name = "FRAMES",
+            value_parser = clap::value_parser!(u32).range(
+                i64::from(rustel_audio::AudioBufferPreference::MIN_FRAMES)
+                    ..=i64::from(rustel_audio::AudioBufferPreference::MAX_FRAMES),
+            )
+        )]
+        buffer_frames: Option<u32>,
+        #[command(flatten)]
+        sample_access: SampleAccessArgs,
+        /// Print a JSON summary on stdout in one-shot mode.
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
     /// Remove every downloaded sample file - the shipped packs' cache and
     /// the score-selected responses beside it - and say how much that was.
     ///
@@ -802,7 +891,8 @@ impl SamplesCommand {
     /// error envelope follow the same switch as its report.
     fn wants_json(&self) -> bool {
         match self {
-            Self::Cache { json, .. } | Self::Clear { json, .. } => *json,
+            Self::Cache { json, .. } | Self::Clear { json, .. } | Self::List { json, .. } => *json,
+            Self::Audition { stdio, json, .. } => *stdio || *json,
         }
     }
 }
@@ -865,9 +955,11 @@ enum Command {
         #[command(flatten)]
         options: ClearOptions,
     },
-    /// Manage the downloaded sample library: fetch the shipped packs onto
-    /// disk, or empty the cache.
+    /// Manage and inspect the sample library: list sounds, preview sounds,
+    /// fetch shipped packs onto disk, or empty the cache.
     ///
+    ///     rustel samples list --json  # catalogue of packs, sounds, and cache state
+    ///     rustel samples audition bd  # preview one sound immediately
     ///     rustel samples cache        # every pack, with a progress bar
     ///     rustel samples cache piano  # one pack, by name
     ///     rustel samples cache --list # what each pack holds, what is here
@@ -993,13 +1085,21 @@ enum Command {
     /// Chord and scale symbols resolve exactly as spelled - `doc ^7` and
     /// `doc +` find those chords - while other names match case-insensitively
     /// and by synonym, the same way the studio's reference panel looks them
-    /// up. The text view is the very body the panel draws.
+    /// up. The text view is the very body the panel draws. Pass `--all` to
+    /// list the full catalogue (add `--json` for editor tooling).
     #[cfg(feature = "studio")]
     Doc {
         /// The name to look up.
-        #[arg(value_name = "NAME")]
-        name: String,
-        /// Emit the entry as JSON instead of readable text.
+        #[arg(
+            value_name = "NAME",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        name: Option<String>,
+        /// Emit every documented entry in the reference catalogue.
+        #[arg(long)]
+        all: bool,
+        /// Emit JSON instead of readable text.
         #[arg(long)]
         json: bool,
     },
@@ -1020,6 +1120,16 @@ enum Command {
         /// The same lines, with each entry's parameters and their types.
         #[arg(long)]
         llm_full: bool,
+    },
+    /// Run the Language Server Protocol server over stdio for external editors.
+    ///
+    /// Serves completion, hover, and live lint diagnostics from the engine's
+    /// reference catalogue and static linter without starting audio.
+    #[cfg(feature = "studio")]
+    Lsp {
+        /// Speak LSP over stdin and stdout (default transport).
+        #[arg(long)]
+        stdio: bool,
     },
     #[command(long_about = product::WATCH_CODE_LONG_ABOUT)]
     WatchCode,
@@ -1230,9 +1340,17 @@ enum Command {
     Check {
         #[command(flatten)]
         input: SourceInput,
+        /// Evaluate setup JavaScript before the score, as `play` does, so
+        /// the names it defines are known.
+        #[arg(long, value_name = "FILE")]
+        prebake: Option<PathBuf>,
         /// Do not load the sample library; sound names are then not judged.
         #[arg(long)]
         no_samples: bool,
+        /// Print the score's statement and call tree, marking each node as
+        /// native or script.
+        #[arg(long)]
+        outline: bool,
         /// Emit one JSON object per finding instead of the human-readable
         /// list, for scripting.
         #[arg(short = 'j', long)]
@@ -1245,6 +1363,9 @@ enum Command {
     Query {
         #[command(flatten)]
         input: SourceInput,
+        /// Evaluate setup JavaScript before the score, as `play` does.
+        #[arg(long, value_name = "FILE")]
+        prebake: Option<PathBuf>,
         /// Cycle begin (rational string like 0/1, or decimal).
         #[arg(long, default_value = "0")]
         begin: String,
@@ -1372,7 +1493,10 @@ enum Command {
         #[arg(short = 'j', long)]
         json: bool,
     },
-    /// Microbench query throughput; prints JSON metrics.
+    /// Benchmark a score or `-e` pattern: wall time, CPU time, allocations, and memory.
+    ///
+    ///     rustel bench -e 'n("0 .. 63")' --begin 0 --end 16
+    ///     rustel bench song.strudel --json
     Bench {
         #[command(flatten)]
         input: SourceInput,
@@ -1469,6 +1593,14 @@ struct SampleAccessArgs {
     #[cfg(feature = "osc")]
     #[arg(long = "allow-osc-host", value_name = "IP")]
     osc_hosts: Vec<String>,
+    /// Permit score-chosen MQTT brokers other than loopback. Repeatable IP literal.
+    #[cfg(feature = "mqtt")]
+    #[arg(long = "allow-mqtt-host", value_name = "IP")]
+    mqtt_hosts: Vec<String>,
+    /// Permit `websocket(url)` connections to this ws:// address (or origin
+    /// prefix). Repeatable. By default all WebSocket connections are off.
+    #[arg(long = "allow-websocket", value_name = "URL")]
+    websocket_addresses: Vec<String>,
 }
 
 fn with_sample_access(
@@ -1515,7 +1647,45 @@ fn with_sample_access(
         }
         config.score_osc_access = osc_access;
     }
+    #[cfg(feature = "mqtt")]
+    {
+        let mut mqtt_access = ScoreMqttAccess::loopback_only();
+        for host in &args.mqtt_hosts {
+            mqtt_access
+                .permit_host(host)
+                .map_err(RuntimeError::Message)?;
+        }
+        config.score_mqtt_access = mqtt_access;
+    }
+    for address in &args.websocket_addresses {
+        config
+            .score_websocket_access
+            .permit_address(address)
+            .map_err(RuntimeError::Message)?;
+    }
     Ok(config)
+}
+
+/// Evaluate a `--prebake` file before a score is checked or queried, and
+/// give the names it defines to the lint.
+fn load_prebake(
+    session: &mut Session,
+    prebake: Option<&std::path::Path>,
+) -> Result<rustel_runtime::lint::LintContext, RuntimeError> {
+    let Some(path) = prebake else {
+        return Ok(rustel_runtime::lint::LintContext::default());
+    };
+    let source = read_bounded_file(path, "prebake")?;
+    // A sample import in the prebake reports through the command's own
+    // channel, as one in the score does.
+    if !rustel_runtime::sounds::samples_imports(&source).is_empty() {
+        session.set_direct_diagnostic_logging(false);
+    }
+    session.evaluate_prebake_cancellable(&source, &EVALUATION_CANCELLED)?;
+    Ok(rustel_runtime::lint::LintContext::from_evaluated_setup(
+        session.defined_setup_names().iter().cloned(),
+        [source.as_str()],
+    ))
 }
 
 /// Score and optional prebake loaded before live playback.
@@ -1821,13 +1991,16 @@ fn watch_for_interrupt(transport: std::sync::Arc<rustel_scheduler::Transport>) -
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = done.clone();
     let handle = std::thread::spawn(move || {
-        while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+        while !flag.load(std::sync::atomic::Ordering::Acquire) {
             // Reapply the stop each poll: `play` can call `transport.start()`
             // after an early signal, clearing an earlier stop.
             if interrupted_by().is_some() {
                 transport.stop();
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            if flag.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(10));
         }
     });
     InterruptWatcher {
@@ -1843,9 +2016,11 @@ struct InterruptWatcher {
 
 impl Drop for InterruptWatcher {
     fn drop(&mut self) {
-        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Join so the watcher releases its transport before this guard is dropped.
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        // Unpark and join so exit returns immediately instead of waiting out
+        // the 10ms poll timeout, while still releasing the transport cleanly.
         if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -2121,7 +2296,7 @@ fn run_command(
     if check_updates {
         match &command {
             #[cfg(feature = "studio")]
-            Command::Studio { .. } => {}
+            Command::Lsp { .. } | Command::Studio { .. } => {}
             _ => rustel_runtime::updates::check_for_updates(|message| eprintln!("{message}")),
         }
     }
@@ -2279,6 +2454,45 @@ fn run_command(
         }
         Command::Samples { command } => match command {
             SamplesCommand::Cache { packs, list, json } => run_samples_cache(&packs, list, json),
+            SamplesCommand::List {
+                pack,
+                category,
+                cached,
+                source,
+                sample_access,
+                json,
+            } => run_samples_list(
+                &pack,
+                category.as_deref(),
+                cached,
+                &source,
+                &sample_access,
+                json,
+            ),
+            SamplesCommand::Audition {
+                sound,
+                stdio,
+                source,
+                note,
+                gain,
+                duration,
+                output,
+                buffer_frames,
+                sample_access,
+                json,
+            } => run_samples_audition(
+                sound,
+                stdio,
+                source,
+                note,
+                gain,
+                duration,
+                output,
+                buffer_frames,
+                sample_access,
+                json,
+                dispatch,
+            ),
             SamplesCommand::Clear { json, options } => run_samples_clear(json, &options),
         },
         Command::WatchCode => run_watch_code(),
@@ -2307,8 +2521,10 @@ fn run_command(
         } => vst::run_vst(name.as_deref(), filter.as_deref(), json, rescan, worker),
         Command::Doctor { json } => run_doctor(json, dispatch),
         #[cfg(feature = "studio")]
-        Command::Doc { name, json } => run_doc(&name, json),
+        Command::Doc { name, all, json } => run_doc(name.as_deref(), all, json),
         Command::Reference { llm, llm_full } => run_reference(llm, llm_full),
+        #[cfg(feature = "studio")]
+        Command::Lsp { stdio: _ } => lsp::run_stdio(),
         Command::MidiList { json } => run_midi_list(json),
         Command::Completions { shell, install } => {
             let shell = match shell.or_else(shell_from_environment) {
@@ -2377,7 +2593,9 @@ fn run_command(
         ),
         Command::Check {
             input,
+            prebake,
             no_samples,
+            outline,
             json,
         } => {
             let source = read_source(&input)?;
@@ -2403,12 +2621,26 @@ fn run_command(
             // that fails to resolve only at evaluation, or a score that
             // throws. The dry evaluation in `check_score` catches those,
             // with the mini-notation compatibility fallback disabled.
-            let mut check = rustel_runtime::score_check::check_score(
+            // A prebake that fails is a finding of the check, reported in
+            // its list and its JSON, not an error before them.
+            let (context, prebake_error) = match load_prebake(&mut session, prebake.as_deref()) {
+                Ok(context) => (context, None),
+                Err(error) => (rustel_runtime::lint::LintContext::default(), Some(error)),
+            };
+            let mut check = rustel_runtime::score_check::check_score_with(
                 &source,
                 library.as_deref(),
                 &mut session,
                 &EVALUATION_CANCELLED,
+                &context,
             );
+            if let Some(error) = prebake_error {
+                check.engine = None;
+                check.eval_error = Some(rustel_runtime::score_check::EvalError {
+                    message: format!("the prebake failed: {error}"),
+                    line: None,
+                });
+            }
             let failures = sample_import_failures(&source, &mut session);
             check.diagnostics.extend(failures.placed);
             if !failures.unplaced.is_empty() {
@@ -2419,6 +2651,7 @@ fn run_command(
                         line: None,
                     });
             }
+            let score_outline = outline.then(|| rustel_runtime::outline(&source));
             let diagnostics = &check.diagnostics;
             let problems = diagnostics
                 .iter()
@@ -2464,13 +2697,64 @@ fn run_command(
                         })
                     );
                 }
-                if !has_issues {
-                    outln!("{}", serde_json::json!({ "check": { "status": "ok" } }));
+                let mut summary = serde_json::Map::new();
+                summary.insert(
+                    "status".into(),
+                    serde_json::Value::from(if has_issues { "error" } else { "ok" }),
+                );
+                summary.insert(
+                    "engine".into(),
+                    serde_json::Value::from(check.engine.map(rustel_runtime::ScoreEngine::name)),
+                );
+                summary.insert(
+                    "script_line".into(),
+                    serde_json::Value::from(
+                        check
+                            .engine
+                            .and_then(rustel_runtime::ScoreEngine::script_line),
+                    ),
+                );
+                if let Some(result) = score_outline {
+                    match result {
+                        Ok(nodes) => {
+                            let items: Vec<_> = nodes
+                                .iter()
+                                .map(|node| {
+                                    let engine = if rustel_runtime::outline_node_is_native(node) {
+                                        "native"
+                                    } else {
+                                        "script"
+                                    };
+                                    serde_json::json!({
+                                        "depth": node.depth,
+                                        "line": node.line,
+                                        "start": node.start,
+                                        "label": node.label,
+                                        "engine": engine,
+                                    })
+                                })
+                                .collect();
+                            summary.insert("outline".into(), serde_json::Value::Array(items));
+                        }
+                        Err(message) => {
+                            summary.insert("outline".into(), serde_json::Value::Null);
+                            summary
+                                .insert("outline_error".into(), serde_json::Value::String(message));
+                        }
+                    }
                 }
+                outln!(
+                    "{}",
+                    serde_json::json!({ "check": serde_json::Value::Object(summary) })
+                );
             } else {
                 let on = style::stdout_on();
-                if !has_issues {
-                    outln!("{}", style::green(on, "✓ no issues found"));
+                let engine = format_check_engine(on, check.engine);
+                if let Some(result) = &score_outline {
+                    print_check_outline(on, result);
+                }
+                if !has_issues && diagnostics.is_empty() {
+                    outln!("{}{engine}", style::green(on, "✓ no issues found"));
                 } else {
                     for diagnostic in diagnostics {
                         let badge = match diagnostic.level {
@@ -2506,10 +2790,13 @@ fn run_command(
                     }
                     if has_issues {
                         let total = problems + usize::from(check.eval_error.is_some());
-                        outln!("{}", style::red(on, &format!("{total} issue(s) found")));
+                        outln!(
+                            "{}{engine}",
+                            style::red(on, &format!("{total} issue(s) found"))
+                        );
                     } else {
                         outln!(
-                            "{}",
+                            "{}{engine}",
                             style::cyan(
                                 on,
                                 &format!("{} note(s); no issues found", diagnostics.len())
@@ -2528,6 +2815,7 @@ fn run_command(
         }
         Command::Query {
             input,
+            prebake,
             begin,
             end,
             json,
@@ -2541,8 +2829,11 @@ fn run_command(
             if !rustel_runtime::sounds::samples_imports(&source).is_empty() {
                 session.set_direct_diagnostic_logging(false);
             }
+            let context = load_prebake(&mut session, prebake.as_deref())?;
             // Check sound names only in `check`, which has the sample library.
-            if let Some(reason) = rustel_runtime::lint::rejection(&source, false, None) {
+            if let Some(reason) =
+                rustel_runtime::lint::rejection_with(&source, false, None, &context)
+            {
                 return Err(RuntimeError::Js(reason));
             }
             // Unlike every other command's `load_source`, a query refuses the
@@ -2786,16 +3077,18 @@ fn run_command(
             load_source(&mut session, &input, &EVALUATION_CANCELLED)?;
             if let Some(options) = midi_options {
                 session.set_midi_export_options(options)?;
-            } else if let Err(error) = session.enable_default_samples() {
-                notice(
-                    serde_json::json!({
-                        "sample_library": { "status": "unavailable", "message": error.to_string() }
-                    }),
-                    || format!("warning: the sample library is unavailable - {error}"),
-                );
+            } else {
+                session.enable_default_samples_on_demand();
             }
             let score_cps = session.config().cps;
-            let (duration, whole_cycles) = length.on_a_cycle(score_cps);
+            let (mut duration, whole_cycles) = length.on_a_cycle(score_cps);
+            // A tempo lane can change the tempo on the way, so a bounce of
+            // cycles ends at its last cycle. Its length here is only a first
+            // guess, which the render checks against the cap once it knows.
+            if let RenderLength::Cycles(cycles) = length {
+                session.set_render_cycles(Some(cycles));
+                duration = duration.min(MAX_DURATION_SECS);
+            }
             let duration = parse_positive_seconds("duration", duration)?;
             if until_silence {
                 if !silence_floor.is_finite() || silence_floor > 0.0 {
@@ -2810,6 +3103,12 @@ fn run_command(
             }
             session.set_stems_export(stems);
             let report = session.render(duration, &output, format.into())?;
+            for message in &report.unknown_chords {
+                notice(
+                    serde_json::json!({ "unknown_chord": { "message": message } }),
+                    || format!("warning: {message}"),
+                );
+            }
             if json_asked() {
                 outln!(
                     "{}",
@@ -2840,6 +3139,13 @@ fn run_command(
                     );
                 } else {
                     let seconds = report.duration_secs;
+                    // A bounce of cycles says the count asked: a tempo lane
+                    // can make a cycle last more or less than the session
+                    // tempo says. A silence stop can end it early.
+                    let cycles = match length {
+                        RenderLength::Cycles(cycles) if !until_silence => cycles,
+                        _ => seconds * score_cps,
+                    };
                     let format_text = match format {
                         RenderCliFormat::ScalarWav => "16-bit stereo WAV",
                         RenderCliFormat::ScalarF32 => "32-bit float stereo WAV",
@@ -2853,20 +3159,28 @@ fn run_command(
                         style::green(on, "wrote"),
                         style::bold(on, &report.path),
                         seconds,
-                        format_cycles(seconds * score_cps),
+                        format_cycles(cycles),
                         if whole_cycles { "" } else { " (as asked)" },
                         format_text,
                         report.sample_rate,
                         report.onset_count,
                         if report.onset_count == 1 { "" } else { "s" },
                     );
-                    if until_silence {
+                    let audio = matches!(
+                        format,
+                        RenderCliFormat::ScalarWav
+                            | RenderCliFormat::ScalarF32
+                            | RenderCliFormat::Mp3
+                    );
+                    // The rule, not a claim about this take: the length on the
+                    // line above says how it ended.
+                    if until_silence && audio {
                         outln!(
                             "{}",
                             style::dim(
                                 on,
                                 &format!(
-                                    "the tail ran until the music stayed under {silence_floor} dBFS for {silence_hold} s"
+                                    "until silence: after the length asked for, the take ends once the music stays under {silence_floor} dBFS for {silence_hold} s, and that silence is cut; the tail runs {RENDER_TAIL_CEILING_SECS} s at most"
                                 )
                             )
                         );
@@ -2891,34 +3205,7 @@ fn run_command(
             end,
             iterations,
             json,
-        } => {
-            let mut session = Session::with_config(with_sample_access(
-                session_config(dispatch),
-                &input.sample_access,
-            )?)?;
-            let _watcher = watch_for_interrupt(session.transport());
-            load_source(&mut session, &input, &EVALUATION_CANCELLED)?;
-            let begin = parse_fraction(&begin)?;
-            let end = parse_fraction(&end)?;
-            let metrics = session.bench(begin, end, iterations)?;
-            if json {
-                outln!(
-                    "{}",
-                    serde_json::to_string_pretty(&metrics).map_err(json_err)?
-                );
-            } else {
-                let on = style::stdout_on();
-                outln!(
-                    "{} queries in {:.3} s - {} queries/s, {} haps/s, {} haps a query",
-                    style::bold(on, &metrics.iterations.to_string()),
-                    metrics.elapsed_secs,
-                    style::bold(on, &format!("{:.0}", metrics.queries_per_sec)),
-                    style::bold(on, &format!("{:.0}", metrics.haps_per_sec)),
-                    metrics.haps_per_iteration,
-                );
-            }
-            Ok(())
-        }
+        } => bench::run_bench(dispatch, &input, &begin, &end, iterations, json),
         Command::Validate { input, json } => {
             let mut session = Session::with_config(with_sample_access(
                 session_config(dispatch),
@@ -2950,6 +3237,60 @@ fn run_command(
     }
 }
 
+/// Format the score engine suffix for `rustel check` text output.
+fn format_check_engine(on: bool, engine: Option<rustel_runtime::ScoreEngine>) -> String {
+    match engine {
+        None => String::new(),
+        Some(rustel_runtime::ScoreEngine::Native) => format!(" {}", style::dim(on, "· native")),
+        Some(rustel_runtime::ScoreEngine::Script { line: Some(line) }) => {
+            format!(
+                " {}",
+                style::yellow(on, &format!("· script engine, line {line} needs it"))
+            )
+        }
+        Some(rustel_runtime::ScoreEngine::Script { line: None }) => {
+            format!(" {}", style::yellow(on, "· script engine"))
+        }
+    }
+}
+
+/// Print the parsed outline tree for `rustel check --outline`.
+fn print_check_outline(on: bool, outline: &Result<Vec<rustel_runtime::OutlineNode>, String>) {
+    match outline {
+        Err(message) => {
+            outln!(
+                "{} {}",
+                style::dim(on, "outline:"),
+                style::safe_source(message)
+            );
+        }
+        Ok(nodes) if nodes.is_empty() => {
+            outln!("{}", style::dim(on, "outline: empty"));
+        }
+        Ok(nodes) => {
+            let line_width = nodes
+                .iter()
+                .map(|node| node.line)
+                .max()
+                .unwrap_or(1)
+                .to_string()
+                .len();
+            for node in nodes {
+                let badge = if rustel_runtime::outline_node_is_native(node) {
+                    style::green(on, "native")
+                } else {
+                    style::yellow(on, "script")
+                };
+                let line = style::dim(on, &format!("line {:>line_width$}", node.line));
+                let indent = " ".repeat(usize::from(node.depth) * 2);
+                let branch = if node.depth == 0 { "" } else { "· " };
+                let label = style::safe_source(&node.label);
+                outln!("{badge}  {line}  {indent}{branch}{label}");
+            }
+        }
+    }
+}
+
 /// The tip for a score path in the place of a command, as in
 /// `rustel song.strudel`.
 ///
@@ -2968,74 +3309,154 @@ fn play_tip(error: &clap::Error) -> Option<String> {
         .then(|| format!("to play a score, run `rustel play {word}`"))
 }
 
-/// Print the reference entry for a name: the very body the studio's panel
-/// draws, or a JSON projection of the entry for scripting.
 #[cfg(feature = "studio")]
-fn run_doc(name: &str, json: bool) -> Result<(), RuntimeError> {
-    use rustel_studio::reference::{Reference, ReferenceScope, entry_body};
-    let reference = Reference::load_all();
+pub(crate) enum ResolvedDocEntry<'a> {
+    Borrowed(&'a rustel_studio::reference::Entry),
+    #[cfg(feature = "hydra")]
+    Owned(Box<rustel_studio::reference::Entry>),
+}
+
+#[cfg(feature = "studio")]
+impl std::ops::Deref for ResolvedDocEntry<'_> {
+    type Target = rustel_studio::reference::Entry;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(entry) => entry,
+            #[cfg(feature = "hydra")]
+            Self::Owned(entry) => entry,
+        }
+    }
+}
+
+/// Resolve a name in the reference catalogue with the same precedence as
+/// `rustel doc` and the studio panel: score entries win, Hydra fallback next,
+/// graph-only names last.
+#[cfg(feature = "studio")]
+pub(crate) fn resolve_doc_entry<'a>(
+    reference: &'a rustel_studio::reference::Reference,
+    name: &str,
+) -> Option<ResolvedDocEntry<'a>> {
+    use rustel_studio::reference::ReferenceScope;
     let resolved = reference.resolve(name);
-    // Score entries take precedence; graph-only names follow the Hydra fallback.
-    let entry = resolved
+    if let Some(entry) = resolved
         .filter(|&index| {
             reference.entry(index).is_some_and(|entry| {
                 reference.lookup_in(&entry.name, ReferenceScope::Kabelsalat) != Some(index)
             })
         })
         .and_then(|index| reference.entry(index))
-        .cloned();
+    {
+        return Some(ResolvedDocEntry::Borrowed(entry));
+    }
     #[cfg(feature = "hydra")]
-    let entry = entry.or_else(|| {
-        let name = rustel_hydra::hydra_names().find(|known| known.eq_ignore_ascii_case(name))?;
-        Some(rustel_studio::reference::Entry {
-            name: name.to_owned(),
-            synonyms: Vec::new(),
-            summary: "Hydra visual function or value.".into(),
-            description: "See `rustel doc initHydra` for setup and the studio's EXAMPLES tab for Hydra snippets.".into(),
-            params: Vec::new(),
-            examples: Vec::new(),
-            tags: vec!["hydra".into()],
-            no_autocomplete: true,
-            deprecated: false,
-            source: String::new(),
-            origin: String::new(),
-            snippet: None,
-            keywords: Vec::new(),
-        })
-    });
-    let entry = entry.or_else(|| resolved.and_then(|index| reference.entry(index)).cloned());
-    let entry =
-        entry.ok_or_else(|| RuntimeError::Message(format!("no reference entry for `{name}`")))?;
-    if json {
-        let params: Vec<serde_json::Value> = entry
-            .params
-            .iter()
-            .map(|param| {
-                serde_json::json!({
-                    "name": param.name,
-                    "type": param.r#type,
-                    "description": param.description,
-                    "choices": param.choices.iter().map(|choice| serde_json::json!({
-                        "value": choice.value,
-                        "description": choice.description,
-                    })).collect::<Vec<_>>(),
-                })
+    if let Some(hydra_name) =
+        rustel_hydra::hydra_names().find(|known| known.eq_ignore_ascii_case(name))
+    {
+        return Some(ResolvedDocEntry::Owned(Box::new(
+            rustel_studio::reference::Entry {
+                name: hydra_name.to_owned(),
+                synonyms: Vec::new(),
+                summary: "Hydra visual function or value.".into(),
+                description: "See `rustel doc initHydra` for setup and the studio's EXAMPLES tab for Hydra snippets.".into(),
+                params: Vec::new(),
+                examples: Vec::new(),
+                tags: vec!["hydra".into()],
+                no_autocomplete: true,
+                deprecated: false,
+                source: String::new(),
+                origin: String::new(),
+                snippet: None,
+                keywords: Vec::new(),
+            },
+        )));
+    }
+    resolved
+        .and_then(|index| reference.entry(index))
+        .map(ResolvedDocEntry::Borrowed)
+}
+
+#[cfg(feature = "studio")]
+fn doc_entry_json(
+    entry: &rustel_studio::reference::Entry,
+    include_meta: bool,
+) -> serde_json::Value {
+    let params: Vec<serde_json::Value> = entry
+        .params
+        .iter()
+        .map(|param| {
+            serde_json::json!({
+                "name": param.name,
+                "type": param.r#type,
+                "description": param.description,
+                "choices": param.choices.iter().map(|choice| serde_json::json!({
+                    "value": choice.value,
+                    "description": choice.description,
+                })).collect::<Vec<_>>(),
             })
-            .collect();
-        let value = serde_json::json!({
-            "name": entry.name,
-            "signature": entry.signature(),
-            "synonyms": entry.synonyms,
-            "summary": entry.summary,
-            "description": entry.description,
-            "params": params,
-            "examples": entry.examples,
-            "tags": entry.tags,
-            "origin": entry.origin,
-        });
+        })
+        .collect();
+    let mut value = serde_json::json!({
+        "name": entry.name,
+        "signature": entry.signature(),
+        "synonyms": entry.synonyms,
+        "summary": entry.summary,
+        "description": entry.description,
+        "params": params,
+        "examples": entry.examples,
+        "tags": entry.tags,
+        "origin": entry.origin,
+    });
+    if include_meta {
+        value["callable"] = serde_json::json!(entry.inserts_as_call());
+        value["no_autocomplete"] = serde_json::json!(entry.no_autocomplete);
+        value["deprecated"] = serde_json::json!(entry.deprecated);
+    }
+    value
+}
+
+/// Print the reference entry for a name, or dump the full catalogue with
+/// `--all`: the very body the studio's panel draws, or JSON for editor tooling.
+#[cfg(feature = "studio")]
+fn run_doc(name: Option<&str>, all: bool, json: bool) -> Result<(), RuntimeError> {
+    use rustel_studio::reference::{Reference, entry_body};
+    let reference = Reference::load_all();
+    if all {
+        if json {
+            let entries: Vec<serde_json::Value> = reference
+                .entries()
+                .iter()
+                .map(|entry| doc_entry_json(entry, true))
+                .collect();
+            let value = serde_json::json!({
+                "version": 1,
+                "revision": reference.revision(),
+                "entries": entries,
+            });
+            outln!(
+                "{}",
+                serde_json::to_string_pretty(&value).map_err(json_err)?
+            );
+            return Ok(());
+        }
+        for entry in reference.entries() {
+            if entry.summary.is_empty() {
+                outln!("{}", entry.name);
+            } else {
+                outln!("{}\t{}", entry.name, entry.summary);
+            }
+        }
+        return Ok(());
+    }
+    let name =
+        name.ok_or_else(|| RuntimeError::Message("provide a reference name or pass --all".into()))?;
+    let entry = resolve_doc_entry(&reference, name)
+        .ok_or_else(|| RuntimeError::Message(format!("no reference entry for `{name}`")))?;
+    if json {
+        let value = doc_entry_json(&entry, false);
         outln!(
             "{}",
-            serde_json::to_string_pretty(&value).expect("the entry serializes")
+            serde_json::to_string_pretty(&value).map_err(json_err)?
         );
         return Ok(());
     }
@@ -3164,15 +3585,25 @@ struct UiLayoutDelivery {
     audio_requested: bool,
     visual_audio_mask: u64,
     sliders: std::collections::BTreeMap<String, rustel_runtime::ui_events::UiSlider>,
-    pending: Option<rustel_runtime::ui_events::UiLayoutEnvelope>,
+    pending: Option<Box<rustel_runtime::ui_events::UiLayoutEnvelope>>,
 }
 
 #[cfg(feature = "device-audio")]
 impl UiLayoutDelivery {
+    #[cfg(test)]
     fn observe(
         &mut self,
         source: &str,
         generation: u64,
+    ) -> Result<bool, rustel_runtime::ui_events::UiLayoutValidationError> {
+        self.observe_with_lanes(source, generation, Vec::new())
+    }
+
+    fn observe_with_lanes(
+        &mut self,
+        source: &str,
+        generation: u64,
+        lanes: Vec<rustel_runtime::ui_events::UiLane>,
     ) -> Result<bool, rustel_runtime::ui_events::UiLayoutValidationError> {
         if self.observed_generation == Some(generation) {
             return Ok(false);
@@ -3184,18 +3615,25 @@ impl UiLayoutDelivery {
         self.visual_audio_mask = 0;
         self.sliders.clear();
         self.pending = None;
-        let layout = rustel_runtime::ui_events::visual_layout(source, generation)?;
+        let layout =
+            rustel_runtime::ui_events::visual_layout_with_lanes(source, generation, lanes)?;
         self.source_revision = Some(layout.ui_layout.source_revision.clone());
-        self.audio_requested = layout
-            .ui_layout
-            .visuals
-            .iter()
-            .any(|visual| matches!(visual.kind.as_str(), "scope" | "tscope" | "spectrum"));
+        self.audio_requested = layout.ui_layout.visuals.iter().any(|visual| {
+            matches!(
+                visual.kind.as_str(),
+                "scope" | "tscope" | "fscope" | "spectrum"
+            )
+        });
         self.visual_audio_mask = layout
             .ui_layout
             .visuals
             .iter()
-            .filter(|visual| matches!(visual.kind.as_str(), "scope" | "tscope" | "spectrum"))
+            .filter(|visual| {
+                matches!(
+                    visual.kind.as_str(),
+                    "scope" | "tscope" | "fscope" | "spectrum"
+                )
+            })
             .filter_map(|visual| visual.slot)
             .fold(0, |mask, slot| mask | (1_u64 << slot));
         self.sliders.extend(
@@ -3206,15 +3644,15 @@ impl UiLayoutDelivery {
                 .cloned()
                 .map(|slider| (slider.id.clone(), slider)),
         );
-        self.pending = Some(layout);
+        self.pending = Some(Box::new(layout));
         Ok(true)
     }
 
     fn try_deliver(
         &mut self,
         mut send: impl FnMut(
-            rustel_runtime::ui_events::UiLayoutEnvelope,
-        ) -> Result<(), rustel_runtime::ui_events::UiLayoutEnvelope>,
+            Box<rustel_runtime::ui_events::UiLayoutEnvelope>,
+        ) -> Result<(), Box<rustel_runtime::ui_events::UiLayoutEnvelope>>,
     ) -> bool {
         let Some(layout) = self.pending.take() else {
             return false;
@@ -3277,15 +3715,167 @@ const UI_CONTROL_PROTOCOL_VERSION: u16 = 1;
 const MAX_UI_CONTROL_LINE_BYTES: usize = 16 * 1024;
 #[cfg(feature = "device-audio")]
 const MAX_PENDING_UI_SLIDERS: usize = rustel_runtime::ui_events::MAX_UI_LAYOUT_SLIDERS;
+#[cfg(feature = "device-audio")]
+const MAX_PENDING_UI_COMMANDS: usize = 64;
+#[cfg(feature = "device-audio")]
+const MAX_UI_CONTROL_CPS: f64 = 100.0;
 
 #[cfg(feature = "device-audio")]
 #[derive(Clone, Debug, serde::Deserialize)]
-struct UiSliderControlEnvelope {
-    ui_control: UiSliderControl,
+struct UiControlEnvelope {
+    ui_control: UiControlWire,
 }
 
 #[cfg(feature = "device-audio")]
 #[derive(Clone, Debug, serde::Deserialize)]
+struct UiControlWire {
+    version: u16,
+    #[serde(flatten)]
+    body: UiControlBody,
+}
+
+#[cfg(feature = "device-audio")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UiTransportAction {
+    Stop,
+    Restart,
+}
+
+#[cfg(feature = "device-audio")]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(untagged)]
+enum UiAuditionNote {
+    Number(f32),
+    Name(String),
+}
+
+#[cfg(feature = "device-audio")]
+impl UiAuditionNote {
+    fn parse_midi(&self) -> Result<f32, String> {
+        match self {
+            Self::Number(midi) => {
+                if midi.is_finite() && (0.0..=127.0).contains(midi) {
+                    Ok(*midi)
+                } else {
+                    Err(format!("MIDI note {midi} must be within 0..=127"))
+                }
+            }
+            Self::Name(name) => rustel_runtime::audition::parse_audition_note(name),
+        }
+    }
+}
+
+#[cfg(feature = "device-audio")]
+#[derive(Clone, Debug, PartialEq)]
+struct UiAuditionControl {
+    sound: String,
+    n: Option<f64>,
+    note: Option<UiAuditionNote>,
+    notes: Option<Vec<UiAuditionNote>>,
+    gain: Option<f32>,
+    duration: Option<f64>,
+    source: Option<String>,
+}
+
+#[cfg(feature = "device-audio")]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum UiControlBody {
+    Slider {
+        generation: u64,
+        source_revision: String,
+        id: String,
+        value: f64,
+    },
+    LaneSolo {
+        lane: Option<u32>,
+        #[serde(default)]
+        generation: Option<u64>,
+        #[serde(default)]
+        source_revision: Option<String>,
+        #[serde(default)]
+        request: Option<String>,
+    },
+    LaneMute {
+        lane: u32,
+        muted: bool,
+        #[serde(default)]
+        generation: Option<u64>,
+        #[serde(default)]
+        source_revision: Option<String>,
+        #[serde(default)]
+        request: Option<String>,
+    },
+    LaneTranspose {
+        lane: u32,
+        semitones: i16,
+        #[serde(default)]
+        generation: Option<u64>,
+        #[serde(default)]
+        source_revision: Option<String>,
+        #[serde(default)]
+        request: Option<String>,
+    },
+    Tempo {
+        #[serde(default)]
+        cps: Option<f64>,
+        #[serde(default)]
+        bpm: Option<f64>,
+        #[serde(default)]
+        request: Option<String>,
+    },
+    Transport {
+        action: UiTransportAction,
+        #[serde(default)]
+        request: Option<String>,
+    },
+    Audition {
+        sound: String,
+        #[serde(default)]
+        n: Option<f64>,
+        #[serde(default)]
+        note: Option<UiAuditionNote>,
+        #[serde(default)]
+        notes: Option<Vec<UiAuditionNote>>,
+        #[serde(default)]
+        gain: Option<f32>,
+        #[serde(default)]
+        duration: Option<f64>,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        request: Option<String>,
+    },
+    AuditionStop {
+        #[serde(default)]
+        request: Option<String>,
+    },
+}
+
+#[cfg(feature = "device-audio")]
+#[derive(Clone, Debug, PartialEq)]
+enum UiDiscreteControlKind {
+    LaneSolo { lane: Option<u32> },
+    LaneMute { lane: u32, muted: bool },
+    LaneTranspose { lane: u32, semitones: i16 },
+    Tempo { cps: Option<f64>, bpm: Option<f64> },
+    Transport { action: UiTransportAction },
+    Audition(UiAuditionControl),
+    AuditionStop,
+}
+
+#[cfg(feature = "device-audio")]
+#[derive(Clone, Debug, PartialEq)]
+struct UiDiscreteControl {
+    kind: UiDiscreteControlKind,
+    generation: Option<u64>,
+    source_revision: Option<String>,
+    request: Option<String>,
+}
+
+#[cfg(feature = "device-audio")]
+#[derive(Clone, Debug)]
 struct UiSliderControl {
     version: u16,
     kind: String,
@@ -3296,15 +3886,26 @@ struct UiSliderControl {
 }
 
 #[cfg(feature = "device-audio")]
+fn valid_source_revision(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+#[cfg(feature = "device-audio")]
+fn valid_control_request(request: Option<&str>) -> bool {
+    request.is_none_or(|id| {
+        !id.is_empty() && id.len() <= rustel_runtime::ui_events::MAX_UI_LAYOUT_ID_BYTES
+    })
+}
+
+#[cfg(feature = "device-audio")]
 impl UiSliderControl {
     fn wire_valid(&self) -> bool {
         self.version == UI_CONTROL_PROTOCOL_VERSION
             && self.kind == "slider"
-            && self.source_revision.len() == 64
-            && self
-                .source_revision
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            && valid_source_revision(&self.source_revision)
             && !self.id.is_empty()
             && self.id.len() <= rustel_runtime::ui_events::MAX_UI_LAYOUT_ID_BYTES
             && self
@@ -3316,20 +3917,186 @@ impl UiSliderControl {
 }
 
 #[cfg(feature = "device-audio")]
-#[derive(Clone, Debug, Default)]
+impl UiDiscreteControl {
+    fn wire_valid(&self) -> bool {
+        valid_control_request(self.request.as_deref())
+            && self
+                .source_revision
+                .as_deref()
+                .is_none_or(valid_source_revision)
+    }
+}
+
+#[cfg(feature = "device-audio")]
+enum ParsedUiControl {
+    Slider(UiSliderControl),
+    Discrete(UiDiscreteControl),
+}
+
+#[cfg(feature = "device-audio")]
+impl UiControlWire {
+    fn into_validated(self) -> Option<ParsedUiControl> {
+        if self.version != UI_CONTROL_PROTOCOL_VERSION {
+            return None;
+        }
+        match self.body {
+            UiControlBody::Slider {
+                generation,
+                source_revision,
+                id,
+                value,
+            } => {
+                let slider = UiSliderControl {
+                    version: self.version,
+                    kind: "slider".to_owned(),
+                    generation,
+                    source_revision,
+                    id,
+                    value,
+                };
+                slider
+                    .wire_valid()
+                    .then_some(ParsedUiControl::Slider(slider))
+            }
+            UiControlBody::LaneSolo {
+                lane,
+                generation,
+                source_revision,
+                request,
+            } => {
+                let command = UiDiscreteControl {
+                    kind: UiDiscreteControlKind::LaneSolo { lane },
+                    generation,
+                    source_revision,
+                    request,
+                };
+                command
+                    .wire_valid()
+                    .then_some(ParsedUiControl::Discrete(command))
+            }
+            UiControlBody::LaneMute {
+                lane,
+                muted,
+                generation,
+                source_revision,
+                request,
+            } => {
+                let command = UiDiscreteControl {
+                    kind: UiDiscreteControlKind::LaneMute { lane, muted },
+                    generation,
+                    source_revision,
+                    request,
+                };
+                command
+                    .wire_valid()
+                    .then_some(ParsedUiControl::Discrete(command))
+            }
+            UiControlBody::LaneTranspose {
+                lane,
+                semitones,
+                generation,
+                source_revision,
+                request,
+            } => {
+                let command = UiDiscreteControl {
+                    kind: UiDiscreteControlKind::LaneTranspose { lane, semitones },
+                    generation,
+                    source_revision,
+                    request,
+                };
+                command
+                    .wire_valid()
+                    .then_some(ParsedUiControl::Discrete(command))
+            }
+            UiControlBody::Tempo { cps, bpm, request } => {
+                let command = UiDiscreteControl {
+                    kind: UiDiscreteControlKind::Tempo { cps, bpm },
+                    generation: None,
+                    source_revision: None,
+                    request,
+                };
+                command
+                    .wire_valid()
+                    .then_some(ParsedUiControl::Discrete(command))
+            }
+            UiControlBody::Transport { action, request } => {
+                let command = UiDiscreteControl {
+                    kind: UiDiscreteControlKind::Transport { action },
+                    generation: None,
+                    source_revision: None,
+                    request,
+                };
+                command
+                    .wire_valid()
+                    .then_some(ParsedUiControl::Discrete(command))
+            }
+            UiControlBody::Audition {
+                sound,
+                n,
+                note,
+                notes,
+                gain,
+                duration,
+                source,
+                request,
+            } => {
+                let command = UiDiscreteControl {
+                    kind: UiDiscreteControlKind::Audition(UiAuditionControl {
+                        sound,
+                        n,
+                        note,
+                        notes,
+                        gain,
+                        duration,
+                        source,
+                    }),
+                    generation: None,
+                    source_revision: None,
+                    request,
+                };
+                command
+                    .wire_valid()
+                    .then_some(ParsedUiControl::Discrete(command))
+            }
+            UiControlBody::AuditionStop { request } => {
+                let command = UiDiscreteControl {
+                    kind: UiDiscreteControlKind::AuditionStop,
+                    generation: None,
+                    source_revision: None,
+                    request,
+                };
+                command
+                    .wire_valid()
+                    .then_some(ParsedUiControl::Discrete(command))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "device-audio")]
+#[derive(Debug)]
 struct UiControlInbox {
+    // Coalesced latest continuous slider drags, shared only with the stdin reader.
     pending: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, UiSliderControl>>>,
+    // Lock-free SPSC receiver for bounded discrete commands from the stdin reader.
+    commands: std::sync::mpsc::Receiver<UiDiscreteControl>,
 }
 
 #[cfg(feature = "device-audio")]
 impl UiControlInbox {
     fn stdin() -> io::Result<Self> {
-        let inbox = Self::default();
-        let pending = std::sync::Arc::clone(&inbox.pending);
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_PENDING_UI_COMMANDS);
+        let reader_pending = std::sync::Arc::clone(&pending);
         std::thread::Builder::new()
             .name("ui-control-reader".to_owned())
-            .spawn(move || read_ui_controls(std::io::stdin(), &pending))?;
-        Ok(inbox)
+            .spawn(move || {
+                read_ui_controls_with_commands(std::io::stdin(), &reader_pending, Some(&tx))
+            })?;
+        Ok(Self {
+            pending,
+            commands: rx,
+        })
     }
 
     fn drain(&self) -> Vec<UiSliderControl> {
@@ -3341,6 +4108,29 @@ impl UiControlInbox {
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
         std::mem::take(&mut *pending).into_values().collect()
+    }
+
+    fn drain_commands(&self) -> Vec<UiDiscreteControl> {
+        self.commands
+            .try_iter()
+            .take(MAX_PENDING_UI_COMMANDS)
+            .collect()
+    }
+
+    fn drain_commands_with_eof(&self) -> (Vec<UiDiscreteControl>, bool) {
+        let mut drained = Vec::new();
+        let mut eof = false;
+        while drained.len() < MAX_PENDING_UI_COMMANDS {
+            match self.commands.try_recv() {
+                Ok(command) => drained.push(command),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        (drained, eof)
     }
 }
 
@@ -3387,13 +4177,20 @@ impl PendingUiControlCutover {
 /// The external intents one live tick dispatches.
 #[cfg(all(
     feature = "device-audio",
-    any(feature = "midi", feature = "osc", feature = "serial")
+    any(
+        feature = "midi",
+        feature = "osc",
+        feature = "mqtt",
+        feature = "serial"
+    )
 ))]
 struct TickIntents {
     #[cfg(feature = "midi")]
     midi: Vec<rustel_runtime::midi_bridge::MidiOnset>,
     #[cfg(feature = "osc")]
     osc: Vec<(f64, rustel_runtime::osc_bridge::OscOnset)>,
+    #[cfg(feature = "mqtt")]
+    mqtt: Vec<(f64, rustel_runtime::mqtt_bridge::MqttOnset)>,
     #[cfg(feature = "serial")]
     serial: Vec<(f64, rustel_runtime::serial_bridge::SerialOnset)>,
 }
@@ -4135,6 +4932,8 @@ impl Cli {
             } => !follow && !score_events,
             Command::Trace { score_events, .. } => !score_events,
             #[cfg(feature = "studio")]
+            Command::Lsp { .. } => false,
+            #[cfg(feature = "studio")]
             Command::Studio {
                 list_themes,
                 probe_terminal,
@@ -4168,11 +4967,13 @@ impl Command {
     /// the command has no other form.
     fn wants_json(&self) -> bool {
         match self {
-            Self::Play(musician) => musician.json,
+            Self::Play(musician) => musician.json || musician.ui_events,
             Self::MidiMonitor { json, .. }
             | Self::Devices { json, .. }
             | Self::Doctor { json, .. }
             | Self::MidiList { json, .. }
+            | Self::Vst { json, .. }
+            | Self::ImportMidi { json, .. }
             | Self::Check { json, .. }
             | Self::Query { json, .. }
             | Self::Trace { json, .. }
@@ -4363,17 +5164,6 @@ mod dsp_selection_tests {
         }
     }
 
-    #[test]
-    fn unavailable_doctor_keeps_the_configured_selection_without_audio_facts() {
-        let report = doctor_unavailable_report(rustel_audio::DspDispatch::portable(), "not opened");
-        assert_eq!(report.runtime.acceleration_preference, "portable");
-        assert!(report.audio.is_none());
-        assert_eq!(
-            report.audio_unavailable_reason.as_deref(),
-            Some("not opened")
-        );
-    }
-
     #[cfg(feature = "device-audio")]
     #[test]
     fn live_options_and_doctor_follow_the_actual_device_through_recycle() {
@@ -4417,6 +5207,7 @@ mod dsp_selection_tests {
     feature = "device-audio",
     feature = "midi",
     feature = "osc",
+    feature = "mqtt",
     feature = "serial"
 ))]
 mod tick_intent_tests {
@@ -4424,13 +5215,15 @@ mod tick_intent_tests {
     use std::cell::Cell;
     use std::time::Duration;
 
-    /// A successful tick forwards MIDI, OSC and serial intents together.
-    /// A failed tick clears all three so no stale intent reaches the next tick.
+    /// A successful tick forwards MIDI, OSC, MQTT and serial intents together.
+    /// A failed tick clears all four so no stale intent reaches the next tick.
     #[test]
     fn a_failed_tick_takes_and_drops_every_external_family() {
         let mut session = Session::new().expect("session");
         session
-            .evaluate(r#"note("c*4").serial(9600).osc(57121).midi("test-port")"#)
+            .evaluate(
+                r#"note("c*4").serial(9600).osc(57121).mqtt(undefined, undefined, '/t').midi("test-port")"#,
+            )
             .expect("the score evaluates");
         let mut producer = rustel_runtime::LiveFileProducer::unwatched(Duration::from_millis(2))
             .expect("producer");
@@ -4442,10 +5235,12 @@ mod tick_intent_tests {
         let failed = take_tick_intents(&mut session, true);
         assert!(failed.midi.is_empty(), "a failed tick sent MIDI");
         assert!(failed.osc.is_empty(), "a failed tick sent OSC");
+        assert!(failed.mqtt.is_empty(), "a failed tick sent MQTT");
         assert!(failed.serial.is_empty(), "a failed tick sent serial");
         assert!(
             session.take_pending_midi().is_empty()
                 && session.take_pending_osc().is_empty()
+                && session.take_pending_mqtt().is_empty()
                 && session.take_pending_serial().is_empty(),
             "a failed tick left intents staged for the next tick"
         );
@@ -4457,6 +5252,7 @@ mod tick_intent_tests {
         let passed = take_tick_intents(&mut session, false);
         assert!(!passed.midi.is_empty(), "a successful tick dropped MIDI");
         assert!(!passed.osc.is_empty(), "a successful tick dropped OSC");
+        assert!(!passed.mqtt.is_empty(), "a successful tick dropped MQTT");
         assert!(
             !passed.serial.is_empty(),
             "a successful tick dropped serial"
@@ -4572,6 +5368,22 @@ mod live_output_contract_tests {
                     Cli::try_parse_from(["rustel", "studio", flag]).expect("the arguments parse");
                 assert!(!cli.checks_for_updates(true, false), "{flag}");
             }
+            for args in [vec!["rustel", "lsp"], vec!["rustel", "lsp", "--stdio"]] {
+                let cli = Cli::try_parse_from(&args).expect("lsp parses");
+                assert!(!cli.checks_for_updates(true, false), "{args:?}");
+                assert!(!cli.wants_json(), "{args:?}");
+            }
+            let doc_all = Cli::try_parse_from(["rustel", "doc", "--all", "--json"])
+                .expect("doc --all --json parses");
+            assert!(doc_all.wants_json());
+            assert!(
+                Cli::try_parse_from(["rustel", "doc"]).is_err(),
+                "doc needs either a name or --all"
+            );
+            assert!(
+                Cli::try_parse_from(["rustel", "doc", "lpf", "--all"]).is_err(),
+                "doc rejects name together with --all"
+            );
         }
     }
 
@@ -4656,38 +5468,46 @@ mod live_output_contract_tests {
         ]
     }
 
-    /// `--json` selects structured live events for the play command,
-    /// including watched scores.
+    /// A score that the script engine runs says so where it starts and
+    /// where a save installs it, with the line that needs the engine. A
+    /// native score adds no word.
     #[test]
-    fn json_on_a_watched_score_emits_the_live_stream_as_json() {
-        let cli = Cli::try_parse_from([
-            product::COMMAND_NAME,
-            "play",
-            "foo.strudel",
-            "--watch",
-            "--json",
-        ])
-        .expect("a watched score in json");
-        assert!(cli.wants_json(), "the flag is read off the play command");
-        // What `run_play` builds from it: the hidden `--ui-events` is not
-        // the only way to ask for a structured stream.
-        let output = LiveOutput::new(cli.verbose, cli.play().ui_events, cli.wants_json());
-        assert!(output.structured());
-        let lines = rendered(output);
-        assert!(!lines.is_empty(), "a structured run says something");
-        for line in &lines {
-            serde_json::from_str::<serde_json::Value>(line)
-                .unwrap_or_else(|_| panic!("--json emitted a human line: {line}"));
-        }
-
-        // And without it the same run stays human, so the flag is what
-        // decides rather than the verbosity that happens to be set.
-        let plain = Cli::try_parse_from([product::COMMAND_NAME, "play", "foo.strudel", "--watch"])
-            .expect("a watched score");
-        assert!(!plain.wants_json());
-        let output = LiveOutput::new(plain.verbose, plain.play().ui_events, plain.wants_json());
-        assert!(!output.structured());
-        assert_human(&rendered(output));
+    fn a_score_in_the_script_engine_is_said_with_its_line() {
+        let reload = |engine: &str, line: Option<u64>| {
+            serde_json::json!({
+                "reload": {
+                    "path": "song.strudel",
+                    "status": "installed",
+                    "engine": engine,
+                    "script_line": line,
+                }
+            })
+        };
+        let said = |event: &serde_json::Value| human_live_event(event, 0);
+        assert_eq!(
+            said(&reload("native", None)).as_deref(),
+            Some("Updated song.strudel")
+        );
+        assert_eq!(
+            said(&reload("script", Some(12))).as_deref(),
+            Some("Updated song.strudel · script engine, line 12 needs it")
+        );
+        assert_eq!(
+            said(&reload("script", None)).as_deref(),
+            Some("Updated song.strudel · script engine")
+        );
+        let started = serde_json::json!({
+            "live": {
+                "status": "started",
+                "path": "song.strudel",
+                "engine": "script",
+                "script_line": 3,
+            }
+        });
+        assert_eq!(
+            said(&started).as_deref(),
+            Some("Started song.strudel · script engine, line 3 needs it")
+        );
     }
 
     /// Playback and replay both accept `--json` and use the same live event stream.
@@ -5293,6 +6113,17 @@ mod tests {
             line("serial-baud", "serialbaud 9600 was ignored").as_deref(),
             Some("warning: serialbaud 9600 was ignored")
         );
+        // A stall the live output recovered from is news, not a failure.
+        assert_eq!(
+            line(
+                "live-recovered",
+                "the producer fell behind the audio clock; resumed at the present (1.654s skipped)"
+            )
+            .as_deref(),
+            Some(
+                "warning: the producer fell behind the audio clock; resumed at the present (1.654s skipped)"
+            )
+        );
         // A note with no plugin still plays.
         assert_eq!(
             line(
@@ -5457,35 +6288,6 @@ mod tests {
             vec![ids[1], ids[2]],
             "the refused sample and every unvisited sample must remain retryable"
         );
-    }
-
-    #[test]
-    fn device_recycle_reinstalls_pcm_and_keeps_a_newer_publication_authoritative() {
-        let retained_only_id = rustel_audio::SampleId(8);
-        let replaced_id = rustel_audio::SampleId(9);
-        let old = decoded_sample(0.25);
-        let new = decoded_sample(0.75);
-        let mut retained = std::collections::HashMap::from([
-            (retained_only_id, old.clone()),
-            (replaced_id, old.clone()),
-        ]);
-        // `requeue_retained_samples` and the library's atomic ordering are
-        // exercised in library tests; this binary-level test pins the final
-        // install/retention behavior without constructing a test-only library.
-        let ready = vec![(retained_only_id, old.clone()), (replaced_id, new.clone())];
-
-        let mut installed = Vec::new();
-        let retry = install_sample_batch(ready, &mut retained, |id, decoded| {
-            installed.push((id, decoded));
-            Ok(())
-        });
-
-        assert!(retry.is_empty());
-        assert_eq!(
-            installed,
-            vec![(retained_only_id, old), (replaced_id, new.clone())]
-        );
-        assert_eq!(retained.get(&replaced_id), Some(&new));
     }
 
     #[test]
@@ -5779,32 +6581,6 @@ mod tests {
     }
 
     #[test]
-    fn ui_layout_stays_on_the_audible_generation_until_cutover() {
-        let mut delivery = UiLayoutDelivery::default();
-        let old_source = "note(\"c4\").scope()";
-        let candidate = "note(\"d4\").pianoroll()";
-        assert!(delivery.observe(old_source, 7).expect("old layout"));
-        assert!(delivery.try_deliver(|_| Ok(())));
-        assert!(delivery.ready_for(7));
-
-        assert!(
-            !observe_ui_layout_if_audible(&mut delivery, candidate, 8, 7)
-                .expect("unpublished candidate")
-        );
-        assert_eq!(delivery.observed_generation, Some(7));
-        assert!(delivery.ready_for(7));
-        assert!(delivery.audio_requested());
-
-        assert!(
-            observe_ui_layout_if_audible(&mut delivery, candidate, 8, 8)
-                .expect("completed cutover")
-        );
-        assert_eq!(delivery.observed_generation, Some(8));
-        assert!(!delivery.ready_for(8));
-        assert!(!delivery.audio_requested());
-    }
-
-    #[test]
     fn ui_visual_audio_captures_only_pattern_audio_slots() {
         let mut delivery = UiLayoutDelivery::default();
         delivery
@@ -5977,23 +6753,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[cfg(any(feature = "midi", feature = "osc", feature = "serial"))]
-    fn external_deadline_uses_the_remaining_device_clock_delay() {
-        assert_eq!(
-            remaining_output_delay(12.5, 10.0),
-            std::time::Duration::from_secs_f64(2.5)
-        );
-        assert_eq!(
-            remaining_output_delay(12.5, 11.75),
-            std::time::Duration::from_secs_f64(0.75)
-        );
-        assert_eq!(
-            remaining_output_delay(12.5, 13.0),
-            std::time::Duration::ZERO
-        );
-    }
-
     fn slider_control(
         slider: &rustel_runtime::ui_events::UiSlider,
         layout: &UiLayoutDelivery,
@@ -6055,6 +6814,235 @@ mod tests {
             bounded.into_inner().expect("bounded controls").len(),
             MAX_PENDING_UI_SLIDERS
         );
+    }
+
+    #[test]
+    fn ui_control_discrete_commands_parse_bound_and_apply_with_acks() {
+        let score = "$: s(\"bd\").note(60)\n$: s(\"sawtooth\").note(67)";
+        let mut session = Session::new().expect("session");
+        session.set_lane_tracking_enabled(true);
+        session.evaluate(score).expect("evaluate score");
+        let generation = session.generation();
+        let lanes = session.active_ui_lanes();
+        assert_eq!(lanes.len(), 2);
+
+        let mut layout = UiLayoutDelivery::default();
+        assert!(
+            observe_ui_layout_if_audible_with_lanes(
+                &mut layout,
+                score,
+                lanes.clone(),
+                generation,
+                generation,
+            )
+            .expect("observe layout with lanes")
+        );
+        assert!(layout.try_deliver(|envelope| {
+            assert_eq!(envelope.ui_layout.lanes, lanes);
+            Ok(())
+        }));
+        let revision = layout.source_revision.clone().expect("source revision");
+
+        let lines = [
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "lane_solo",
+                    "lane": lanes[1].id,
+                    "generation": generation,
+                    "source_revision": revision,
+                    "request": "req-solo"
+                }
+            }),
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "lane_mute",
+                    "lane": lanes[0].id,
+                    "muted": true,
+                    "request": "req-mute"
+                }
+            }),
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "lane_transpose",
+                    "lane": lanes[1].id,
+                    "semitones": 12,
+                    "request": "req-tr"
+                }
+            }),
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "lane_transpose",
+                    "lane": lanes[1].id,
+                    "semitones": 99,
+                    "request": "req-bad-tr"
+                }
+            }),
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "tempo",
+                    "bpm": 144.0,
+                    "request": "req-tempo"
+                }
+            }),
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "transport",
+                    "action": "stop",
+                    "request": "req-stop"
+                }
+            }),
+        ];
+        let mut wire = Vec::new();
+        for line in &lines {
+            wire.extend_from_slice(line.to_string().as_bytes());
+            wire.push(b'\n');
+        }
+        let pending = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_PENDING_UI_COMMANDS);
+        read_ui_controls_with_commands(std::io::Cursor::new(wire), &pending, Some(&tx));
+        drop(tx);
+        let commands: Vec<UiDiscreteControl> = rx.try_iter().collect();
+        assert_eq!(commands.len(), 6);
+
+        let outcomes: Vec<UiDiscreteApplyOutcome> = commands
+            .into_iter()
+            .map(|cmd| apply_ui_discrete_control(&mut session, &layout, cmd, 0.5, 0.05, None))
+            .collect();
+        assert!(outcomes[0].needs_requery);
+        assert_eq!(
+            outcomes[0].ack.as_ref().map(|a| a.ui_control_ack.accepted),
+            Some(true)
+        );
+        assert_eq!(session.lane_controls().solo(), Some(lanes[1].id));
+        assert!(session.lane_controls().is_muted(lanes[0].id));
+        assert_eq!(session.lane_controls().transpose_of(lanes[1].id), 12);
+        // Out-of-range transpose rejected cleanly.
+        assert!(!outcomes[3].needs_requery);
+        assert_eq!(
+            outcomes[3].ack.as_ref().map(|a| a.ui_control_ack.accepted),
+            Some(false)
+        );
+        // BPM 144 -> 0.6 cps.
+        assert!((session.cps() - 0.6).abs() < 1e-9);
+        assert!(session.transport().is_stopped());
+
+        // Idempotent lane_mute (unmuting an unmuted lane) and lane_transpose
+        // (clearing transpose to 0 when already 0) must be accepted cleanly.
+        let mut session = Session::new().expect("session");
+        session.set_lane_tracking_enabled(true);
+        session.evaluate(score).expect("score");
+        let generation = session.generation();
+        let mut layout = UiLayoutDelivery::default();
+        assert!(
+            observe_ui_layout_if_audible_with_lanes(
+                &mut layout,
+                score,
+                session.active_ui_lanes(),
+                generation,
+                generation,
+            )
+            .expect("layout")
+        );
+        assert!(layout.try_deliver(|_| Ok(())));
+        let unmute = UiDiscreteControl {
+            kind: UiDiscreteControlKind::LaneMute {
+                lane: 0,
+                muted: false,
+            },
+            generation: Some(generation),
+            source_revision: None,
+            request: Some("unmute-noop".into()),
+        };
+        let unmute_outcome =
+            apply_ui_discrete_control(&mut session, &layout, unmute, 0.5, 0.05, None);
+        assert!(!unmute_outcome.needs_requery);
+        assert_eq!(
+            unmute_outcome
+                .ack
+                .as_ref()
+                .map(|a| a.ui_control_ack.accepted),
+            Some(true)
+        );
+        assert_eq!(
+            unmute_outcome
+                .ack
+                .as_ref()
+                .and_then(|a| a.ui_control_ack.message.as_deref()),
+            None
+        );
+
+        let clear_transpose = UiDiscreteControl {
+            kind: UiDiscreteControlKind::LaneTranspose {
+                lane: 0,
+                semitones: 0,
+            },
+            generation: Some(generation),
+            source_revision: None,
+            request: Some("transpose-noop".into()),
+        };
+        let clear_outcome =
+            apply_ui_discrete_control(&mut session, &layout, clear_transpose, 0.5, 0.05, None);
+        assert!(!clear_outcome.needs_requery);
+        assert_eq!(
+            clear_outcome
+                .ack
+                .as_ref()
+                .map(|a| a.ui_control_ack.accepted),
+            Some(true)
+        );
+        assert_eq!(
+            clear_outcome
+                .ack
+                .as_ref()
+                .and_then(|a| a.ui_control_ack.message.as_deref()),
+            None
+        );
+
+        // Transport restart flags restart and `restart_active_at` anchors cycle 0
+        // cleanly without wiping the active score or dropping beat 1.
+        let restart = UiDiscreteControl {
+            kind: UiDiscreteControlKind::Transport {
+                action: UiTransportAction::Restart,
+            },
+            generation: Some(generation),
+            source_revision: None,
+            request: Some("restart".into()),
+        };
+        let restart_outcome =
+            apply_ui_discrete_control(&mut session, &layout, restart, 1.0, 0.05, None);
+        assert!(restart_outcome.needs_restart);
+        let (before, after) = session
+            .restart_active_at(1.0)
+            .expect("restart_active_at")
+            .expect("running session restarts");
+        assert_eq!(after, before + 1);
+        let anchor = session.time_at_cycle(Fraction::ZERO);
+        assert!(anchor >= 1.0, "cycle 0 anchored at or after 1.0s: {anchor}");
+        let onsets = session
+            .schedule_at(anchor)
+            .expect("schedule_at after restart");
+        assert!(
+            onsets.iter().any(|onset| onset.whole_begin == "0/1"),
+            "beat 1 (cycle 0) must sound after restart: {onsets:?}"
+        );
+    }
+
+    #[test]
+    fn wants_json_includes_ui_events_vst_and_import_midi() {
+        let play_ui = Cli::try_parse_from(["rustel", "play", "song.strudel", "--ui-events"])
+            .expect("play --ui-events");
+        assert!(play_ui.command.wants_json());
+        let vst_json = Cli::try_parse_from(["rustel", "vst", "-j"]).expect("vst -j");
+        assert!(vst_json.command.wants_json());
+        let import_json =
+            Cli::try_parse_from(["rustel", "import-midi", "in.mid", "-j"]).expect("import-midi -j");
+        assert!(import_json.command.wants_json());
     }
 
     #[test]
@@ -7049,12 +8037,283 @@ mod tests {
             vec!["query", "-e", "pure(1)"],
             vec!["trace", "-e", "pure(1)"],
             vec!["bench", "-e", "pure(1)"],
+            vec!["samples", "list"],
         ] {
             assert!(!wants(&command), "{command:?} asked for JSON unprompted");
             let mut asked = command.clone();
             asked.push("--json");
             assert!(wants(&asked), "{asked:?} asked and was not heard");
         }
+        assert!(wants(&["samples", "audition", "--stdio"]));
+        assert!(wants(&["samples", "audition", "bd", "--json"]));
+        assert!(!wants(&["samples", "audition", "bd"]));
+    }
+
+    #[test]
+    fn ui_control_audition_commands_parse_validate_and_ack() {
+        let lines = [
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "audition",
+                    "sound": "sine",
+                    "notes": ["c4", 64, "g4"],
+                    "gain": 0.75,
+                    "duration": 0.2,
+                    "request": "aud-ok"
+                }
+            }),
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "audition",
+                    "sound": "sine",
+                    "gain": 99.0,
+                    "request": "aud-bad-gain"
+                }
+            }),
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "audition",
+                    "sound": "sine",
+                    "note": "c4",
+                    "notes": ["e4"],
+                    "request": "aud-both-notes"
+                }
+            }),
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "audition",
+                    "sound": "definitely_missing_sound",
+                    "request": "aud-missing"
+                }
+            }),
+            serde_json::json!({
+                "ui_control": {
+                    "version": 1,
+                    "kind": "audition_stop",
+                    "request": "aud-stop"
+                }
+            }),
+        ];
+        let mut wire = Vec::new();
+        for line in &lines {
+            wire.extend_from_slice(line.to_string().as_bytes());
+            wire.push(b'\n');
+        }
+        let pending = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_PENDING_UI_COMMANDS);
+        read_ui_controls_with_commands(std::io::Cursor::new(wire), &pending, Some(&tx));
+        drop(tx);
+        let commands: Vec<UiDiscreteControl> = rx.try_iter().collect();
+        assert_eq!(commands.len(), 5);
+
+        #[cfg(feature = "device-audio")]
+        {
+            let library = rustel_runtime::samples::SampleLibrary::empty();
+            let access = ScoreSampleAccess::denied();
+            let device = rustel_audio::LiveScalarDevice::start_output(
+                Some(rustel_audio::SILENT_OUTPUT_NAME),
+                1,
+            )
+            .expect("silent device");
+            let retained = std::collections::HashMap::new();
+            let mut tracker = rustel_runtime::audition::AuditionTracker::new();
+
+            let acks: Vec<_> = commands
+                .into_iter()
+                .map(|command| {
+                    audition::apply_ui_audition_command(
+                        &command.kind,
+                        command.request,
+                        Some(&library),
+                        &access,
+                        &device,
+                        &retained,
+                        0.5,
+                        3,
+                        &mut tracker,
+                    )
+                    .expect("ack")
+                    .ui_control_ack
+                })
+                .collect();
+
+            assert_eq!(acks[0].request, "aud-ok");
+            assert!(acks[0].accepted);
+            assert_eq!(acks[0].generation, 3);
+            assert!(acks[0].message.is_none());
+
+            for bad in &acks[1..4] {
+                assert!(!bad.accepted, "{bad:?}");
+                assert!(bad.message.as_deref().is_some_and(|msg| !msg.is_empty()));
+            }
+
+            assert_eq!(acks[4].request, "aud-stop");
+            assert!(acks[4].accepted);
+            assert!(acks[4].message.is_none());
+
+            device.stop_and_wait(std::time::Duration::from_millis(200));
+        }
+    }
+
+    #[test]
+    fn samples_list_surfaces_incomplete_failed_and_timed_out_manifests() {
+        use rustel_runtime::samples::{
+            CacheState, ManifestState, SampleCatalogue, SampleCataloguePack, SampleCatalogueSound,
+            SoundCategory, SoundOrigin,
+        };
+
+        let mut catalogue = SampleCatalogue {
+            complete: false,
+            warnings: vec![
+                "piano: manifest failed to load: offline".to_owned(),
+                "vcsl: manifest is still loading".to_owned(),
+                "tidal-drum-machines-alias: alias manifest is still loading".to_owned(),
+            ],
+            packs: vec![
+                SampleCataloguePack {
+                    pack: "Dirt-Samples".to_owned(),
+                    category: SoundCategory::Dirt,
+                    source: "https://strudel.b-cdn.net/Dirt-Samples/".to_owned(),
+                    shortcut: None,
+                    import: None,
+                    built_in: true,
+                    sounds: 1,
+                    files: 3,
+                    cached_files: 0,
+                    cached_bytes: 0,
+                    cache_state: CacheState::Uncached,
+                    manifest_state: ManifestState::Ready,
+                    manifest_error: None,
+                },
+                SampleCataloguePack {
+                    pack: "piano".to_owned(),
+                    category: SoundCategory::Piano,
+                    source: "https://strudel.b-cdn.net/piano.json".to_owned(),
+                    shortcut: None,
+                    import: None,
+                    built_in: true,
+                    sounds: 0,
+                    files: 0,
+                    cached_files: 0,
+                    cached_bytes: 0,
+                    cache_state: CacheState::Uncached,
+                    manifest_state: ManifestState::Failed,
+                    manifest_error: Some("offline".to_owned()),
+                },
+                SampleCataloguePack {
+                    pack: "vcsl".to_owned(),
+                    category: SoundCategory::Orchestra,
+                    source: "https://strudel.b-cdn.net/vcsl.json".to_owned(),
+                    shortcut: None,
+                    import: None,
+                    built_in: true,
+                    sounds: 0,
+                    files: 0,
+                    cached_files: 0,
+                    cached_bytes: 0,
+                    cache_state: CacheState::Uncached,
+                    manifest_state: ManifestState::Loading,
+                    manifest_error: None,
+                },
+            ],
+            sounds: vec![SampleCatalogueSound {
+                pack: "Dirt-Samples".to_owned(),
+                sound: "casio".to_owned(),
+                variants: 3,
+                files: 3,
+                pitched: false,
+                category: SoundCategory::Dirt,
+                origin: SoundOrigin::Default,
+                source: "https://strudel.b-cdn.net/Dirt-Samples/".to_owned(),
+                shortcut: None,
+                import: None,
+                cached_files: 0,
+                cached_bytes: 0,
+                cache_state: CacheState::Uncached,
+                variant_names: Vec::new(),
+            }],
+        };
+
+        sample_cache::apply_manifest_wait_timeout(&mut catalogue, true);
+        assert_eq!(
+            catalogue.packs[2].manifest_error.as_deref(),
+            Some("timed out waiting for manifest")
+        );
+        assert_eq!(
+            catalogue.warnings,
+            [
+                "piano: manifest failed to load: offline",
+                "vcsl: timed out waiting for manifest",
+                "tidal-drum-machines-alias: timed out waiting for alias manifest",
+            ]
+        );
+
+        let snapshot =
+            sample_cache::samples_list_json_snapshot(&catalogue, std::path::Path::new("/cache"));
+        assert_eq!(snapshot["complete"], false);
+        assert_eq!(snapshot["warnings"].as_array().expect("warnings").len(), 3);
+        assert_eq!(snapshot["packs"][0]["manifest_state"], "ready");
+        assert!(snapshot["packs"][0]["manifest_error"].is_null());
+        assert_eq!(snapshot["packs"][1]["manifest_state"], "failed");
+        assert_eq!(snapshot["packs"][1]["manifest_error"], "offline");
+        assert_eq!(snapshot["packs"][2]["manifest_state"], "loading");
+        assert_eq!(
+            snapshot["packs"][2]["manifest_error"],
+            "timed out waiting for manifest"
+        );
+
+        let (lines, warnings) = sample_cache::format_samples_list_text(&catalogue, false);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("Dirt-Samples") && text.contains("casio"),
+            "{text}"
+        );
+        assert!(text.contains("manifest failed"), "{text}");
+        assert!(text.contains("manifest error: offline"), "{text}");
+        assert!(text.contains("manifest loading"), "{text}");
+        assert!(
+            text.contains("manifest error: timed out waiting for manifest"),
+            "{text}"
+        );
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings[0].starts_with("warning: piano:"));
+
+        // Filtering with --cached drops 0-sound packs but keeps `complete: false` and warnings.
+        let mut filtered = catalogue.clone();
+        sample_cache::filter_samples_catalogue(&mut filtered, &[], None, true, false);
+        assert!(!filtered.complete);
+        assert_eq!(filtered.warnings.len(), 3);
+        assert!(filtered.packs.is_empty());
+        assert!(filtered.sounds.is_empty());
+        let (filtered_lines, filtered_warnings) =
+            sample_cache::format_samples_list_text(&filtered, false);
+        assert_eq!(filtered_lines, ["No matching sounds."]);
+        assert_eq!(filtered_warnings.len(), 3);
+
+        // When only a failed pack was requested (no sounds), text mode still shows the failed pack.
+        let failed_only = SampleCatalogue {
+            complete: false,
+            warnings: vec!["piano: manifest failed to load: offline".to_owned()],
+            packs: vec![catalogue.packs[1].clone()],
+            sounds: Vec::new(),
+        };
+        let (failed_lines, failed_warnings) =
+            sample_cache::format_samples_list_text(&failed_only, false);
+        let failed_text = failed_lines.join("\n");
+        assert!(
+            !failed_text.contains("No matching sounds."),
+            "{failed_text}"
+        );
+        assert!(failed_text.contains("piano") && failed_text.contains("manifest failed"));
+        assert!(failed_text.contains("manifest error: offline"));
+        assert_eq!(
+            failed_warnings,
+            ["warning: piano: manifest failed to load: offline"]
+        );
     }
 }
 

@@ -7,6 +7,9 @@
 /// Replacing a file's contents in one rename.
 mod atomic_file;
 pub use atomic_file::replace_file_bytes;
+/// Immediate sample and synth audition shared by Studio and CLI integrations.
+#[cfg(feature = "device-audio")]
+pub mod audition;
 mod capabilities;
 mod capability_report;
 mod csound;
@@ -51,6 +54,8 @@ mod midi_export;
 #[cfg(feature = "midi")]
 pub mod midi_input;
 mod midi_onset;
+#[cfg(feature = "mqtt")]
+pub mod mqtt_bridge;
 #[cfg(feature = "osc")]
 pub mod osc_bridge;
 mod process_stats;
@@ -96,6 +101,8 @@ pub mod video;
 #[cfg(feature = "vst")]
 pub mod vst;
 mod watch;
+/// Permission-gated WebSocket JSON input behind `websocket(url)`.
+pub mod websocket;
 
 pub use capabilities::{
     AccelerationPreference, AccelerationPreferenceParseError, AudioHost, AudioInputFacts,
@@ -151,6 +158,8 @@ pub(crate) const MAX_PENDING_OPEN_WRITES_PER_PORT: usize = 1024;
 pub use hydra::{HydraBridge, HydraUpdate, audio_frame as hydra_audio_frame};
 #[cfg(feature = "device-audio")]
 pub use live::{LiveFileProducer, LiveProducerStep};
+#[cfg(feature = "mqtt")]
+pub use mqtt_bridge::ScoreMqttAccess;
 #[cfg(feature = "osc")]
 pub use osc_bridge::ScoreOscAccess;
 pub use process_stats::{ProcessMonitor, ProcessStats};
@@ -163,6 +172,14 @@ pub use render::{
     write_silent_wav,
 };
 pub use rustel_audio::TakeoverCut;
+pub use rustel_jsruntime::{forget_mini_literals, outline_node_is_native};
+pub use rustel_scheduler::LaneControls;
+pub use rustel_transpiler::{
+    ChainStyle, DEFAULT_INDENT_WIDTH, DEFAULT_LINE_WIDTH, FormatEdit, FormatOptions, LaneSpacing,
+    LaneStackAction, LaneStackKind, MAX_INDENT_WIDTH, MAX_LINE_WIDTH, MIN_INDENT_WIDTH,
+    MIN_LINE_WIDTH, OutlineForm, OutlineNode, ParseDiagnostic, PrebakeBundle, TrailingCommas,
+    format_score, format_selection, has_lane_stack_action, lane_stack_actions, outline,
+};
 pub use samples::{
     BUILTIN_SOURCES, DEFAULT_VIDEO_FILE_BYTES, LOCAL_FILES, MAX_VIDEO_FILE_BYTES,
     SCORE_SAMPLE_CACHE_MAX_BYTES, SCORE_SAMPLE_CACHE_MAX_ENTRIES,
@@ -173,8 +190,8 @@ pub use samples::{
 pub use score_import::{ScoreImportAccess, import_origin};
 pub use session::{
     DEFAULT_HORIZON, EvaluateSource, PLUGIN_DIAGNOSTIC, PREVIEW_DOCUMENT, PREVIEW_ONSET_ID_FLAG,
-    RuntimeError, SAMPLE_AWAITED_DIAGNOSTIC, SAMPLE_LOADING_DIAGNOSTIC, Session, SessionConfig,
-    SessionDiagnostic, VOICE_NOTICE_DIAGNOSTIC, WindowSound,
+    RuntimeError, SAMPLE_AWAITED_DIAGNOSTIC, SAMPLE_LOADING_DIAGNOSTIC, ScoreEngine, Session,
+    SessionConfig, SessionDiagnostic, VOICE_NOTICE_DIAGNOSTIC, WindowSound,
 };
 
 #[cfg(feature = "device-audio")]
@@ -188,3 +205,57 @@ pub use watch::{
     FileWatch, MAX_WATCH_SOURCE_BYTES, ReloadEvent, ReloadStatus, WatchLanguage, WatchPoll,
     WatchTarget,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use websocket::WebSocketTestServer;
+pub use websocket::{ScoreWebSocketAccess, canonicalize_websocket_address};
+
+/// Bundle `score` with only the built-in extension and user prebake statements
+/// it directly or transitively references.
+///
+/// `user_prebakes` are ordered lowest-to-highest precedence (for example global
+/// then local). Built-in extension prebakes sit underneath so any user prebake
+/// overrides them.
+pub fn bundle_score_with_prebakes(score: &str, user_prebakes: &[&str]) -> PrebakeBundle {
+    let mut layers = Vec::with_capacity(user_prebakes.len() + 1);
+    #[cfg(feature = "extensions")]
+    layers.push(rustel_ext::prebake_js());
+    layers.extend_from_slice(user_prebakes);
+    rustel_transpiler::bundle_score_with_prebakes(score, &layers)
+}
+
+#[cfg(test)]
+mod prebake_bundle_tests {
+    use super::bundle_score_with_prebakes;
+
+    #[test]
+    fn bundles_user_prebakes_in_precedence_order() {
+        let bundled = bundle_score_with_prebakes(
+            "$: n('0 1').sw()\n",
+            &[
+                "register('unused', (pat) => pat.gain(0.5))\n\
+                 register('width', (w, pat) => pat.add(note(w)))\n",
+                "register('sw', (pat) => pat.width(0.05))\n",
+            ],
+        );
+        assert_eq!(bundled.included_statements, 2);
+        assert!(bundled.source.contains("register('width'"));
+        assert!(bundled.source.contains("register('sw'"));
+        assert!(!bundled.source.contains("unused"));
+    }
+
+    #[cfg(feature = "extensions")]
+    #[test]
+    fn bundles_builtin_extensions_under_user_overrides() {
+        let bundled = bundle_score_with_prebakes(r#"$: s("sawtooth").trancegate(0.5, 42, 4)"#, &[]);
+        assert_eq!(bundled.included_statements, 2);
+        assert!(bundled.source.contains("register('fill'"));
+        assert!(bundled.source.contains("register('trancegate'"));
+
+        let overridden = bundle_score_with_prebakes(
+            r#"$: s("sawtooth").trancegate(0.5, 42, 4)"#,
+            &["register('fill', (pat) => pat.gain(0.25))"],
+        );
+        assert!(overridden.source.contains("pat.gain(0.25)"));
+        assert!(!overridden.source.contains("new TimeSpan"));
+    }
+}

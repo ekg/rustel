@@ -656,6 +656,10 @@ impl StudioEngine {
             .expect("a held start is live")
             .device
             .clock_seconds();
+        // The held start never sounded, so a cutover armed for it, as by a
+        // reopened output, goes with it: the new start gets a fresh producer.
+        let mut producer = rustel_runtime::LiveFileProducer::unwatched(self.config.poll_interval)?;
+        producer.adopt_recovery_epoch(&self.session);
         #[cfg(feature = "vst")]
         self.session.set_plugin_document(mark.document);
         let generation =
@@ -666,6 +670,7 @@ impl StudioEngine {
         #[cfg(feature = "vst")]
         self.session.end_plugin_leads();
         let live = self.live.as_mut().expect("a held start is live");
+        live.producer = producer;
         let anchor = live.device.clock_seconds()
             + live.device.schedule_lead_seconds()
             + self.config.start_preroll.as_secs_f64();
@@ -1464,13 +1469,27 @@ pub(super) mod tests {
             assert!(!engine.hold_update("s(\"<sine sine kick>\").gain(0.5)", false, false));
         }
 
+        /// The lock of every test that uses the fixture plugins of the one
+        /// host of the process: one test at a time installs, pins or
+        /// resolves them. A test that resolves the fixture while another
+        /// holds it warms the module the other waits 600 ms to load.
+        #[cfg(feature = "vst")]
+        pub(crate) fn fixture_test_lock() -> std::sync::MutexGuard<'static, ()> {
+            static FOLDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            FOLDER.lock().unwrap_or_else(|poison| poison.into_inner())
+        }
+
         /// The fixture plugins, with the preset `Soft` of the effect, in a new
         /// folder that is the only plugin folder of the process. One test at a
         /// time has the folder.
         #[cfg(feature = "vst")]
         pub(crate) fn fixture_plugins() -> (std::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
-            static FOLDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let one = FOLDER.lock().unwrap_or_else(|poison| poison.into_inner());
+            let one = fixture_test_lock();
+            // The module a test before this one loaded stays warm in the host,
+            // and a warm module builds a copy in no time. Put it away, so the
+            // slow load this test asks for takes the time it asks for.
+            rustel_runtime::vst::unload_unused(&[]);
+            rustel_runtime::vst::host().wait_idle();
             let folder = tempfile::tempdir().expect("plugins");
             rustel_vst3_fixture::install(folder.path());
             let presets = folder.path().join("presets");
@@ -2142,6 +2161,28 @@ $: s("supersaw").seg(16)"#;
                 drop(engine);
                 rustel_runtime::vst::pin_standard_folders(Vec::new());
             }
+        }
+
+        /// An output reopened while a start waits, then an update that
+        /// replaces the held start: the update plays once its kick loads.
+        #[test]
+        fn an_update_after_a_reopen_replaces_the_held_start() {
+            let library = loading_kick();
+            let mut engine = studio(LoadMode::Wait, &library);
+            start(&mut engine, "s(\"kick\")");
+            turns_for(&mut engine, Duration::from_millis(50));
+            engine
+                .set_output_buffer_frames(Some(512))
+                .expect("the output reopens");
+            turns_for(&mut engine, Duration::from_millis(50));
+            assert!(engine.start_is_held());
+            engine
+                .evaluate("s(\"kick\").gain(0.8)", false)
+                .expect("the update");
+            let kick = library.finish_loading_sample_for_test();
+            turn_until(&mut engine, "the kick", |engine| {
+                engine.played_by_text.contains(&kick)
+            });
         }
 
         /// A slider moved while a start waits is part of the running score, its

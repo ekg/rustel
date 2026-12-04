@@ -7,6 +7,51 @@ implementation; both are part of the engine's compatibility contract.
 See [Coding style](CODING_STYLE.md) for guidance on naming, comments, module
 boundaries, tests, documentation, and attribution.
 
+## Pull request descriptions
+
+Keep pull request descriptions short, well-formatted, and easy to scan. Give
+them air: short sentences or a few light bullets with blank lines between
+ideas. Avoid long-form walls of text that overwhelm readers and make them skip
+the description.
+
+Write only what changed and why, in language anyone following Rustel can read,
+not only deep technical reviewers. Leave out routine filler like "Changelog:
+yes" or "ran fmt / clippy / tests". A brief before-and-after number is helpful
+for performance work.
+
+When a PR fixes a bug or follows up on a report that meaningfully helped the
+change, credit the reporter with a `Co-authored-by:` line in the PR description
+as a mark of respect and appreciation.
+
+Use `fix/<topic>` or `feat/<topic>` branch names and short, one-idea commits.
+Only add an `Unreleased` changelog entry for a significant user-visible change,
+and keep that section tight.
+
+## Keeping changes lean
+
+The same restraint applies to code, comments, and tests. Add something only
+when it is genuinely needed.
+
+Fit new work into the existing architecture instead of bolting it on. Give each
+rule one owner, keep dependencies pointing from caller to owner, and bring up a
+refactor before working around the design. Keep the codebase native Rust unless
+performance and context clearly justify another language, and check with a
+maintainer before adding vendored or third-party code.
+
+In Studio, every new feature must work in Vim mode following the existing Vim
+patterns. Reuse and improve existing TUI components rather than adding parallel
+ones.
+
+Write comments only when the code cannot speak for itself, such as units,
+invariants, safety contracts, or a non-obvious decision. Keep them short and
+avoid long test comments.
+
+Write tests only when they guard real, observable behavior or a real
+regression. Reuse existing tests when practical, and do not add tests that
+merely test internal implementation details.
+
+We cannot control what tools contributors use, and we do not care or want to know about them. Do not mention bots or automated tooling in PRs, commits, or code, and do not submit generated slop or bloatware. Everything here needs to stay human, lean, and intentional. Low-effort automated submissions will be closed and blocked.
+
 ## Before opening a pull request
 
 Run:
@@ -82,6 +127,58 @@ Without that variable, they skip only when Csound is absent. The Linux CI job
 installs the library and requires the tests. A Csound change needs a local run
 with the variable set, including the Studio export and runtime tests.
 
+## Scripted studio checks
+
+A PR can check its feature with a script that drives Studio through
+[remote control](docs/studio.md#remote-control). The script sends keys and
+reads the screen back as text. When it helps, run it after each change to make
+sure nothing in Studio breaks. It can also catch bugs in the engine and the
+rest of rustel, since Studio uses all of it.
+
+Set `RUSTEL_CONFIG_DIR` to an empty scratch folder, so the check never
+touches your own sets, settings or caches. Then start Studio with remote
+control:
+
+```sh
+rustel studio song.strudel --remote-control --auth-token check-token
+```
+
+Connect to `127.0.0.1:9247` with any TCP client, in any language. Send one
+command per line: `auth <token>` once, then `key <chord>` or `screen`. Each
+reply is one line: `ok`, `err <message>`, or `screen <json>` with the screen
+text. A session that plays the score and reads the screen looks like this:
+
+```text
+> auth check-token
+< ok
+> key f5
+< ok
+> screen
+< screen {"cols":160,"rows":48,"text":...}
+```
+
+For example, in Python:
+
+```python
+import socket, time
+
+conn = socket.create_connection(("127.0.0.1", 9247)).makefile("rw")
+
+def send(line):
+    conn.write(line + "\n")
+    conn.flush()
+    return conn.readline()
+
+send("auth check-token")
+send("key f5")
+time.sleep(1)
+print(send("screen"))
+```
+
+Wait a moment after `key f5`, so the screen shows playback. Send `key f8` to
+stop and `key ctrl-q` twice to quit. Compare the screen text with what you
+expect.
+
 ## Where code lives
 
 ### The studio
@@ -129,6 +226,10 @@ cargo test -p rustel-studio --lib -- --test-threads=1
 
 ### Tests
 
+Add tests only when they are genuinely necessary to verify observable behavior
+or guard a real regression. Do not add tests that test internal implementation
+details.
+
 Unit tests live at the bottom of the file they test, in a `#[cfg(test)]`
 module - the layout the Rust book teaches:
 
@@ -155,6 +256,9 @@ git diff --color-moved=dimmed-zebra --color-moved-ws=allow-indentation-change
 `git blame -C -C` follows a line's history across the move.
 
 ## Comments
+
+Add comments only when genuinely necessary. Do not narrate what the code
+already makes obvious.
 
 A doc comment states the contract in the present tense: what the item
 guarantees and under which conditions, usually in one to three sentences.
@@ -272,7 +376,7 @@ source-location span count, duration and frame count exactly.
 
 ## How CI runs, and why
 
-The workflows use GitHub-hosted Linux, macOS and Windows runners. `.github/workflows/ci.yml` runs ordinary checks on every pull request and push to `main`. It checks formatting, Clippy, supported feature sets and the serial workspace tests, and runs the tests of the hand-written `unsafe` code under Miri. `.github/workflows/heavy.yml` runs the release-mode corpus in portable and automatic acceleration modes and the Studio end-to-end suite. Heavy CI runs on pushes to `main`, twice weekly for cache warming, and when a maintainer dispatches it for an exact pull request commit.
+The workflows use GitHub-hosted Linux, macOS and Windows runners. `.github/workflows/ci.yml` runs ordinary checks on every pull request and push to `main`. It checks formatting, Clippy, supported feature sets and the serial workspace tests, and runs the tests of the hand-written `unsafe` code under Miri. `.github/workflows/heavy.yml` runs the release-mode corpus in portable and automatic acceleration modes and the Studio end-to-end suite. Heavy CI runs on `main` after ordinary CI completes (to avoid contending for hosted `macos-15` runners), twice weekly for cache warming, and when a maintainer dispatches it for an exact pull request commit.
 
 A pull request with only Markdown changes skips the build and test jobs, except changes to `SECURITY.md`, `docs/cli.md`, `docs/hardware.md` or `docs/studio.md`, which run the full checks. Configure the `main` ruleset to require `CI result`, as described in [release setup](docs/releasing.md#branch-and-tag-rules). This job passes when the build and test jobs pass or are skipped.
 
@@ -295,7 +399,7 @@ Maintainers should dispatch heavy CI for changes to the engine, scheduler, audio
 
 ### Unsafe code and Miri
 
-[Miri](https://github.com/rust-lang/miri) interprets Rust code and stops on undefined behavior: a read outside a buffer, a freed pointer, uninitialized memory, a data race or a leak. `.github/scripts/miri.sh` runs the tests of the hand-written `unsafe` code under Miri: the audio rings, the unchecked sample reads, the AVX2 kernels, the callback host pointers, the QuickJS allocator and the bridge frame stack.
+[Miri](https://github.com/rust-lang/miri) interprets Rust code and stops on undefined behavior: a read outside a buffer, a freed pointer, uninitialized memory, a data race or a leak. `.github/scripts/miri.sh` runs the tests of the hand-written `unsafe` code under Miri: the audio rings, the unchecked sample reads, the AVX2 kernels, the tagged location pointers, the callback host pointers, the QuickJS allocator and the bridge frame stack.
 
 ```sh
 bash .github/scripts/miri.sh
@@ -318,6 +422,28 @@ The ordinary check builds the default and lean product feature sets, the Studio-
 Sample downloads use per-platform hosted caches. The loader rechecks cached files against pinned hashes. Twice-weekly heavy runs keep corpus and Studio entries warm; a cold cache can otherwise cause simultaneous CDN fetches. `RUSTEL_SAMPLE_CACHE` is set per step because the `runner` context is unavailable in job-level `env`. `TMPDIR` is isolated per run attempt. Failing corpus and Studio goldens are uploaded as short-lived artifacts.
 
 Concurrency is per job and platform. A newer run cancels the older run for the same ref, including `main`. Heavy PR dispatches use the PR number as their concurrency key, so a newer dispatch supersedes an older one for that PR. A heavy PR run is valid only for the SHA recorded in its summary.
+
+## Performance checks
+
+`rustel-bench` measures every seam of a score: session start, first and
+later evaluations, an edit, the first query, steady queries and
+one-eighth-cycle playback windows. For each seam it records wall time,
+process CPU time, allocations, the bytes the seam keeps and its peak.
+
+```sh
+cargo build --release -p rustel-bench
+target/release/rustel-bench run --out base.json
+# change the engine, rebuild, then:
+target/release/rustel-bench run --out new.json
+target/release/rustel-bench compare base.json new.json
+```
+
+With no path, `run` measures `crates/runtime/examples/songs`. Name scores or
+folders to measure others, and add `--quick` for one round per score.
+`compare` exits with status 1 when a seam got worse past its tolerance or a
+score stopped evaluating. Allocation counts and kept bytes do not depend on
+machine load, so they gate within a few percent. Time gates at 25%: compare
+two runs made on one machine in one session.
 
 ## Public evidence privacy
 

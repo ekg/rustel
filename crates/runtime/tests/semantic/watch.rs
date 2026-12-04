@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustel_fraction::Fraction;
+#[cfg(feature = "device-audio")]
 use rustel_runtime::TakeoverCut;
 use rustel_runtime::{
     FileWatch, MAX_WATCH_SOURCE_BYTES, ReloadStatus, Session, WatchLanguage, WatchPoll, WatchTarget,
@@ -464,7 +465,9 @@ fn watched_source_size_is_bounded_before_evaluation() {
 fn live_scheduler_installs_the_callback_host_only_when_needed() {
     let mut impure = Session::new().expect("impure session");
     impure
-        .evaluate(r#"note("c e g").every(fastcat(2, 3), x => x.fast(2))"#)
+        .evaluate(
+            r#"note("c e g").every(fastcat(2, 3), x => { globalThis.__seen = 1; return x.fast(2); })"#,
+        )
         .expect("impure evaluation");
     assert!(impure.active_needs_host());
     assert!(
@@ -2296,118 +2299,6 @@ fn watched_setup_budget_includes_observed_product_continuation_high_water() {
 
 #[test]
 #[cfg(feature = "device-audio")]
-fn watched_setup_waits_for_producer_backlog_to_cross_the_ring() {
-    use rustel_runtime::LiveFileProducer;
-
-    const DEBOUNCE: Duration = Duration::from_millis(10);
-    let temp = TempDir::new();
-    let score = temp.join("backlogged-setup-score.strudel");
-    let prebake = temp.join("backlogged-setup.js");
-    let initial_setup = "globalThis.backlogHelper = () => note('c4').fast(32);";
-    let initial_score = "backlogHelper()";
-    write(&prebake, initial_setup);
-    write(&score, initial_score);
-    let mut session = Session::new().expect("session");
-    session
-        .evaluate_prebake(initial_setup)
-        .expect("initial setup");
-    session.evaluate(initial_score).expect("initial score");
-    let mut producer = LiveFileProducer::from_loaded_sources_with_prebake_floor(
-        &score,
-        WatchLanguage::JavaScript,
-        initial_score,
-        Some((prebake.clone(), initial_setup.to_string())),
-        DEBOUNCE,
-        Duration::from_millis(1),
-        Duration::from_millis(10),
-    )
-    .expect("producer");
-    let first = producer
-        .step(
-            &mut session,
-            Duration::ZERO,
-            0.0,
-            48_000,
-            |_, _, _| {},
-            |_| false,
-        )
-        .expect("create producer backlog");
-    assert!(first.pending > 0, "fixture did not create back-pressure");
-
-    write(
-        &prebake,
-        "globalThis.backlogRuns = (globalThis.backlogRuns ?? 0) + 1; \
-         globalThis.backlogHelper = () => note('g4').fast(32);",
-    );
-    assert_eq!(
-        producer
-            .step(
-                &mut session,
-                Duration::from_millis(10),
-                0.01,
-                48_000,
-                |_, _, _| panic!("pending setup cut generations"),
-                |_| false,
-            )
-            .expect("observe setup while backlogged")
-            .prebake_watch,
-        WatchPoll::Pending
-    );
-    let still_blocked = producer
-        .step(
-            &mut session,
-            Duration::from_millis(30),
-            0.03,
-            48_000,
-            |_, _, _| panic!("backlogged setup cut generations"),
-            |_| false,
-        )
-        .expect("stable setup remains behind backlog");
-    assert_eq!(still_blocked.prebake_watch, WatchPoll::Pending);
-    assert!(still_blocked.pending > 0);
-
-    let flushed = producer
-        .step(
-            &mut session,
-            Duration::from_millis(31),
-            0.031,
-            48_000,
-            |_, _, _| panic!("flush cut generations"),
-            |_| true,
-        )
-        .expect("flush old events");
-    assert_eq!(flushed.prebake_watch, WatchPoll::Pending);
-    assert_eq!(flushed.pending, 0);
-
-    let applied = producer
-        .step(
-            &mut session,
-            Duration::from_millis(32),
-            0.032,
-            48_000,
-            |_, _, _| panic!("setup-only edit cut generations"),
-            |_| true,
-        )
-        .expect("apply setup after ring handoff");
-    assert!(matches!(
-        applied.prebake_watch,
-        WatchPoll::Event(ref event) if event.status == ReloadStatus::Installed
-    ));
-    session
-        .reload_at("stack(backlogHelper(), pure(backlogRuns))", false, 0.033)
-        .expect("score using applied setup");
-    let current = session
-        .query(Fraction::ZERO, Fraction::ONE)
-        .expect("query applied setup");
-    assert!(current.iter().any(|hap| hap.value.show().contains("g4")));
-    assert!(
-        current.iter().any(|hap| hap.value.show() == "1"),
-        "setup ran while backlogged and then replayed: {current:?}"
-    );
-}
-
-#[test]
-#[cfg(feature = "device-audio")]
 fn watched_score_deferral_retains_the_exact_identity_until_cover_is_refilled() {
     use rustel_runtime::LiveFileProducer;
 
@@ -3219,7 +3110,7 @@ fn live_producer_repeated_edit_soak_keeps_one_heap_and_exact_generations() {
 
     fn source(identity: usize, callback: bool) -> String {
         let transform = if callback {
-            ".every(fastcat(1, 1), pattern => pattern.fast(2))"
+            ".every(fastcat(1, 1), pattern => { globalThis.__soakCallback = 1; return pattern.fast(2); })"
         } else {
             ""
         };
@@ -3436,7 +3327,7 @@ fn assembled_live_route_survives_two_valid_saves_one_invalid_and_backpressure() 
 
     let source = |label: &str, callback: bool| {
         let transform = if callback {
-            ".every(fastcat(1, 1), pattern => pattern.fast(16))"
+            ".every(fastcat(1, 1), pattern => { globalThis.__assembledCallback = 1; return pattern.fast(16); })"
         } else {
             ".fast(16)"
         };

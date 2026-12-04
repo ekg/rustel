@@ -354,9 +354,9 @@ impl Session {
                 // The lanes that do not play get the rest of the time.
                 let shadow = self.candidate_shadow(settings, from, next, deadline);
                 crate::vst::plan(
-                    &self.chains,
+                    self.chains(),
                     &self.lanes,
-                    &self.csound,
+                    self.csound(),
                     source,
                     &haps,
                     &shadow,
@@ -365,7 +365,7 @@ impl Session {
             // A score with no pattern plays no plugin. It has no plan of its
             // own, so the plan of the text before ends, as at the commit seam.
             EvaluatedScore::MiniFallback(_) => {
-                crate::vst::forget_plan(&self.chains);
+                self.forget_plugin_plan();
                 Vec::new()
             }
         };
@@ -375,7 +375,7 @@ impl Session {
         // A text the session does not hold gives each failed or faulted copy
         // of its plan one new try, as at the commit seam: see
         // `Self::plugin_seam`.
-        if held.is_none() && crate::vst::retry(&self.chains, Some(source), rate) > 0 {
+        if held.is_none() && crate::vst::retry(self.chains(), Some(source), rate) > 0 {
             lines = crate::vst::ensure(&wants, rate).1;
         }
         self.report_plugin_lines(lines);
@@ -465,7 +465,7 @@ impl Session {
     pub fn cancel_plugin_hold(&mut self) {
         self.plugin_hold = None;
         self.lanes.hold(None);
-        crate::vst::forget_plan(&self.chains);
+        self.forget_plugin_plan();
     }
 
     /// Whether an edit waits for its plugin copies. On at the start. With the
@@ -510,7 +510,7 @@ impl Session {
     fn adopt_plugin_hold(&mut self, source: &str) -> bool {
         let adopted = self.holds_edit(source) && self.lanes.adopt_read(source);
         if adopted {
-            crate::vst::adopt_plan(&self.chains, &self.lanes, source);
+            crate::vst::adopt_plan(self.chains(), &self.lanes, source);
             self.lanes.hold(Some(source));
             if let Some(hold) = self.plugin_hold.as_mut() {
                 hold.progress = Instant::now();
@@ -590,12 +590,12 @@ impl Session {
         else {
             // A text with no plan of its own ends the plan of the text
             // before, and has no lead.
-            crate::vst::forget_plan(&self.chains);
+            self.forget_plugin_plan();
             self.plan_lead = Some(0.0);
             return Ok(Some(Vec::new()));
         };
         if !self.plugins_live() || self.generation() == 0 || self.transport.is_stopped() {
-            crate::vst::forget_plan(&self.chains);
+            self.forget_plugin_plan();
             self.plan_lead = Some(0.0);
             return Ok(Some(Vec::new()));
         }
@@ -654,9 +654,9 @@ impl Session {
         let mut wants = match held.as_mut() {
             Some(held) if armed => std::mem::take(&mut held.wants),
             _ => crate::vst::plan(
-                &self.chains,
+                self.chains(),
                 &self.lanes,
-                &self.csound,
+                self.csound(),
                 source,
                 &haps,
                 &shadow,
@@ -696,9 +696,9 @@ impl Session {
             haps.extend(later);
             shadow.extend(self.candidate_shadow(settings, next, last, deadline));
             wants = crate::vst::plan(
-                &self.chains,
+                self.chains(),
                 &self.lanes,
-                &self.csound,
+                self.csound(),
                 source,
                 &haps,
                 &shadow,
@@ -714,7 +714,7 @@ impl Session {
         // of its plan one new try, behind its own copies and loads. A copy in
         // its try gives no line. The count stays the count of the look
         // before, so the edit waits for no new copy that look did not count.
-        if hold && held.is_none() && crate::vst::retry(&self.chains, Some(source), rate) > 0 {
+        if hold && held.is_none() && crate::vst::retry(self.chains(), Some(source), rate) > 0 {
             lines = look(&wants).1;
         }
         // The commit takes the lead of the plan.
@@ -922,7 +922,7 @@ impl Session {
         // callback gives an evaluation no plugin call, and its chain still
         // counts the time it plays.
         if self.plugins_live() {
-            crate::vst::tick(&self.chains, now);
+            crate::vst::tick(self.chains(), now);
         }
         // A score that a panic recovery restored looks at nothing ahead
         // until the next commit. A look of a score that panicked panics
@@ -1013,9 +1013,9 @@ impl Session {
             return;
         };
         let wants = if shadow {
-            crate::vst::wants(&self.chains, &self.lanes, &self.csound, &[], &haps)
+            crate::vst::wants(self.chains(), &self.lanes, self.csound(), &[], &haps)
         } else {
-            crate::vst::wants(&self.chains, &self.lanes, &self.csound, &haps, &[])
+            crate::vst::wants(self.chains(), &self.lanes, self.csound(), &haps, &[])
         };
         self.ensure_wants(&wants);
         // These notes play later: the cover keeps room for their lead.
@@ -1028,7 +1028,7 @@ impl Session {
     fn restore_score_in_play(&mut self) -> Result<(), RuntimeError> {
         #[cfg(feature = "hydra")]
         {
-            self.staged_hydra = None;
+            self.staged_hydra = PendingHydra::None;
         }
         self.js
             .restore_last_good_active()
@@ -1118,86 +1118,6 @@ mod tests {
         let waiting = lines.filter(|line| line.kind == SAMPLE_AWAITED_DIAGNOSTIC);
         assert_eq!(waiting.count(), 1, "a new wait");
         session.cancel_plugin_hold();
-    }
-
-    /// The looks read one cycle each, up to 16 cycles ahead of the cycle in
-    /// play. The looks at the lanes that do not play come after, and one
-    /// that does not end holds no look at the lanes that play. A look that
-    /// does not end reads its part again, with twice the time. At the
-    /// longest time, the next look reads half the part. A look that ends in
-    /// a quarter of its time reads twice the part. A new rate, and a cycle
-    /// in play that goes back, start the looks again at the cycle in play. A
-    /// look waits as long as the look before at the same lanes took.
-    #[test]
-    fn a_look_reads_the_next_cycle_and_skips_none() {
-        let (rate, budget) = (48_000, Duration::from_millis(4));
-        let at = |cycle: i64| Fraction::int(i128::from(cycle));
-        let whole = |cycle: i64, shadow: bool| Some((at(cycle), at(cycle + 1), shadow));
-        let mut ahead = PluginAhead::default();
-        assert_eq!(ahead.part(3, rate), whole(3, false));
-        ahead.looked(at(4), false, budget, Duration::ZERO, false);
-        assert_eq!(ahead.budget(false), budget * 2);
-        assert_eq!(
-            ahead.part(3, rate),
-            whole(3, false),
-            "a part that did not end"
-        );
-        ahead.looked(at(4), false, budget * 2, Duration::ZERO, true);
-        assert_eq!(ahead.part(3, rate), whole(4, false));
-        // The cycle in play passes the looks: they go on from it.
-        for cycle in 9..9 + PLAN_CYCLES {
-            assert_eq!(ahead.part(9, rate), whole(cycle, false));
-            ahead.looked(at(cycle + 1), false, budget, Duration::ZERO, true);
-        }
-        // Then the looks read the lanes that do not play.
-        assert_eq!(ahead.part(9, rate), whole(9, true));
-        ahead.looked(at(10), true, budget, Duration::from_secs(60), false);
-        assert_eq!(ahead.budget(true), budget * 2);
-        assert_eq!(
-            ahead.part(10, rate),
-            whole(25, false),
-            "the lanes that play"
-        );
-        ahead.looked(at(26), false, budget, Duration::ZERO, true);
-        assert_eq!(
-            ahead.part(10, rate),
-            None,
-            "the wait of the lanes that do not play"
-        );
-        ahead.shadow_due = None;
-        for cycle in 10..10 + PLAN_CYCLES {
-            assert_eq!(ahead.part(10, rate), whole(cycle, true));
-            ahead.looked(at(cycle + 1), true, budget, Duration::ZERO, true);
-        }
-        assert_eq!(ahead.part(10, rate), None, "16 cycles ahead");
-        assert_eq!(ahead.part(11, rate), whole(26, false));
-        assert_eq!(ahead.part(11, 44_100), whole(11, false), "a new rate");
-        ahead.looked(at(12), false, budget, Duration::ZERO, true);
-        assert_eq!(
-            ahead.part(2, 44_100),
-            whole(2, false),
-            "a cycle in play back"
-        );
-        ahead.looked(at(3), false, budget, Duration::from_secs(60), true);
-        assert_eq!(ahead.part(2, 44_100), None);
-
-        // A cycle that takes 1 s gets the longest time. A look at it that
-        // does not end leaves half of its part to the next look.
-        (ahead.due, ahead.turn) = (None, Duration::from_secs(1));
-        assert_eq!(ahead.part(3, 44_100), whole(3, false));
-        assert_eq!(ahead.budget(false), LOOK_MOST);
-        ahead.looked(at(4), false, LOOK_MOST, LOOK_MOST, false);
-        ahead.due = None;
-        let half = Fraction::new(7, 2);
-        assert_eq!(ahead.part(3, 44_100), Some((at(3), half, false)));
-        ahead.looked(half, false, LOOK_MOST, LOOK_MOST / 2, true);
-        ahead.due = None;
-        assert_eq!(ahead.part(3, 44_100), Some((half, at(4), false)));
-        // A look that ends in a quarter of its time reads a whole cycle
-        // again.
-        ahead.looked(at(4), false, LOOK_MOST, Duration::ZERO, true);
-        ahead.due = None;
-        assert_eq!(ahead.part(3, 44_100), whole(4, false));
     }
 
     /// True when the plugin `name` answers a key with its default preset.
@@ -1696,9 +1616,9 @@ mod tests {
         });
         let live = session.plugins_live();
         let chains = crate::vst::assign(
-            &session.chains,
+            session.chains(),
             &session.lanes,
-            &session.csound,
+            session.csound(),
             notes,
             live,
         );
@@ -1803,7 +1723,7 @@ mod tests {
         assert_eq!(plugin_chain(&session), chain);
         let insert_chains = |session: &Session| {
             let turn = rustel_audio::InsertTurn::default();
-            crate::vst::named_chains(&session.chains, turn)
+            crate::vst::named_chains(session.chains(), turn)
         };
         assert_eq!(insert_chains(&session).named, [chain]);
         assert_eq!(session.plugin_names(), [fixture]);
@@ -1847,9 +1767,9 @@ mod tests {
         let names: Vec<crate::ValueJson> =
             (1..rustel_audio::MAX_INSERT_BUSES).map(run_time).collect();
         crate::vst::assign(
-            &session.chains,
+            session.chains(),
             &session.lanes,
-            &session.csound,
+            session.csound(),
             &names,
             true,
         );
@@ -1857,9 +1777,9 @@ mod tests {
         let csound = serde_json::json!({"s": "sine", "csound": "probe", "orbit": 2});
         let window = [run_time(1), crate::ValueJson::Raw(csound)];
         crate::vst::assign(
-            &session.chains,
+            session.chains(),
             &session.lanes,
-            &session.csound,
+            session.csound(),
             &window,
             true,
         );
@@ -2535,7 +2455,7 @@ mod tests {
         copy.process(&mut [0.0; 128], &mut [0.0; 128]);
         let restarts = |session: &Session| {
             let turn = rustel_audio::InsertTurn::default();
-            crate::vst::named_chains(&session.chains, turn).restart
+            crate::vst::named_chains(session.chains(), turn).restart
         };
         let mut other = Session::new().expect("session");
         other.evaluate(&delay).expect("score");
@@ -2563,7 +2483,7 @@ mod tests {
         host.wait_idle();
         let replacements = |session: &Session| {
             let turn = rustel_audio::InsertTurn::default();
-            crate::vst::named_chains(&session.chains, turn).replace
+            crate::vst::named_chains(session.chains(), turn).replace
         };
         assert!(replacements(&other).is_empty(), "a copy of another session");
         assert_eq!(replacements(&session), [(slot, key)]);

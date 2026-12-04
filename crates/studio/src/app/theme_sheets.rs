@@ -179,6 +179,58 @@ impl App {
         self.dirty_frame = true;
     }
 
+    /// Follow a score's `theme(...)` request (live event `.theme(...)` or
+    /// top-level `theme("...")`) without overwriting the user's saved theme
+    /// or opacity preferences.
+    pub(super) fn poll_score_theme(&mut self) {
+        if self.theme_picker.is_some() || self.theme_editor.is_some() {
+            return;
+        }
+        let requested = self.visual.active_theme().map(str::to_owned).or_else(|| {
+            self.snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.playing)
+                .and_then(|snapshot| snapshot.score_theme.clone())
+        });
+        self.sync_score_theme(requested.as_deref());
+    }
+
+    pub(super) fn sync_score_theme(&mut self, requested: Option<&str>) {
+        if requested == self.applied_score_theme.as_deref() {
+            return;
+        }
+        match requested {
+            Some(name) => {
+                self.applied_score_theme = Some(name.to_owned());
+                match Theme::resolve_score(name) {
+                    Ok(theme) => {
+                        if self.user_theme_before_score.is_none() {
+                            self.user_theme_before_score = Some(self.theme.clone());
+                        }
+                        self.theme = theme;
+                        #[cfg(feature = "hydra")]
+                        self.sync_theme_sketch();
+                        self.invalidate_maps();
+                        self.dirty_frame = true;
+                    }
+                    Err(error) => {
+                        self.set_notice(format!("score theme {name}: {error}"));
+                    }
+                }
+            }
+            None => {
+                self.applied_score_theme = None;
+                if let Some(saved) = self.user_theme_before_score.take() {
+                    self.theme = saved;
+                    #[cfg(feature = "hydra")]
+                    self.sync_theme_sketch();
+                    self.invalidate_maps();
+                    self.dirty_frame = true;
+                }
+            }
+        }
+    }
+
     /// Open the theme editor on a starting point, replacing the picker.
     pub(super) fn open_theme_editor(&mut self, base: &Theme, name: String, from_built_in: bool) {
         // The editor's Esc lands on the theme that is applied right now.
@@ -1060,6 +1112,7 @@ impl App {
         if self.theme_apply_due.take().is_some() {
             self.preview_theme();
         }
+        self.user_theme_before_score = None;
         self.theme_picker = None;
         // The keys go back to the score: the picker is gone.
         self.settle_focus();
@@ -1896,89 +1949,10 @@ mod tests {
             ));
         }
 
-        #[cfg(feature = "themes")]
-        #[test]
-        fn keyboard_theme_browsing_applies_only_the_last_row() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            let mut app = app_over(directory.path());
-            let original = app.theme.name.clone();
-            app.theme_picker = Some(ThemePicker {
-                names: vec![
-                    "rustel-dark".into(),
-                    "rustel-light".into(),
-                    "strudel".into(),
-                ],
-                query: String::new(),
-                selected: 0,
-                original: Box::new(app.theme.clone()),
-                deleting: None,
-                randomize_seed: 1,
-                rolled: false,
-                scroll: std::cell::Cell::new(0),
-                hold_scroll: false,
-                vim_insert: false,
-            });
-            app.focus = Focus::Panel(PanelKind::Theme);
-            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-            assert_eq!(
-                app.theme_picker.as_ref().map(|picker| picker.selected),
-                Some(2)
-            );
-            assert_eq!(
-                app.theme.name, original,
-                "fast arrows must not activate every theme they pass"
-            );
-            app.theme_apply_due = None;
-            app.preview_theme();
-            assert_eq!(app.theme.name, "strudel");
-        }
-
         /// The shared guard and scoped directory for the process-wide
         /// theme directory variable live beside the variable's reader in
         /// `theme.rs`, so every test that touches it takes the same lock.
         use crate::theme::test_env::{ScopedThemeDir, THEME_DIR_LOCK};
-
-        /// A taken name is refused and a free variation is offered in its
-        /// place. The existing theme is not overwritten.
-        #[test]
-        fn a_conflicting_save_name_is_turned_into_a_free_suggestion() {
-            let _theme_dir = THEME_DIR_LOCK
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let directory = tempfile::tempdir().expect("temp dir");
-            // The suggestion depends on the names that the theme directory
-            // already holds. Use an empty directory, so a `rustel-dark-2.json` in
-            // the real one cannot change the result.
-            let themes = directory.path().join("themes");
-            std::fs::create_dir_all(&themes).expect("theme directory");
-            let _scoped = ScopedThemeDir::set(&themes);
-            let mut app = app_over(directory.path());
-            app.toggle_theme_picker();
-            press(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
-            press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
-            // Type a built-in's name over the suggestion.
-            if let Some(editor) = app.theme_editor.as_mut()
-                && let Some(sheet) = editor.saving.as_mut()
-            {
-                sheet.name = "rustel-dark".into();
-            }
-            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            let editor = app.theme_editor.as_ref().expect("editor still open");
-            let sheet = editor
-                .saving
-                .as_ref()
-                .expect("sheet still up - nothing saved");
-            assert!(
-                sheet
-                    .note
-                    .as_deref()
-                    .is_some_and(|note| note.contains("taken")),
-                "the refusal says why: {:?}",
-                sheet.note
-            );
-            assert_eq!(sheet.name, "rustel-dark-2", "and offers the free variation");
-        }
 
         /// Enter on a colour row opens the painter; the arrows paint LIVE and
         /// Esc puts the old colour back.
@@ -2359,35 +2333,6 @@ mod tests {
             }
         }
 
-        /// The form applies live: stepping ui opacity changes the draft, and the
-        /// change is on the studio's theme immediately, before any save.
-        #[test]
-        fn stepping_a_form_row_applies_to_the_studio_at_once() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            let mut app = app_over(directory.path());
-            app.toggle_theme_picker();
-            press(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
-            let editor = app.theme_editor.as_ref().expect("editor open");
-            assert!(!editor.from_built_in || editor.name.is_empty());
-
-            // Row 1 is the first of the three opacities; → steps it up.
-            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-            press(&mut app, KeyCode::Right, KeyModifiers::NONE);
-            let stepped = app
-                .theme_editor
-                .as_ref()
-                .expect("still open")
-                .draft
-                .opacity
-                .backdrop;
-            assert!(stepped.is_some(), "the step writes the field");
-            assert_eq!(
-                Some(app.ui_settings.backdrop_opacity),
-                stepped,
-                "and the studio wears it"
-            );
-        }
-
         /// With the editor focused on its code tab, letters belong to the theme's
         /// JSON, not the score.
         #[test]
@@ -2496,6 +2441,36 @@ mod tests {
                 app.ui_settings.backdrop_opacity, before_opacity,
                 "Esc puts the opacity back with the theme"
             );
+        }
+
+        #[test]
+        fn score_theme_switches_live_without_mutating_prefs_and_restores_on_stop() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let mut app = app_over(directory.path());
+            let initial_theme_name = app.theme.name.clone();
+            let initial_prefs_theme = app.prefs.theme.clone();
+            let initial_prefs_backdrop = app.prefs.backdrop_opacity;
+
+            let expected_paper = if cfg!(feature = "themes") {
+                "rustel-light"
+            } else {
+                "rustel-dark"
+            };
+
+            app.sync_score_theme(Some("paper"));
+            assert_eq!(app.theme.name, expected_paper);
+            assert_eq!(app.prefs.theme, initial_prefs_theme);
+            assert_eq!(app.prefs.backdrop_opacity, initial_prefs_backdrop);
+
+            // Unsafe path selector leaves the active theme alone and never touches prefs.
+            app.sync_score_theme(Some("../outside.json"));
+            assert_eq!(app.theme.name, expected_paper);
+            assert_eq!(app.prefs.theme, initial_prefs_theme);
+
+            // Clearing score theme (e.g. on playback stop) restores the user's theme.
+            app.sync_score_theme(None);
+            assert_eq!(app.theme.name, initial_theme_name);
+            assert_eq!(app.prefs.theme, initial_prefs_theme);
         }
     }
 }

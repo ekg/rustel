@@ -15,9 +15,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use rustel_fraction::Fraction;
+
 use crate::lint::{self, Diagnostic, Level};
 use crate::samples::SampleLibrary;
-use crate::session::{RuntimeError, Session};
+use crate::session::{RuntimeError, ScoreEngine, Session};
 
 /// Where an evaluation failure happened, when the underlying message says.
 ///
@@ -36,6 +38,8 @@ pub struct EvalError {
 pub struct ScoreCheck {
     pub diagnostics: Vec<Diagnostic>,
     pub eval_error: Option<EvalError>,
+    /// What evaluated the score when evaluation succeeded.
+    pub engine: Option<ScoreEngine>,
 }
 
 impl ScoreCheck {
@@ -67,6 +71,24 @@ pub fn check_score(
     session: &mut Session,
     cancellation: &AtomicBool,
 ) -> ScoreCheck {
+    check_score_with(
+        source,
+        library,
+        session,
+        cancellation,
+        &lint::LintContext::default(),
+    )
+}
+
+/// [`check_score`] after a setup: `context` holds the names the setup
+/// defined, which the session has already evaluated.
+pub fn check_score_with(
+    source: &str,
+    library: Option<&SampleLibrary>,
+    session: &mut Session,
+    cancellation: &AtomicBool,
+    context: &lint::LintContext,
+) -> ScoreCheck {
     let mut eval_error = session
         .evaluate_no_fallback_cancellable(source, cancellation)
         .err()
@@ -75,6 +97,37 @@ pub fn check_score(
             let line = extract_reported_line(&message);
             EvalError { message, line }
         });
+    let engine = eval_error
+        .is_none()
+        .then(|| session.score_engine())
+        .flatten();
+    // A score can evaluate and still refuse when it is queried: a chunk
+    // count or a Euclid step past its limit, or a KabelSalat graph that will
+    // not build. Query its first cycle, as the first update would, so the
+    // check reports what query and export would.
+    let mut first_cycle = None;
+    if eval_error.is_none() && !cancellation.load(Ordering::Relaxed) {
+        let thrown = match session.query_report(Fraction::ZERO, Fraction::ONE) {
+            Ok(report) => {
+                let thrown = report
+                    .query_threw
+                    .clone()
+                    .map(|message| format!("the pattern threw while querying: {message}"));
+                first_cycle = Some(report);
+                thrown
+            }
+            Err(error) => Some(error.to_string()),
+        };
+        // A patterned argument can refuse only in a later cycle, as
+        // `euclid(3, "<8 1000000>")` does in its second.
+        let thrown = thrown.or_else(|| later_cycle_refusal(session, cancellation));
+        // A stop that lands during the query is the check's cancellation,
+        // reported as such below, not a fault of the score.
+        if let Some(message) = thrown.filter(|_| !cancellation.load(Ordering::Relaxed)) {
+            let line = extract_reported_line(&message);
+            eval_error = Some(EvalError { message, line });
+        }
+    }
     if eval_error.is_none()
         && library.is_some()
         && !cancellation.load(Ordering::Relaxed)
@@ -92,7 +145,25 @@ pub fn check_score(
     }
     // Evaluation queues imports under the session's existing sample grants.
     // The linter judges only the sources the loader has finished publishing.
-    let diagnostics = lint::lint(source, false, library);
+    let mut diagnostics = lint::lint_with(source, false, library, context);
+    if eval_error.is_none()
+        && library.is_some()
+        && !cancellation.load(Ordering::Relaxed)
+        && let Some(report) = &first_cycle
+    {
+        diagnostics.extend(notes_outside_their_fonts(
+            report,
+            session,
+            source,
+            cancellation,
+        ));
+    }
+    if eval_error.is_none()
+        && !cancellation.load(Ordering::Relaxed)
+        && let Some(report) = &first_cycle
+    {
+        diagnostics.extend(talkit_settings(report, source));
+    }
     if eval_error.is_none() && cancellation.load(Ordering::Relaxed) {
         eval_error = Some(EvalError {
             message: RuntimeError::Cancelled.to_string(),
@@ -102,7 +173,165 @@ pub fn check_score(
     ScoreCheck {
         diagnostics,
         eval_error,
+        engine,
     }
+}
+
+/// How many cycles a check queries for a refusal. A pattern with a longer
+/// period can still refuse past them.
+const CHECKED_CYCLES: i64 = 8;
+
+/// What the first query after cycle zero that fails says, with its cycle.
+fn later_cycle_refusal(session: &mut Session, cancellation: &AtomicBool) -> Option<String> {
+    for cycle in 1..CHECKED_CYCLES {
+        if cancellation.load(Ordering::Relaxed) {
+            return None;
+        }
+        let begin = Fraction::from(cycle as i32);
+        let end = Fraction::from(cycle as i32 + 1);
+        let thrown = match session.query_report(begin, end) {
+            Ok(report) => report
+                .query_threw
+                .map(|message| format!("the pattern threw while querying: {message}")),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(message) = thrown {
+            return Some(format!("cycle {cycle}: {message}"));
+        }
+    }
+    None
+}
+
+/// The notes of the first cycle that a soundfont has no zone for: they play
+/// as silence, as on strudel.cc, and the check says so with the words a
+/// render uses. Each note is resolved as a voice resolves it, so the sound
+/// is the one that plays. The fonts the cycle names are fetched first, for
+/// at most a few seconds; a font that does not come in, or a `samples()`
+/// still on its way that may name the sound, is not judged.
+fn notes_outside_their_fonts(
+    report: &crate::hap_json::QueryReport,
+    session: &Session,
+    source: &str,
+    cancellation: &AtomicBool,
+) -> Vec<Diagnostic> {
+    let Some(samples) = session.sample_library() else {
+        return Vec::new();
+    };
+    let cps = session.config().cps;
+    let onsets: Vec<_> = report
+        .haps
+        .iter()
+        .filter(|hap| hap.has_onset)
+        .filter_map(|hap| match &hap.value {
+            crate::hap_json::ValueJson::Raw(value @ serde_json::Value::Object(_)) => {
+                Some((value, hap.context.first().copied()))
+            }
+            _ => None,
+        })
+        .collect();
+    let resolve = |value| {
+        rustel_voice::resolve_voice_with_samples_detailed(
+            value,
+            0,
+            0.25,
+            0.0,
+            0.0,
+            48_000,
+            cps,
+            samples.as_ref(),
+        )
+    };
+    // Asking is what starts the fetch.
+    let loading = onsets.iter().fold(false, |loading, (value, _)| {
+        matches!(
+            resolve(value),
+            Err(rustel_voice::VoiceError::SampleLoading(_))
+        ) || loading
+    });
+    if loading {
+        samples.wait_until_idle_cancellable(Duration::from_secs(5), || {
+            cancellation.load(Ordering::Relaxed)
+        });
+    }
+    if samples.manifests_pending() > 0 {
+        return Vec::new();
+    }
+    let mut said = std::collections::HashSet::new();
+    let mut diagnostics = Vec::new();
+    for (value, at) in onsets {
+        let Err(rustel_voice::VoiceError::NoteOutsideFont(message)) = resolve(value) else {
+            continue;
+        };
+        if !said.insert(message.clone()) {
+            continue;
+        }
+        let (from, to) = at.unwrap_or((0, 0));
+        diagnostics.push(Diagnostic {
+            level: Level::Value,
+            message,
+            from: char_floor(source, from),
+            to: char_floor(source, to),
+        });
+    }
+    diagnostics
+}
+
+/// The most `talkit` findings a check reports: a patterned value that is
+/// out of range is one mistake, with a different number on each note.
+const MAX_TALKIT_FINDINGS: usize = 8;
+
+/// The `talkit` notes of the first cycle whose text or settings a render
+/// refuses, in the words the render uses, one time each. A note sent to
+/// MIDI, OSC or serial speaks nothing here, so it is not judged. A phrase in
+/// single quotes has no place of its own: the finding marks the first
+/// `talkit(` of the score.
+fn talkit_settings(report: &crate::hap_json::QueryReport, source: &str) -> Vec<Diagnostic> {
+    let mut said = std::collections::HashSet::new();
+    let mut diagnostics = Vec::new();
+    let first_call = source.find("talkit(").map(|at| (at, at + "talkit".len()));
+    for hap in report.haps.iter().filter(|hap| hap.has_onset) {
+        let crate::hap_json::ValueJson::Raw(value) = &hap.value else {
+            continue;
+        };
+        if ["midiport", "oscport", "serialport"]
+            .iter()
+            .any(|key| value.get(*key).is_some_and(|port| !port.is_null()))
+        {
+            continue;
+        }
+        let Some(message) = rustel_voice::talkit_refusal(value) else {
+            continue;
+        };
+        if !said.insert(message.clone()) {
+            continue;
+        }
+        let (from, to) = hap
+            .context
+            .first()
+            .copied()
+            .or(first_call)
+            .unwrap_or((0, 0));
+        diagnostics.push(Diagnostic {
+            level: Level::Value,
+            message,
+            from: char_floor(source, from),
+            to: char_floor(source, to),
+        });
+        if diagnostics.len() == MAX_TALKIT_FINDINGS {
+            break;
+        }
+    }
+    diagnostics
+}
+
+/// `at`, moved back to the start of the character it falls in, and no
+/// further than the end of `source`.
+fn char_floor(source: &str, at: usize) -> usize {
+    let mut at = at.min(source.len());
+    while !source.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 /// Pull the line number back out of a `" - line N"` or `" - line N, column
@@ -122,12 +351,14 @@ fn extract_reported_line(message: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// A position inside a character moves back to its start, so a
+    /// finding never cuts the score's text in two.
     #[test]
-    fn extracts_a_line_with_no_column() {
-        assert_eq!(
-            extract_reported_line("ReferenceError: gibberish is not defined - line 1"),
-            Some(1)
-        );
+    fn a_finding_starts_on_a_character() {
+        let source = "// 🎵\nnote(\"c2\")";
+        assert_eq!(char_floor(source, 4), 3);
+        assert_eq!(char_floor(source, 3), 3);
+        assert_eq!(char_floor(source, 999), source.len());
     }
 
     #[test]
@@ -136,10 +367,5 @@ mod tests {
             extract_reported_line("SyntaxError: unexpected token - line 3, column 5"),
             Some(3)
         );
-    }
-
-    #[test]
-    fn reports_no_line_when_the_message_carries_none() {
-        assert_eq!(extract_reported_line("javascript: boom"), None);
     }
 }

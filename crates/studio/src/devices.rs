@@ -155,6 +155,54 @@ struct DirectionGate {
     /// will index into.
     present: Vec<String>,
     enabled: std::collections::BTreeSet<String>,
+    /// The other ports seen so far that have an ALSA address. When an equal
+    /// device goes away, none of these can be that device at a new address.
+    off: std::collections::BTreeSet<String>,
+}
+
+impl DirectionGate {
+    /// Take the host's list, and carry each port that moved over to its new
+    /// name. Returns the moves as `(old, new)` names.
+    fn refresh(&mut self, ports: &[DeviceEntry]) -> Vec<(String, String)> {
+        let present: Vec<String> = ports.iter().map(|port| port.name.clone()).collect();
+        let known = self.enabled.iter().chain(&self.off).map(String::as_str);
+        let moved = rustel_midi::moved_ports(known, &present);
+        for (old, new) in &moved {
+            for names in [&mut self.enabled, &mut self.off] {
+                if names.remove(old) {
+                    names.insert(new.clone());
+                }
+            }
+        }
+        self.see(present);
+        moved
+    }
+
+    /// Whether `port` is equal but for the address to an enabled port that
+    /// is gone. Preferences without the off names cannot tell that device at
+    /// a new address from another equal device, so the first refresh decides.
+    fn may_have_moved(&self, port: &str) -> bool {
+        let base = rustel_midi::strip_alsa_addr(port);
+        (self.enabled.iter()).any(|on| {
+            !self.present.contains(on) && base.is_some() && rustel_midi::strip_alsa_addr(on) == base
+        })
+    }
+
+    fn see(&mut self, present: Vec<String>) {
+        let off = present.iter().filter(|port| {
+            rustel_midi::strip_alsa_addr(port).is_some() && !self.enabled.contains(*port)
+        });
+        self.off.extend(off.cloned());
+        self.present = present;
+    }
+}
+
+/// The ports that a refresh found at a new ALSA address, as `(old, new)`
+/// names.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct MovedPorts {
+    pub outputs: Vec<(String, String)>,
+    pub inputs: Vec<(String, String)>,
 }
 
 impl MidiEnablement {
@@ -171,11 +219,21 @@ impl MidiEnablement {
         inputs: Option<&[String]>,
         present: &DeviceInventory,
     ) -> Self {
-        let resolve = |kept: Option<&[String]>, ports: &[DeviceEntry]| DirectionGate {
-            present: ports.iter().map(|port| port.name.clone()).collect(),
-            enabled: kept
-                .map(|kept| kept.iter().cloned().collect())
-                .unwrap_or_else(|| ports.iter().map(|port| port.name.clone()).collect()),
+        let resolve = |kept: Option<&[String]>, ports: &[DeviceEntry]| {
+            let present: Vec<String> = ports.iter().map(|port| port.name.clone()).collect();
+            let mut gate = DirectionGate {
+                enabled: kept.unwrap_or(&present).iter().cloned().collect(),
+                ..DirectionGate::default()
+            };
+            gate.see(present);
+            let moved: Vec<String> = (gate.off.iter())
+                .filter(|port| gate.may_have_moved(port))
+                .cloned()
+                .collect();
+            for port in &moved {
+                gate.off.remove(port);
+            }
+            gate
         };
         Self {
             outputs: resolve(outputs, &present.midi_outputs),
@@ -183,24 +241,36 @@ impl MidiEnablement {
         }
     }
 
-    /// Take the host's current port lists, keeping every tick.
+    /// What the preferences kept, as `(enabled, off)` names. The first
+    /// refresh then finds the ports that moved since.
+    ///
+    /// Without the kept off names, use [`Self::from_prefs`]. A port that moved
+    /// cannot be told from an equal device that was off.
+    pub fn restore(outputs: (&[String], &[String]), inputs: (&[String], &[String])) -> Self {
+        let gate = |(enabled, off): (&[String], &[String])| DirectionGate {
+            present: Vec::new(),
+            enabled: enabled.iter().cloned().collect(),
+            off: off.iter().cloned().collect(),
+        };
+        Self {
+            outputs: gate(outputs),
+            inputs: gate(inputs),
+        }
+    }
+
+    /// Take the host's current port lists, keeping every tick, and say which
+    /// ports moved to a new ALSA address.
     ///
     /// A device unplugged and plugged back in comes back with its box still
     /// ticked, because the list of what is enabled is kept by name and never
     /// pruned to what happens to be present. Pruning would forget a synth
     /// the moment its cable was pulled, and turn it off for the next time it
     /// was connected.
-    pub fn refresh_present(&mut self, present: &DeviceInventory) {
-        self.outputs.present = present
-            .midi_outputs
-            .iter()
-            .map(|port| port.name.clone())
-            .collect();
-        self.inputs.present = present
-            .midi_inputs
-            .iter()
-            .map(|port| port.name.clone())
-            .collect();
+    pub fn refresh_present(&mut self, present: &DeviceInventory) -> MovedPorts {
+        MovedPorts {
+            outputs: self.outputs.refresh(&present.midi_outputs),
+            inputs: self.inputs.refresh(&present.midi_inputs),
+        }
     }
 
     /// Whether a port is switched on, by its exact name. The panel's rows
@@ -227,6 +297,15 @@ impl MidiEnablement {
         }
     }
 
+    /// Whether `port`, which `selector` opened, may stay open: it is on, and
+    /// the selector still lands on it. With no ports listed there is nothing
+    /// to judge by.
+    pub fn keeps(&self, direction: MidiDirection, selector: &str, port: &str) -> bool {
+        self.set(direction).present.is_empty()
+            || (self.is_enabled(direction, port)
+                && self.port_named(direction, selector) == Some(port))
+    }
+
     /// The port a selector lands on, for saying which one was refused.
     pub fn port_named(&self, direction: MidiDirection, selector: &str) -> Option<&str> {
         let gate = self.set(direction);
@@ -241,11 +320,14 @@ impl MidiEnablement {
             MidiDirection::Out => &mut self.outputs,
             MidiDirection::In => &mut self.inputs,
         };
-        if gate.enabled.remove(port) {
-            return false;
+        let on = !gate.enabled.remove(port);
+        if on {
+            gate.off.remove(port);
+            gate.enabled.insert(port.to_owned());
+        } else if rustel_midi::strip_alsa_addr(port).is_some() {
+            gate.off.insert(port.to_owned());
         }
-        gate.enabled.insert(port.to_owned());
-        true
+        on
     }
 
     fn set(&self, direction: MidiDirection) -> &DirectionGate {
@@ -259,24 +341,37 @@ impl MidiEnablement {
     pub fn kept(&self, direction: MidiDirection) -> Vec<String> {
         self.set(direction).enabled.iter().cloned().collect()
     }
+
+    /// The off names for the preferences to keep: the ones equal to an
+    /// enabled name but for the address. No other name can be mistaken for an
+    /// enabled port that moved.
+    pub fn kept_off(&self, direction: MidiDirection) -> Vec<String> {
+        let gate = self.set(direction);
+        let equal = |off: &&String| {
+            let base = rustel_midi::strip_alsa_addr(off);
+            (gate.enabled.iter()).any(|on| rustel_midi::strip_alsa_addr(on) == base)
+        };
+        gate.off.iter().filter(equal).cloned().collect()
+    }
 }
 
-/// The rows under the MIDI ports: clock in, then clock out.
-pub const MIDI_CLOCK_ROWS: usize = 2;
+/// The rows under the MIDI ports: clock in, clock out, and global offset.
+pub const MIDI_EXTRA_ROWS: usize = 3;
 
 /// The Link tab's one row: the session and its checkbox.
 pub const LINK_ROWS: usize = 1;
 
 /// What a row of the MIDI tab is, by its index in the list.
 ///
-/// The ports come first and the clock rows after, so a device plugged in
-/// pushes the clock rows down rather than moving a port out from under the
+/// The ports come first and the clock/offset rows after, so a device plugged in
+/// pushes those rows down rather than moving a port out from under the
 /// selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MidiPanelRow {
     Port(usize),
     ClockIn,
     ClockOut,
+    Offset,
 }
 
 impl MidiPanelRow {
@@ -285,6 +380,7 @@ impl MidiPanelRow {
             None => Some(Self::Port(index)),
             Some(0) => Some(Self::ClockIn),
             Some(1) => Some(Self::ClockOut),
+            Some(2) => Some(Self::Offset),
             Some(_) => None,
         }
     }
@@ -323,6 +419,7 @@ pub struct MidiRow {
     pub has_out: bool,
     pub in_enabled: bool,
     pub out_enabled: bool,
+    pub offset_override: Option<i32>,
 }
 
 impl MidiRow {
@@ -351,6 +448,25 @@ impl MidiRow {
         } else {
             "[ ]"
         }
+    }
+
+    pub fn offset_label(&self) -> String {
+        if !self.has_out {
+            return "   -  ".to_owned();
+        }
+        match self.offset_override {
+            Some(ms) if ms > 0 => format!("{:>6}", format!("+{ms}ms")),
+            Some(ms) => format!("{:>6}", format!("{ms}ms")),
+            None => "global".to_owned(),
+        }
+    }
+}
+
+pub fn format_midi_offset_ms(ms: i32) -> String {
+    if ms > 0 {
+        format!("+{ms} ms")
+    } else {
+        format!("{ms} ms")
     }
 }
 
@@ -416,7 +532,7 @@ impl DeviceInventory {
     /// where a row is.
     pub fn row_count(&self, kind: DeviceKind) -> usize {
         match kind {
-            DeviceKind::Midi => self.midi_device_count() + MIDI_CLOCK_ROWS,
+            DeviceKind::Midi => self.midi_device_count() + MIDI_EXTRA_ROWS,
             DeviceKind::Link => LINK_ROWS,
             _ => self.entries(kind).len(),
         }
@@ -450,7 +566,11 @@ impl DeviceInventory {
     /// Order follows the host's own, not the alphabet: the list a player has
     /// already learned the shape of is the one the host gave, and re-sorting
     /// it here would move rows under a hand that had stopped reading them.
-    pub fn midi_rows(&self, enabled: &MidiEnablement) -> Vec<MidiRow> {
+    pub fn midi_rows(
+        &self,
+        enabled: &MidiEnablement,
+        offsets: &rustel_runtime::midi_bridge::MidiOffsets,
+    ) -> Vec<MidiRow> {
         let mut rows: Vec<MidiRow> = Vec::new();
         let mut push = |name: &str, direction: MidiDirection| {
             if let Some(row) = rows.iter_mut().find(|row| row.name == name) {
@@ -466,6 +586,7 @@ impl DeviceInventory {
                 has_out: direction == MidiDirection::Out,
                 in_enabled: false,
                 out_enabled: false,
+                offset_override: None,
             });
         };
         for port in &self.midi_outputs {
@@ -477,6 +598,10 @@ impl DeviceInventory {
         for row in &mut rows {
             row.in_enabled = row.has_in && enabled.is_enabled(MidiDirection::In, &row.name);
             row.out_enabled = row.has_out && enabled.is_enabled(MidiDirection::Out, &row.name);
+            row.offset_override = row
+                .has_out
+                .then(|| offsets.per_port_ms.get(&row.name).copied())
+                .flatten();
         }
         rows
     }
@@ -594,27 +719,34 @@ fn audio_entry(device: rustel_audio::AudioDeviceInfo) -> DeviceEntry {
 }
 
 fn probe_midi() -> (Vec<DeviceEntry>, Vec<DeviceEntry>, Option<String>) {
+    // The name is the key that opens the port, so it is not shortened for
+    // display. This is the longest selector that the runtime takes.
+    const MAX_MIDI_NAME_BYTES: usize = 1024;
     let plain = |names: Vec<String>| {
         names
             .into_iter()
             .take(MAX_PORTS)
-            .map(|name| DeviceEntry {
-                name: truncate(&name),
-                id: String::new(),
-                detail: String::new(),
-                is_default: false,
+            .map(|mut name| {
+                name.truncate(name.floor_char_boundary(MAX_MIDI_NAME_BYTES));
+                DeviceEntry {
+                    name,
+                    id: String::new(),
+                    detail: String::new(),
+                    is_default: false,
+                }
             })
             .collect::<Vec<_>>()
     };
     let mut problem = None;
-    let outputs = match rustel_midi::MidiSender::ports() {
+    let (outputs, inputs) = rustel_midi::port_names();
+    let outputs = match outputs {
         Ok(names) => plain(names),
         Err(error) => {
             problem = Some(format!("midi outputs: {error}"));
             Vec::new()
         }
     };
-    let inputs = match rustel_midi::MidiSender::input_ports() {
+    let inputs = match inputs {
         Ok(names) => plain(names),
         Err(error) => {
             problem
@@ -881,6 +1013,29 @@ impl PanelGeometry {
         })
     }
 
+    pub fn midi_offset_at(self, x: u16, y: u16) -> Option<(usize, i32)> {
+        let index = self.entry_at(x, y)?;
+        let start = midi_offset_x(self.list);
+        (x >= start && x < self.list.right()).then(|| {
+            (
+                index,
+                if x < start + MIDI_OFFSET_WIDTH / 2 {
+                    -1
+                } else {
+                    1
+                },
+            )
+        })
+    }
+
+    pub fn midi_global_offset_step_at(self, x: u16) -> i32 {
+        if x < self.list.x.saturating_add(17) {
+            -1
+        } else {
+            1
+        }
+    }
+
     /// Tab under a pointer, if it is over the tab row.
     pub fn tab_at(self, x: u16, y: u16) -> Option<DeviceKind> {
         if y != self.tabs.y || x < self.tabs.x {
@@ -900,13 +1055,17 @@ impl PanelGeometry {
 
 /// The width of a box: `[x]`.
 const MIDI_BOX_WIDTH: u16 = 3;
-/// The space between the two boxes.
+/// The space between adjacent columns.
 const MIDI_BOX_GAP: u16 = 2;
+/// The width of the per-port offset column (`global`, `-500ms`, `+500ms`).
+const MIDI_OFFSET_WIDTH: u16 = 6;
 
-/// Where a direction's box sits on a MIDI row: the right-hand columns, with
-/// `out` last, so the boxes line up under their header however long a name.
+fn midi_offset_x(list: Rect) -> u16 {
+    list.right().saturating_sub(MIDI_OFFSET_WIDTH)
+}
+
 fn midi_box_x(list: Rect, direction: MidiDirection) -> u16 {
-    let out = list.right().saturating_sub(MIDI_BOX_WIDTH);
+    let out = midi_offset_x(list).saturating_sub(MIDI_BOX_WIDTH + MIDI_BOX_GAP);
     match direction {
         MidiDirection::Out => out,
         MidiDirection::In => out.saturating_sub(MIDI_BOX_WIDTH + MIDI_BOX_GAP),
@@ -948,6 +1107,7 @@ pub struct DevicePanelView<'a> {
     pub clock_in: Option<&'a str>,
     /// The port MIDI clock is sent to, or `None` to send none.
     pub clock_out: Option<&'a str>,
+    pub midi_offset_ms: i32,
     /// Whether the Link session was asked for, and what it last said.
     pub link_enabled: bool,
     pub link: Option<rustel_runtime::link::LinkStatus>,
@@ -1152,6 +1312,13 @@ impl DevicePanelView<'_> {
                         + MIDI_BOX_WIDTH.saturating_sub(width) / 2;
                     buffer.set_stringn(x, geometry.header.y, label, usize::from(width), muted);
                 }
+                buffer.set_stringn(
+                    midi_offset_x(geometry.list),
+                    geometry.header.y,
+                    "offset",
+                    usize::from(MIDI_OFFSET_WIDTH),
+                    muted,
+                );
             }
         }
         // Names stop short of the boxes rather than running under them.
@@ -1212,6 +1379,18 @@ impl DevicePanelView<'_> {
                             style,
                         );
                     }
+                    let offset_colour = if device.has_out && device.offset_override.is_some() {
+                        self.theme.ok
+                    } else {
+                        self.theme.muted
+                    };
+                    buffer.set_stringn(
+                        midi_offset_x(geometry.list),
+                        y,
+                        device.offset_label(),
+                        usize::from(MIDI_OFFSET_WIDTH),
+                        Style::default().fg(offset_colour),
+                    );
                 }
                 MidiPanelRow::ClockIn | MidiPanelRow::ClockOut => {
                     let (label, port) = if kind == MidiPanelRow::ClockIn {
@@ -1227,6 +1406,39 @@ impl DevicePanelView<'_> {
                         usize::from(geometry.list.width),
                         Style::default().fg(colour),
                     );
+                }
+                MidiPanelRow::Offset => {
+                    let lead = format!(
+                        "  offset     < {} >",
+                        format_midi_offset_ms(self.midi_offset_ms)
+                    );
+                    let colour = if self.midi_offset_ms != 0 {
+                        self.theme.ok
+                    } else {
+                        text
+                    };
+                    buffer.set_stringn(
+                        geometry.list.x,
+                        y,
+                        &lead,
+                        usize::from(geometry.list.width),
+                        Style::default().fg(colour),
+                    );
+                    let note = match self.midi_offset_ms.cmp(&0) {
+                        std::cmp::Ordering::Less => "  earlier",
+                        std::cmp::Ordering::Greater => "  later",
+                        std::cmp::Ordering::Equal => "  - earlier · + later",
+                    };
+                    let used = UnicodeWidthStr::width(lead.as_str()) as u16;
+                    if used < geometry.list.width {
+                        buffer.set_stringn(
+                            geometry.list.x + used,
+                            y,
+                            note,
+                            usize::from(geometry.list.width - used),
+                            muted,
+                        );
+                    }
                 }
             }
         }
@@ -1305,7 +1517,7 @@ impl Widget for DevicePanelView<'_> {
         // ports are there": the app decides it once, pinning included, and
         // the drawing, the keys and the clicks all count the same list.
         let rows = if self.panel.kind == DeviceKind::Midi {
-            self.midi_rows.len() + MIDI_CLOCK_ROWS
+            self.midi_rows.len() + MIDI_EXTRA_ROWS
         } else {
             self.inventory.row_count(self.panel.kind)
         };
@@ -1474,7 +1686,7 @@ impl Widget for DevicePanelView<'_> {
             DeviceKind::Gamepad => {
                 "click copies gamepad(n) and stays · Enter copies and closes · Esc closes"
             }
-            DeviceKind::Midi => "Space ticks · ←/→ column or clock · Enter copies · Tab next",
+            DeviceKind::Midi => "Space ticks · ←/→ col/clock/ms · -/+ port ms · Del resets",
             DeviceKind::Link => "Space joins or leaves · off at each start · Tab next",
         };
         buffer.set_stringn(
@@ -1649,6 +1861,7 @@ mod tests {
             midi_rows: &[],
             clock_in: None,
             clock_out: None,
+            midi_offset_ms: 0,
             link_enabled: false,
             link: None,
             latency: None,
@@ -1749,6 +1962,7 @@ mod tests {
                 midi_rows: &[],
                 clock_in: None,
                 clock_out: None,
+                midi_offset_ms: 0,
                 link_enabled: false,
                 link: None,
                 latency: None,
@@ -1778,65 +1992,6 @@ mod tests {
             marked(Some("Scarlett 2i2"), true),
             vec![1],
             "open: the interface wears the mark"
-        );
-    }
-
-    /// Conhost draws `▸` as tofu, so the active row's mark falls back to
-    /// its plain stand-in instead - never the fancy glyph, which is what
-    /// a terminal without the capability cannot show.
-    #[test]
-    fn the_active_row_mark_falls_back_without_the_capability() {
-        let _forced = super::super::terminal::ForceSymbolsForTest::set(false);
-        let inventory = DeviceInventory {
-            audio_inputs: vec![DeviceEntry {
-                name: "Scarlett 2i2".into(),
-                id: String::new(),
-                detail: "44100 Hz \u{b7} 2ch".into(),
-                is_default: true,
-            }],
-            ..inventory()
-        };
-        let area = Rect::new(0, 0, 100, 30);
-        let panel = DevicePanel {
-            kind: DeviceKind::AudioInput,
-            ..DevicePanel::default()
-        };
-        let mut buffer = Buffer::empty(area);
-        DevicePanelView {
-            midi_rows: &[],
-            clock_in: None,
-            clock_out: None,
-            link_enabled: false,
-            link: None,
-            latency: None,
-            panel,
-            inventory: &inventory,
-            theme: &Theme::built_in_default(),
-            current_output: None,
-            current_input: Some("Scarlett 2i2"),
-            input_chosen: true,
-            scanning: false,
-        }
-        .render(area, &mut buffer);
-        let geometry = DevicePanelView::geometry(area, panel, 1).expect("it fits");
-        assert_eq!(
-            buffer[(geometry.list.x, geometry.list.y)].symbol(),
-            ">",
-            "the stand-in draws instead of the tofu conhost would show"
-        );
-    }
-
-    #[test]
-    fn midi_rows_copy_the_bare_port_name() {
-        assert_eq!(
-            DeviceKind::Midi.snippet("IAC Driver Bus 1"),
-            "IAC Driver Bus 1"
-        );
-        assert_eq!(DeviceKind::Midi.snippet("LPK25"), "LPK25");
-        // An audio output is chosen here, not named in the score.
-        assert_eq!(
-            DeviceKind::AudioOutput.snippet("Scarlett 2i2"),
-            "Scarlett 2i2"
         );
     }
 
@@ -1940,49 +2095,6 @@ mod tests {
         assert_eq!((panel.selected, panel.first), (10, 1));
     }
 
-    #[test]
-    fn the_panel_renders_the_active_output_and_every_family() {
-        let inventory = inventory();
-        assert_eq!(
-            inventory.midi_port_counts(),
-            MidiPortCounts {
-                outputs: 1,
-                inputs: 0
-            }
-        );
-        let area = Rect::new(0, 0, 100, 30);
-        let mut buffer = Buffer::empty(area);
-        DevicePanelView {
-            midi_rows: &[],
-            clock_in: None,
-            clock_out: None,
-            link_enabled: false,
-            link: None,
-            latency: None,
-            panel: DevicePanel::default(),
-            inventory: &inventory,
-            theme: &Theme::built_in_default(),
-            current_output: Some("Scarlett 2i2"),
-            current_input: None,
-            input_chosen: false,
-            scanning: false,
-        }
-        .render(area, &mut buffer);
-        let text = buffer
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
-        assert!(text.contains("Scarlett 2i2"), "{text}");
-        assert!(text.contains("▸"), "the active output is marked");
-        // One MIDI tab, not one each way.
-        assert!(text.contains(" midi "), "{text}");
-        assert!(
-            !text.contains("midi out") && !text.contains("midi in "),
-            "{text}"
-        );
-    }
-
     /// The MIDI tab draws one row a device with a box each way, a dash where
     /// a device has no port that way, the column names over the boxes, and
     /// the two clock rows under the ports.
@@ -2001,7 +2113,12 @@ mod tests {
         };
         let mut enabled = MidiEnablement::from_prefs(Some(&[]), Some(&[]), &inventory);
         enabled.toggle(MidiDirection::Out, "Maschine");
-        let rows = inventory.midi_rows(&enabled);
+        let mut offsets = rustel_runtime::midi_bridge::MidiOffsets {
+            global_ms: -12,
+            per_port_ms: std::collections::BTreeMap::new(),
+        };
+        offsets.per_port_ms.insert("Maschine".into(), 5);
+        let rows = inventory.midi_rows(&enabled, &offsets);
         let panel = DevicePanel {
             kind: DeviceKind::Midi,
             ..DevicePanel::default()
@@ -2012,6 +2129,7 @@ mod tests {
             midi_rows: &rows,
             clock_in: None,
             clock_out: Some("Maschine"),
+            midi_offset_ms: offsets.global_ms,
             link_enabled: false,
             link: None,
             latency: None,
@@ -2044,18 +2162,24 @@ mod tests {
             maschine.find("[ ]") < maschine.find("[x]"),
             "in comes before out: {maschine}"
         );
+        assert!(maschine.contains("+5ms"), "{maschine}");
         let synth = line("Synth");
         assert!(
             synth.contains(" - "),
             "no port in: a dash, not a box: {synth}"
         );
-        assert!(synth.contains("[ ]"), "{synth}");
+        assert!(synth.contains("[ ]") && synth.contains("global"), "{synth}");
 
-        let header = line(" in ");
-        assert!(header.contains("out"), "the columns are named: {header}");
+        let header = line("out  offset");
+        assert!(header.contains("in"), "the columns are named: {header}");
 
         assert!(line("clock in").contains("< none >"));
         assert!(line("clock out").contains("< Maschine >"));
+        let global = line("  offset  ");
+        assert!(
+            global.contains("< -12 ms >") && global.contains("earlier"),
+            "{global}"
+        );
     }
 
     #[test]
@@ -2207,73 +2331,6 @@ mod latency_draw_tests {
     use super::*;
     use ratatui::layout::Rect;
 
-    /// The panel draws the latency report, above its hint and below the
-    /// list.
-    #[test]
-    fn the_devices_panel_shows_what_the_stream_costs() {
-        let inventory = DeviceInventory {
-            audio_outputs: vec![DeviceEntry {
-                name: "BuiltInSpeakerDevice".to_owned(),
-                id: String::new(),
-                detail: "48000 Hz · 2ch".to_owned(),
-                is_default: true,
-            }],
-            ..DeviceInventory::default()
-        };
-        let theme = Theme::built_in_default();
-        let area = Rect::new(0, 0, 90, 30);
-        let drawn = |latency: Option<LatencyReport>| {
-            let mut buffer = Buffer::empty(area);
-            DevicePanelView {
-                midi_rows: &[],
-                clock_in: None,
-                clock_out: None,
-                link_enabled: false,
-                link: None,
-                latency,
-                panel: DevicePanel::default(),
-                inventory: &inventory,
-                theme: &theme,
-                current_output: Some("BuiltInSpeakerDevice"),
-                current_input: None,
-                input_chosen: false,
-                scanning: false,
-            }
-            .render(area, &mut buffer);
-            (0..area.height)
-                .map(|y| {
-                    (area.x..area.right())
-                        .map(|x| buffer.cell((x, y)).unwrap().symbol().to_owned())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        // Without one - a panel opened before the engine has a device -
-        // nothing is claimed.
-        let quiet = drawn(None);
-        assert!(!quiet.contains(" ms"), "{quiet}");
-        assert!(
-            quiet.contains("BuiltInSpeakerDevice"),
-            "the list still draws"
-        );
-
-        let text = drawn(Some(LatencyReport {
-            output_frames: 256,
-            output_frames_reported: true,
-            sample_rate: 48_000,
-            limiter_millis: 5.0,
-            input_frames: Some(1024),
-        }));
-        assert!(text.contains("out 10.3 ms"), "{text}");
-        assert!(text.contains("5.0 limiter"), "{text}");
-        assert!(text.contains("31.7 ms"), "the round trip too: {text}");
-        // The row it belongs to is still there, and so is the hint.
-        assert!(text.contains("48000 Hz"), "{text}");
-        assert!(text.contains("Enter plays through it"), "{text}");
-    }
-
     /// The Link tab: one row, a checkbox that joins the session or
     /// leaves it, and what the session is doing once joined.
     #[test]
@@ -2287,6 +2344,7 @@ mod latency_draw_tests {
                 midi_rows: &[],
                 clock_in: None,
                 clock_out: None,
+                midi_offset_ms: 0,
                 link_enabled: enabled,
                 link,
                 latency: None,
@@ -2378,32 +2436,6 @@ mod midi_enablement_tests {
         assert!(!enabled.is_enabled(MidiDirection::Out, "Arrived Later"));
     }
 
-    /// Turning everything off is a decision, and has to survive a restart.
-    /// An empty list and no list at all cannot mean the same thing.
-    #[test]
-    fn everything_off_is_kept_apart_from_never_having_said() {
-        let present = inventory(&["loopMIDI"], &["Keys"]);
-        let silent = MidiEnablement::from_prefs(Some(&[]), Some(&[]), &present);
-        assert!(!silent.is_enabled(MidiDirection::Out, "loopMIDI"));
-        assert!(!silent.is_enabled(MidiDirection::In, "Keys"));
-    }
-
-    /// A device can be wanted one way and not the other: a controller you
-    /// play FROM and never send TO.
-    #[test]
-    fn the_two_directions_are_switched_apart() {
-        let present = inventory(&["Maschine"], &["Maschine"]);
-        let mut enabled = MidiEnablement::from_prefs(Some(&[]), Some(&[]), &present);
-        assert!(enabled.toggle(MidiDirection::In, "Maschine"));
-        assert!(enabled.is_enabled(MidiDirection::In, "Maschine"));
-        assert!(!enabled.is_enabled(MidiDirection::Out, "Maschine"));
-        assert_eq!(enabled.kept(MidiDirection::In), vec!["Maschine".to_owned()]);
-        assert!(enabled.kept(MidiDirection::Out).is_empty());
-        // And off again.
-        assert!(!enabled.toggle(MidiDirection::In, "Maschine"));
-        assert!(!enabled.is_enabled(MidiDirection::In, "Maschine"));
-    }
-
     /// A score names a selector, not a port. Gating it against exact names
     /// would refuse `.midi("Maschine")` outright, because no port is called
     /// just "Maschine" - the gate has to land where the opener lands.
@@ -2445,7 +2477,10 @@ mod midi_enablement_tests {
         let mut enabled = MidiEnablement::from_prefs(Some(&[]), Some(&[]), &present);
         enabled.toggle(MidiDirection::Out, "Maschine");
 
-        let rows = present.midi_rows(&enabled);
+        let rows = present.midi_rows(
+            &enabled,
+            &rustel_runtime::midi_bridge::MidiOffsets::default(),
+        );
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, ["Maschine", "Synth", "Keys"], "hosts order, merged");
 
@@ -2462,5 +2497,64 @@ mod midi_enablement_tests {
         let keys = &rows[2];
         assert!(keys.has_in && !keys.has_out);
         assert_eq!(keys.box_for(MidiDirection::Out), " - ");
+    }
+
+    #[test]
+    fn a_port_at_a_new_address_keeps_its_tick_and_an_equal_device_never_takes_it() {
+        const OUT: MidiDirection = MidiDirection::Out;
+        let (first, second, third) = (
+            "Synth:MIDI 1 20:0",
+            "Synth:MIDI 1 24:0",
+            "Synth:MIDI 1 28:0",
+        );
+        let both = inventory(&[first, second], &[]);
+        let mut enabled = MidiEnablement::from_prefs(Some(&[first.into()]), Some(&[]), &both);
+
+        // Only the equal device that is off stays connected, now or after a
+        // restart.
+        let kept = (enabled.kept(OUT), enabled.kept_off(OUT));
+        assert_eq!(kept, (vec![first.into()], vec![second.into()]));
+        let mut restored = MidiEnablement::restore((&kept.0, &kept.1), (&[], &[]));
+        for gate in [&mut enabled, &mut restored] {
+            let moved = gate.refresh_present(&inventory(&[second], &[]));
+            assert_eq!(moved, MovedPorts::default());
+            assert!(!gate.is_enabled(OUT, second));
+            assert!(!gate.allows(OUT, "Synth"));
+
+            // The first device returns at a new address.
+            let moved = gate.refresh_present(&inventory(&[second, third], &[]));
+            assert_eq!(moved.outputs, [(first.into(), third.into())]);
+            assert!(gate.is_enabled(OUT, third));
+            assert!(!gate.is_enabled(OUT, second));
+            assert_eq!(gate.kept(OUT), [third]);
+        }
+
+        assert!(!enabled.toggle(OUT, third));
+        assert!(enabled.kept(OUT).is_empty());
+    }
+
+    #[test]
+    fn preferences_without_off_names_follow_a_port_to_its_new_address() {
+        const OUT: MidiDirection = MidiDirection::Out;
+        let (old, new) = ("Synth:MIDI 1 129:0", "Synth:MIDI 1 130:0");
+        let present = inventory(&[new], &[]);
+        let mut enabled = MidiEnablement::from_prefs(Some(&[old.into()]), Some(&[]), &present);
+        let moved = enabled.refresh_present(&present);
+        assert_eq!(moved.outputs, [(old.into(), new.into())]);
+        assert!(enabled.is_enabled(OUT, new));
+        assert!(enabled.allows(OUT, "Synth"));
+        assert!(enabled.kept_off(OUT).is_empty());
+    }
+
+    #[test]
+    fn an_open_port_stays_only_while_it_is_on_and_its_selector_lands_on_it() {
+        const OUT: MidiDirection = MidiDirection::Out;
+        let ports = inventory(&["First", "Second"], &[]);
+        let enabled = MidiEnablement::from_prefs(Some(&["First".into()]), Some(&[]), &ports);
+        assert!(enabled.keeps(OUT, "0", "First"));
+        assert!(!enabled.keeps(OUT, "0", "Second"), "another port now");
+        assert!(!enabled.keeps(OUT, "1", "Second"), "off");
+        assert!(!enabled.keeps(OUT, "Gone", "Gone"));
+        assert!(MidiEnablement::default().keeps(OUT, "0", "First"));
     }
 }

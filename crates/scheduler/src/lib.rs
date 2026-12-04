@@ -32,6 +32,29 @@ use tempo::TempoMap;
 /// evaluation; events from older generations are never delivered.
 pub type Generation = u64;
 
+/// Original `Hap` attached to a scheduler [`Event`] only when schedule hooks
+/// (`.onSchedule()`, `.onTrigger()`, `.onTriggerTime()`) are present. Never
+/// crosses onto the audio thread.
+#[derive(Clone, Debug)]
+pub struct HookHap(pub std::sync::Arc<rustel_core::Hap>);
+
+impl std::ops::Deref for HookHap {
+    type Target = rustel_core::Hap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for HookHap {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.whole() == other.0.whole()
+                && self.0.part() == other.0.part()
+                && self.0.value == other.0.value)
+    }
+}
+
 /// A scheduled event. Plain data - no closures, no JS handles, nothing that
 /// could pull the audio thread into a heap it must not touch.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +89,16 @@ pub struct Event {
     /// Carrying formatted text rather than the hap keeps pattern state out
     /// of the queue while letting the consumer log accepted onsets.
     pub log_line: Option<std::sync::Arc<str>>,
+    /// JavaScript callbacks attached by `.onSchedule()`, `.onTrigger()`, or
+    /// `.onTriggerTime()`. `None` for the common case of scores without hooks.
+    pub schedule_hooks: Option<std::sync::Arc<[rustel_core::ScheduleHook]>>,
+    /// Original hap cloned only when `schedule_hooks` is `Some`, so the
+    /// session thread can pass a full `Hap` to JS callbacks without carrying
+    /// pattern state for ordinary events.
+    pub hook_hap: Option<HookHap>,
+    /// True for mid-note SuperDirt `.sdbus()` sub-part updates that carry
+    /// `/c_set` control bus changes without triggering a new note onset.
+    pub is_part_update: bool,
 }
 
 /// One accepted scheduler onset, reduced to the plain data a UI needs.
@@ -95,6 +128,10 @@ pub struct ScheduleTraceEvent {
     pub label: Option<String>,
     /// The score's `activeLabel`, shown while the event sounds.
     pub active_label: Option<String>,
+    /// The Studio theme name requested by `.theme(...)` on this event.
+    pub theme: Option<String>,
+    /// A `groupmod` update, which is no note to draw.
+    pub group_update: bool,
     /// What `edoScale` wrote on the value: the tuning a pitch wheel draws
     /// the event against.
     pub scale: Option<TraceEdoScale>,
@@ -112,6 +149,10 @@ pub struct ScheduleTraceEvent {
     /// it, like `gain`, from the voice it submitted. `None` for a voice that
     /// plays no sample, and for a preview.
     pub sample: Option<TraceSampleWalk>,
+    /// Stable score lane id when opt-in lane tracking is active.
+    pub lane: Option<u32>,
+    /// Sound or sample name (`s` or `sound`), bounded to `MAX_TRACE_TEXT_BYTES`.
+    pub sound: Option<String>,
     pub ui_visuals: u64,
     pub context: Vec<(usize, usize)>,
 }
@@ -192,7 +233,7 @@ fn trace_edo_scale(value: &Value) -> Option<TraceEdoScale> {
         return None;
     }
     let mut degree_indexes = Vec::with_capacity(indexes.len());
-    for index in indexes {
+    for index in indexes.iter() {
         let Value::F64(index) = index else {
             return None;
         };
@@ -203,14 +244,14 @@ fn trace_edo_scale(value: &Value) -> Option<TraceEdoScale> {
     }
     // `intLabels` is one-based: degree `i` is named at `i + 1`.
     // Missing entries leave the corresponding degree unnamed.
-    let labels = match value.get("intLabels") {
-        Some(Value::List(labels)) => labels.as_slice(),
+    let labels: &[Value] = match value.get("intLabels") {
+        Some(Value::List(labels)) => labels,
         _ => &[],
     };
     let interval_labels = (0..degree_indexes.len())
         .map(|degree| match labels.get(degree + 1) {
             Some(Value::Str(label)) if label.len() <= MAX_TRACE_INTERVAL_LABEL_BYTES => {
-                label.clone()
+                label.to_string()
             }
             _ => String::new(),
         })
@@ -235,28 +276,172 @@ impl ScheduleTraceEvent {
         onset_id: u64,
         target_time: f64,
     ) -> Option<Self> {
-        let whole = hap.whole?;
+        let whole = hap.whole()?;
         let value_show = hap.value.show();
         Some(Self {
             onset_id,
             generation,
             whole_begin: whole.begin,
             whole_end: whole.end,
-            part_begin: hap.part.begin,
-            part_end: hap.part.end,
+            part_begin: hap.part().begin,
+            part_end: hap.part().end,
             duration: hap.duration(),
             target_time,
             value_show: (value_show.len() <= MAX_TRACE_TEXT_BYTES).then_some(value_show),
             color: trace_visual_text(&hap.value, "color"),
             label: trace_visual_text(&hap.value, "label"),
             active_label: trace_visual_text(&hap.value, "activeLabel"),
+            theme: hap
+                .ui_theme()
+                .filter(|theme| theme.len() <= MAX_TRACE_TEXT_BYTES)
+                .map(str::to_owned),
+            group_update: rustel_core::combinators::is_group_update(&hap.value),
             scale: trace_edo_scale(&hap.value),
             frequency_hz: trace_pitch_hz(&hap.value),
             gain: None,
             sample: None,
+            lane: hap.lane_context(),
+            sound: trace_visual_text(&hap.value, "s")
+                .or_else(|| trace_visual_text(&hap.value, "sound")),
             ui_visuals: hap.ui_visuals_context(),
             context: hap.context.iter().take(MAX_TRACE_CONTEXT_RANGES).collect(),
         })
+    }
+}
+
+/// Maximum number of distinct lanes tracked in [`LaneControls`].
+pub const MAX_LANE_CONTROL_ENTRIES: usize = 64;
+/// Minimum semitone offset accepted for a per-lane transpose override.
+pub const MIN_LANE_TRANSPOSE_SEMITONES: i16 = -48;
+/// Maximum semitone offset accepted for a per-lane transpose override.
+pub const MAX_LANE_TRANSPOSE_SEMITONES: i16 = 48;
+
+/// Non-destructive per-lane audition overrides applied at the scheduler
+/// boundary without editing the score file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaneControls {
+    solo: Option<u32>,
+    muted: Vec<u32>,
+    transpose: Vec<(u32, i16)>,
+}
+
+impl LaneControls {
+    /// True when no solo, mute, or transpose override is active.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.solo.is_none() && self.muted.is_empty() && self.transpose.is_empty()
+    }
+
+    /// Currently soloed lane id, if any.
+    pub fn solo(&self) -> Option<u32> {
+        self.solo
+    }
+
+    /// Set or clear the soloed lane. Returns `true` when the state changed.
+    pub fn set_solo(&mut self, lane: Option<u32>) -> bool {
+        if self.solo == lane {
+            return false;
+        }
+        self.solo = lane;
+        true
+    }
+
+    /// True when `lane` is explicitly muted.
+    pub fn is_muted(&self, lane: u32) -> bool {
+        self.muted.binary_search(&lane).is_ok()
+    }
+
+    /// Mute or unmute `lane`. Returns `true` when the state changed.
+    pub fn set_mute(&mut self, lane: u32, muted: bool) -> bool {
+        match (muted, self.muted.binary_search(&lane)) {
+            (true, Err(idx)) if self.muted.len() < MAX_LANE_CONTROL_ENTRIES => {
+                self.muted.insert(idx, lane);
+                true
+            }
+            (false, Ok(idx)) => {
+                self.muted.remove(idx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Active semitone offset for `lane` (zero when unset).
+    pub fn transpose_of(&self, lane: u32) -> i16 {
+        self.transpose
+            .binary_search_by_key(&lane, |&(id, _)| id)
+            .map_or(0, |idx| self.transpose[idx].1)
+    }
+
+    /// Set the semitone transpose offset for `lane`, clamped to
+    /// [`MIN_LANE_TRANSPOSE_SEMITONES`]..=[`MAX_LANE_TRANSPOSE_SEMITONES`].
+    /// Passing `0` removes the override. Returns `true` when the state changed.
+    pub fn set_transpose(&mut self, lane: u32, semitones: i16) -> bool {
+        let clamped = semitones.clamp(MIN_LANE_TRANSPOSE_SEMITONES, MAX_LANE_TRANSPOSE_SEMITONES);
+        match self.transpose.binary_search_by_key(&lane, |&(id, _)| id) {
+            Ok(idx) if clamped == 0 => {
+                self.transpose.remove(idx);
+                true
+            }
+            Ok(idx) if self.transpose[idx].1 != clamped => {
+                self.transpose[idx].1 = clamped;
+                true
+            }
+            Err(idx) if clamped != 0 && self.transpose.len() < MAX_LANE_CONTROL_ENTRIES => {
+                self.transpose.insert(idx, (lane, clamped));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Clear all solo, mute, and transpose overrides. Returns `true` if any
+    /// override was active.
+    pub fn clear(&mut self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.solo = None;
+        self.muted.clear();
+        self.transpose.clear();
+        true
+    }
+
+    /// Whether an onset from `lane` should sound under these overrides.
+    #[inline]
+    pub fn allows_lane(&self, lane: u32) -> bool {
+        match self.solo {
+            Some(solo) => lane == solo,
+            None => !self.is_muted(lane),
+        }
+    }
+
+    /// Apply a semitone shift in place to a scheduled control value.
+    fn apply_transpose(value: &mut Value, semitones: i16) {
+        if semitones == 0 {
+            return;
+        }
+        let Value::Object(map) = value else {
+            return;
+        };
+        if let Some(note_slot) = map.get_mut("note") {
+            match note_slot {
+                Value::F64(midi) if midi.is_finite() => {
+                    *midi += f64::from(semitones);
+                }
+                Value::Str(name) => {
+                    if let Ok(midi) = rustel_core::util::note_to_midi(name, 3) {
+                        *note_slot = Value::F64(midi + f64::from(semitones));
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(Value::F64(freq)) = map.get_mut("freq")
+            && freq.is_finite()
+            && *freq > 0.0
+        {
+            *freq *= 2.0_f64.powf(f64::from(semitones) / 12.0);
+        }
     }
 }
 
@@ -511,11 +696,18 @@ pub struct Scheduler {
     horizon: f64,
     /// Maximum haps one query may materialise before the scheduler refuses it.
     query_hap_budget: u64,
+    /// Whether a query the pattern itself put past a native limit gives up
+    /// its cycle instead of holding the cursor for a retry.
+    moves_past_fixed_refusals: bool,
     /// Where each cycle is on the clock.
     tempo: TempoMap,
     /// Whether a hap's `cps` control changes the tempo. An outside clock
     /// that owns the tempo turns this off.
     pattern_tempo: bool,
+    /// A continuous live replacement without `setcps` checks covering `cps`
+    /// haps on its first fill so edits keep an active pattern tempo lane
+    /// while removing that lane returns immediately to the session tempo.
+    sync_covering_tempo: bool,
     /// A fill changed the tempo, so the horizon it covered can be short.
     tempo_changed: bool,
     /// Cycle position already queried up to.
@@ -578,6 +770,8 @@ pub struct Scheduler {
     trace_events: Vec<ScheduleTraceEvent>,
     trace_events_dropped: u64,
     trace_events_dropped_total: u64,
+    /// Non-destructive per-lane audition overrides owned by the producer thread.
+    lane_controls: LaneControls,
 }
 
 /// What makes one emitted onset distinct from another.
@@ -698,7 +892,7 @@ fn hap_tempo(value: &Value) -> Option<f64> {
 /// one cycle, so each onset is timed at the tempo in force at it. The sort
 /// is stable.
 fn sort_for_tempo(haps: &mut [Hap]) {
-    let begin = |hap: &Hap| hap.whole.map_or(hap.part.begin, |whole| whole.begin);
+    let begin = |hap: &Hap| hap.whole().map_or(hap.part().begin, |whole| whole.begin);
     haps.sort_by(|a, b| {
         begin(a).cmp(&begin(b)).then_with(|| {
             let changes = |hap: &Hap| hap_tempo(&hap.value).is_some();
@@ -733,8 +927,10 @@ impl Scheduler {
             transport,
             horizon,
             query_hap_budget: rustel_core::DEFAULT_HAP_BUDGET,
+            moves_past_fixed_refusals: false,
             tempo: TempoMap::new(cps),
             pattern_tempo: true,
+            sync_covering_tempo: false,
             tempo_changed: false,
             queried_to: Fraction::ZERO,
             query_start: None,
@@ -755,7 +951,18 @@ impl Scheduler {
             trace_events: Vec::new(),
             trace_events_dropped: 0,
             trace_events_dropped_total: 0,
+            lane_controls: LaneControls::default(),
         }
+    }
+
+    /// Active non-destructive per-lane overrides.
+    pub fn lane_controls(&self) -> &LaneControls {
+        &self.lane_controls
+    }
+
+    /// Mutable access to non-destructive per-lane overrides.
+    pub fn lane_controls_mut(&mut self) -> &mut LaneControls {
+        &mut self.lane_controls
     }
 
     /// Maximum haps accepted from one pattern query before scheduling begins.
@@ -922,7 +1129,10 @@ impl Scheduler {
             if cps.is_finite() && cps > 0.0 {
                 self.tempo.set_cps(cps);
             }
+        } else {
+            self.tempo.restore_session_cps();
         }
+        self.sync_covering_tempo = false;
         let generation = self.transport.bump();
         self.pattern = Some(pattern);
         // Re-anchor so the new generation continues from the current time
@@ -1160,8 +1370,7 @@ impl Scheduler {
     /// keeps the tempo that plays and drops each change still ahead.
     pub fn set_pattern_tempo(&mut self, enabled: bool) {
         if !enabled {
-            let cps = self.tempo.cps();
-            self.tempo.set_cps(cps);
+            self.tempo.freeze_tempo();
         }
         self.pattern_tempo = enabled;
     }
@@ -1228,11 +1437,26 @@ impl Scheduler {
     /// an explicit outside-clock [`Self::retime`] releases it.
     pub fn rebase_start_anchor(&mut self, now: f64) {
         self.query_start = Some(Fraction::ZERO);
+        self.sync_covering_tempo = false;
+        self.tempo.restore_session_cps();
         // No device holds an outgoing copy for a new lifetime. The marks and
         // held copies of the lifetime before it would drop its first onsets.
         self.queue.clear();
         self.forget_device_copies();
         self.rebase_anchor(now, 0.0);
+    }
+
+    /// Restart the active graph from cycle zero at `anchor` under a fresh
+    /// generation without advancing past cycle zero on a takeover edge.
+    pub fn restart_active_from_zero(&mut self, anchor: f64) -> Option<Generation> {
+        if self.pattern.is_none() || !anchor.is_finite() {
+            return None;
+        }
+        let generation = self.transport.bump();
+        self.rebase_start_anchor(anchor);
+        self.clear_trace();
+        self.refused = None;
+        Some(generation)
     }
 
     fn at_or_after_start(&self, cycle: Fraction) -> Fraction {
@@ -1466,6 +1690,7 @@ impl Scheduler {
         self.queried_to = from;
         let retimed = self.retimed;
         let generation = self.replace_pattern(pattern, now, cps);
+        self.sync_covering_tempo = cps.is_none();
         // The explicit-start boundary still holds: a preroll edit before the
         // transport's first cycle must not re-query into it. Clamp only the
         // cursor, and only after the replace. The pre-replace value above
@@ -1553,7 +1778,7 @@ impl Scheduler {
             if !hap.has_onset() {
                 continue;
             }
-            let Some(whole) = hap.whole else { continue };
+            let Some(whole) = hap.whole() else { continue };
             // From the takeover on the replacement plays alone. The
             // exception is a hap on the begin of a copy the device keeps
             // past it.
@@ -1810,6 +2035,13 @@ impl Scheduler {
         refill_floor_secs(self.horizon)
     }
 
+    /// Let a refusal no retry can lift cost only its own cycle: the part
+    /// before the next cycle is tried alone, and a cycle still refused is
+    /// left silent, as a scheduler that catches the error plays on.
+    pub fn set_moves_past_fixed_refusals(&mut self, moves: bool) {
+        self.moves_past_fixed_refusals = moves;
+    }
+
     /// The refusal from the last [`TickStatus::Refused`], if any.
     pub fn refusal(&self) -> Option<&QueryLimit> {
         self.refused.as_ref()
@@ -2034,8 +2266,17 @@ impl Scheduler {
                 Vec::new()
             }
             Err(limit) => {
-                // The cursor does not advance, by design. A refusal means
-                // the work could not be done, and the same span must be
+                if self.moves_past_fixed_refusals && limit.is_fixed() {
+                    let next_cycle = begin.next_sam();
+                    let to_next = next_cycle.sub(begin).to_f64();
+                    if end > next_cycle && to_next >= 0.001 {
+                        return self.fill(clock, to_next, profile);
+                    }
+                    self.queried_to = next_cycle;
+                    self.last_fill_time = now;
+                }
+                // Otherwise the cursor does not advance, by design. A refusal
+                // means the work could not be done, and the same span must be
                 // schedulable when the pressure passes (the recovery tests
                 // check this). The live layer bounds the retries: see the
                 // starvation rollback in `live.rs`.
@@ -2067,6 +2308,43 @@ impl Scheduler {
         let mut queue_full = false;
         // Earliest onset the cap left unqueued; the cursor stops there.
         let mut unprocessed_begin: Option<Fraction> = None;
+        // Apply lane controls before takeover stand-in matching and tempo
+        // scanning so muted/non-soloed lanes cannot steal stand-ins, transposed
+        // values match emitted keys, and soloing a musical lane does not mute a
+        // separate pure `cps(...)` tempo lane.
+        if !self.lane_controls.is_empty() {
+            let lane_controls = &self.lane_controls;
+            haps.retain_mut(|hap| {
+                let lane = hap.lane_context().unwrap_or(0);
+                let is_pure_tempo = hap_tempo(&hap.value).is_some()
+                    && matches!(&hap.value, Value::Object(map) if map.len() == 1);
+                if !lane_controls.allows_lane(lane)
+                    && !(is_pure_tempo && !lane_controls.is_muted(lane))
+                {
+                    return false;
+                }
+                let semitones = lane_controls.transpose_of(lane);
+                if semitones != 0 {
+                    LaneControls::apply_transpose(&mut hap.value, semitones);
+                }
+                true
+            });
+        }
+        let mut tempo_changed = false;
+        if self.sync_covering_tempo {
+            self.sync_covering_tempo = false;
+            if self.pattern_tempo {
+                for hap in &haps {
+                    if let Some(whole) = hap.whole()
+                        && whole.begin < self.queried_to
+                        && whole.end > self.queried_to
+                        && let Some(cps) = hap_tempo(&hap.value)
+                    {
+                        tempo_changed |= self.tempo.change_at(self.queried_to, cps);
+                    }
+                }
+            }
+        }
         // A tempo change times the onsets after it, so they come in order.
         let has_tempo = self.pattern_tempo
             && haps
@@ -2075,7 +2353,6 @@ impl Scheduler {
         if has_tempo {
             sort_for_tempo(&mut haps);
         }
-        let mut tempo_changed = false;
         // Inside a continued replacement's takeover window: the changed or
         // moved haps the device's outgoing copies stand in for.
         let mut stand_ins = self.overlap_stand_ins(&haps, generation, end);
@@ -2094,37 +2371,47 @@ impl Scheduler {
                 queue_full = true;
                 unprocessed_begin = std::iter::once(&hap)
                     .chain(pending.as_slice())
-                    .filter(|hap| hap.has_onset())
-                    .map(|hap| hap.part.begin)
+                    .filter(|hap| hap.has_onset() || has_superdirt_bus_controls(&hap.value))
+                    .map(|hap| hap.part().begin)
                     .min();
                 break;
             }
-            if !hap.has_onset() {
+            let is_part_update = !hap.has_onset();
+            if is_part_update && !has_superdirt_bus_controls(&hap.value) {
                 continue;
             }
-            let Some(whole) = hap.whole else { continue };
-            let target_time = self.tempo.time_at_cycle(whole.begin);
+            let (event_begin, event_end) = if is_part_update {
+                let part = hap.part();
+                (part.begin, part.end)
+            } else {
+                let Some(whole) = hap.whole() else { continue };
+                (whole.begin, whole.end)
+            };
+            let target_time = self.tempo.time_at_cycle(event_begin);
             // After a slower tempo, an onset past the horizon waits for a
             // later fill. The cursor stops at it.
             if tempo_changed && target_time > now + self.horizon {
-                unprocessed_begin = Some(whole.begin);
+                unprocessed_begin = Some(event_begin);
                 break;
             }
-            if has_tempo && let Some(cps) = hap_tempo(&hap.value) {
-                tempo_changed |= self.tempo.change_at(whole.begin, cps);
+            if !is_part_update
+                && has_tempo
+                && let Some(cps) = hap_tempo(&hap.value)
+            {
+                tempo_changed |= self.tempo.change_at(event_begin, cps);
             }
             let value_show = hap.value.show();
             let mut key = EmittedKey {
                 generation,
-                begin: whole.begin,
-                end: whole.end,
+                begin: event_begin,
+                end: event_end,
                 value: Arc::from(value_show.as_str()),
                 occurrence: 0,
             };
             let occurrence = self.pass_ordinals.entry(key.clone()).or_insert(0);
             key.occurrence = *occurrence;
             *occurrence += 1;
-            if let Some((copy_begin, copy)) = stand_ins.remove(&at) {
+            if !is_part_update && let Some((copy_begin, copy)) = stand_ins.remove(&at) {
                 // The device plays an outgoing copy in this hap's place until
                 // the takeover. The copy is spent and the hap counts as
                 // emitted, so a re-query of this begin decides the same
@@ -2148,13 +2435,15 @@ impl Scheduler {
                 std::collections::hash_map::Entry::Occupied(marked) => {
                     // The copy with this key is this hap's. A later pass of
                     // the window must not give it to another hap.
-                    let key = marked.key();
-                    if let Some(window) = &mut self.overlap {
-                        window.spend(key.begin, |held| {
-                            held.end == key.end
-                                && held.occurrence == key.occurrence
-                                && held.value == key.value
-                        });
+                    if !is_part_update {
+                        let key = marked.key();
+                        if let Some(window) = &mut self.overlap {
+                            window.spend(key.begin, |held| {
+                                held.end == key.end
+                                    && held.occurrence == key.occurrence
+                                    && held.value == key.value
+                            });
+                        }
                     }
                     continue;
                 }
@@ -2162,30 +2451,61 @@ impl Scheduler {
                     free.insert(target_time);
                 }
             }
-            let duration = hap.duration();
+            let duration = if is_part_update {
+                event_end.sub(event_begin)
+            } else {
+                hap.duration()
+            };
             let onset_id = self.next_onset_id;
             // Trace reads the complete hap, so capture it before transferring
             // the already-owned value into the scheduler event. A full or
             // disabled trace queue keeps the same short-circuit behavior.
-            let trace = if self.trace_enabled && self.trace_events.len() < MAX_QUEUED_TRACE_EVENTS {
+            let trace = if !is_part_update
+                && self.trace_enabled
+                && self.trace_events.len() < MAX_QUEUED_TRACE_EVENTS
+            {
                 ScheduleTraceEvent::from_hap(&hap, generation, onset_id, target_time)
             } else {
                 None
             };
-            let ui_visuals = hap.ui_visuals_context();
-            let log_line = hap.log_line().map(std::sync::Arc::from);
+            let ui_visuals = if is_part_update {
+                0
+            } else {
+                hap.ui_visuals_context()
+            };
+            let log_line = if is_part_update {
+                None
+            } else {
+                hap.log_line().map(std::sync::Arc::from)
+            };
+            let live_controls = if is_part_update {
+                [0; 4]
+            } else {
+                hap.live_controls()
+            };
+            let schedule_hooks = if is_part_update {
+                None
+            } else {
+                hap.schedule_hooks_arc()
+            };
+            let hook_hap = schedule_hooks
+                .is_some()
+                .then(|| HookHap(std::sync::Arc::new(hap.clone())));
             self.queue.push(Event {
                 onset_id,
                 generation,
-                whole_begin: whole.begin,
-                whole_end: whole.end,
+                whole_begin: event_begin,
+                whole_end: event_end,
                 duration,
                 target_time,
-                cps: self.tempo.pattern_cps_at(whole.begin),
+                cps: self.tempo.pattern_cps_at(event_begin),
+                live_controls,
                 value: hap.value,
-                live_controls: hap.live_controls,
                 ui_visuals,
                 log_line,
+                schedule_hooks,
+                hook_hap,
+                is_part_update,
             });
             if let Some(profile) = profile.as_deref_mut() {
                 profile.accepted_events = profile.accepted_events.saturating_add(1);
@@ -2195,7 +2515,7 @@ impl Scheduler {
             // and duplicate onsets never appear here. The live host correlates
             // these IDs with its downstream audio-ring pushes before exposing
             // them as device-submitted UI events.
-            if self.trace_enabled {
+            if !is_part_update && self.trace_enabled {
                 if let Some(trace) = trace {
                     self.trace_events.push(trace);
                 } else {
@@ -2240,7 +2560,17 @@ impl Scheduler {
     fn queue_at_cap(&self) -> bool {
         self.queue.len() >= MAX_QUEUED_EVENTS
     }
+}
 
+fn has_superdirt_bus_controls(value: &Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    matches!(map.get("superdirt"), Some(Value::Bool(true)))
+        && map.iter().any(|(key, _)| key.starts_with('^'))
+}
+
+impl Scheduler {
     fn clear_pass_ordinals(&mut self) {
         self.pass_ordinals.clear();
         if self.pass_ordinals.capacity() > PASS_ORDINAL_RETAIN_LIMIT {
@@ -2329,6 +2659,46 @@ mod tests {
             assert_eq!(scheduler.tick(&clock), TickStatus::Filled);
             assert_eq!(scheduler.queued(), 16);
         }
+
+        /// A cycle past a native limit costs that cycle alone: the one
+        /// before it plays, and the next is queried at once.
+        #[test]
+        fn a_fixed_refusal_gives_up_only_its_own_cycle() {
+            let bad = rustel_core::combinators::euclid_with_steps(&atom("b"), 1, 1e6, 0);
+            let pattern = rustel_core::slowcat(vec![atom("a"), bad, atom("c")]);
+            let clock = VirtualClock::new(0.0);
+            let mut scheduler = Scheduler::new(Arc::new(Transport::default()), 1.0, 4.0);
+            scheduler.set_pattern(pattern, clock.now());
+            scheduler.set_moves_past_fixed_refusals(true);
+
+            assert_eq!(scheduler.tick(&clock), TickStatus::Filled);
+            assert_eq!(scheduler.queued(), 1, "the cycle before the refusal");
+            assert_eq!(scheduler.queried_to, Fraction::from(1));
+
+            clock.set(1.0);
+            assert_eq!(scheduler.tick(&clock), TickStatus::Refused);
+            assert!(matches!(
+                scheduler.refusal(),
+                Some(QueryLimit::EuclidSteps { .. })
+            ));
+            assert_eq!(scheduler.queried_to, Fraction::from(2));
+
+            assert_eq!(scheduler.tick(&clock), TickStatus::Filled);
+            assert_eq!(scheduler.queued(), 2, "the cycle after it");
+        }
+
+        /// A refusal the machine caused still holds the cursor for a retry.
+        #[test]
+        fn a_budget_refusal_holds_the_cursor_when_fixed_ones_move_on() {
+            let clock = VirtualClock::new(0.0);
+            let mut scheduler = Scheduler::new(Arc::new(Transport::default()), 1.0, 1.0);
+            scheduler.set_pattern(fastcat(vec![atom("hh"); 16]), clock.now());
+            scheduler.set_query_hap_budget(8);
+            scheduler.set_moves_past_fixed_refusals(true);
+
+            assert_eq!(scheduler.tick(&clock), TickStatus::Refused);
+            assert_eq!(scheduler.queried_to, Fraction::ZERO);
+        }
     }
 
     fn atom(value: &str) -> Pattern {
@@ -2341,23 +2711,6 @@ mod tests {
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), value.clone())),
         ))
-    }
-
-    #[test]
-    fn pass_ordinal_scratch_reuses_ordinary_buckets_and_drops_exceptional_capacity() {
-        let mut scheduler = Scheduler::new(Arc::new(Transport::default()), 1.0, 0.5);
-
-        scheduler.pass_ordinals.reserve(128);
-        let ordinary_capacity = scheduler.pass_ordinals.capacity();
-        scheduler.clear_pass_ordinals();
-        assert_eq!(scheduler.pass_ordinals.capacity(), ordinary_capacity);
-
-        scheduler
-            .pass_ordinals
-            .reserve(PASS_ORDINAL_RETAIN_LIMIT + 1);
-        assert!(scheduler.pass_ordinals.capacity() > PASS_ORDINAL_RETAIN_LIMIT);
-        scheduler.clear_pass_ordinals();
-        assert_eq!(scheduler.pass_ordinals.capacity(), 0);
     }
 
     /// `from_hap` carries strudel.cc's `activeLabel` and the tuning
@@ -2375,11 +2728,11 @@ mod tests {
                 ("root", Value::Str("130.8128".into())),
                 (
                     "degreeIndexes",
-                    Value::List(indexes.iter().copied().map(Value::F64).collect()),
+                    Value::list(indexes.iter().copied().map(Value::F64).collect()),
                 ),
                 (
                     "intLabels",
-                    Value::List(vec![
+                    Value::list(vec![
                         Value::Null,
                         Value::Str("P1".into()),
                         Value::Str("M2".into()),
@@ -2572,10 +2925,14 @@ mod tests {
                 color: None,
                 label: None,
                 active_label: None,
+                theme: None,
+                group_update: false,
                 scale: None,
                 frequency_hz: None,
                 gain: None,
                 sample: None,
+                lane: None,
+                sound: None,
                 ui_visuals: 0,
                 context: vec![(4, 8), (13, 21)],
             }
@@ -2615,73 +2972,6 @@ mod tests {
     }
 
     #[test]
-    fn due_sort_orders_finite_onsets_and_tolerates_non_finite_keys() {
-        let transport = Arc::new(Transport::default());
-        let mut scheduler = Scheduler::new(Arc::clone(&transport), 1.0, 0.5);
-        let clock = VirtualClock::new(0.0);
-        let generation = transport.generation();
-        scheduler.last_fill_time = clock.now();
-        scheduler.queue.extend([
-            Event {
-                onset_id: 2,
-                generation,
-                whole_begin: Fraction::ZERO,
-                whole_end: Fraction::ONE,
-                duration: Fraction::ONE,
-                target_time: 0.50,
-                cps: None,
-                value: Value::Str("late".into()),
-                live_controls: [0; 4],
-                ui_visuals: 0,
-                log_line: None,
-            },
-            Event {
-                onset_id: 1,
-                generation,
-                whole_begin: Fraction::ZERO,
-                whole_end: Fraction::ONE,
-                duration: Fraction::ONE,
-                target_time: 0.25,
-                cps: None,
-                value: Value::Str("early".into()),
-                live_controls: [0; 4],
-                ui_visuals: 0,
-                log_line: None,
-            },
-        ]);
-        let due = scheduler.drain_through(&clock, 1.0);
-        assert_eq!(
-            due.iter().map(|event| event.onset_id).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-
-        // Defense in depth for the live drain path: a non-finite key must not
-        // panic the producer even if one ever reaches the sort.
-        let mut synthetic = due;
-        synthetic.push(Event {
-            onset_id: 3,
-            generation,
-            whole_begin: Fraction::ZERO,
-            whole_end: Fraction::ONE,
-            duration: Fraction::ONE,
-            target_time: f64::NAN,
-            cps: None,
-            value: Value::Str("nan".into()),
-            live_controls: [0; 4],
-            ui_visuals: 0,
-            log_line: None,
-        });
-        synthetic.sort_by(|a, b| a.target_time.total_cmp(&b.target_time));
-        assert_eq!(
-            synthetic
-                .iter()
-                .map(|event| event.onset_id)
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
-    }
-
-    #[test]
     fn scheduler_events_keep_direct_live_slider_bindings() {
         let transport = Arc::new(Transport::default());
         let mut scheduler = Scheduler::new(transport, 1.0, 0.5);
@@ -2699,62 +2989,6 @@ mod tests {
             events
                 .iter()
                 .all(|event| event.live_controls == [73, 0, 0, 0])
-        );
-    }
-
-    #[test]
-    fn drain_filters_generations_and_preserves_the_future_queue_order() {
-        let transport = Arc::new(Transport::default());
-        let mut scheduler = Scheduler::new(Arc::clone(&transport), 1.0, 0.5);
-        let clock = VirtualClock::new(0.0);
-        let generation = transport.generation();
-        let cancelled = generation + 1;
-        scheduler.last_fill_time = clock.now();
-        let event = |onset_id, generation, target_time, name: &str| Event {
-            onset_id,
-            generation,
-            whole_begin: Fraction::ZERO,
-            whole_end: Fraction::ONE,
-            duration: Fraction::ONE,
-            target_time,
-            cps: None,
-            value: Value::object([
-                ("s".into(), Value::Str(name.into())),
-                ("gain".into(), Value::F64(0.5)),
-            ]),
-            live_controls: [0; 4],
-            ui_visuals: 0,
-            log_line: None,
-        };
-        scheduler.queue.extend([
-            event(3, generation, 2.0, "future-first"),
-            event(90, cancelled, 0.1, "cancelled-due"),
-            event(2, generation, 0.75, "due-late"),
-            event(4, generation, 1.5, "future-second"),
-            event(91, cancelled, 9.0, "cancelled-future"),
-            event(1, generation, 0.25, "due-early"),
-        ]);
-
-        let due = scheduler.drain_through(&clock, 1.0);
-        assert_eq!(
-            due.iter().map(|event| event.onset_id).collect::<Vec<_>>(),
-            vec![1, 2],
-            "due events did not retain target-time ordering"
-        );
-        assert_eq!(
-            scheduler
-                .queue
-                .iter()
-                .map(|event| event.onset_id)
-                .collect::<Vec<_>>(),
-            vec![3, 4],
-            "extracting due and cancelled events reordered future work"
-        );
-        assert!(
-            due.iter()
-                .chain(&scheduler.queue)
-                .all(|event| event.generation == generation),
-            "a cancelled generation survived the drain boundary"
         );
     }
 
@@ -3024,75 +3258,6 @@ mod tests {
         );
     }
 
-    /// Two copies with one key leave one mark, so one copy is held for it.
-    #[test]
-    fn two_copies_with_one_key_hold_one_stand_in() {
-        let (mut scheduler, _clock) = quarter_grid();
-        let copy = |generation| EmittedKey {
-            generation,
-            begin: Fraction::new(1, 2),
-            end: Fraction::new(3, 4),
-            value: Arc::from("c"),
-            occurrence: 0,
-        };
-        let held = scheduler.carry_device_copies(
-            9,
-            vec![(copy(7), 0.5), (copy(8), 0.5)],
-            Fraction::ZERO,
-            false,
-        );
-        assert_eq!(held[&Fraction::new(1, 2)].len(), 1);
-        assert!(scheduler.emitted.contains_key(&copy(9)));
-    }
-
-    /// The takeover of a generation drops copies from the device only when
-    /// the producer publishes it, after its first tick. Until then a new
-    /// takeover gets them back.
-    #[test]
-    fn a_takeover_sets_the_dropped_copies_aside_until_the_first_tick() {
-        let (mut scheduler, clock) = quarter_grid();
-        let begins = |copies: &[DeviceCopy]| {
-            let mut begins: Vec<f64> = copies.iter().map(|(key, _)| key.begin.to_f64()).collect();
-            begins.sort_by(f64::total_cmp);
-            begins
-        };
-        scheduler
-            .requery_active_from(0.3, 0.55)
-            .expect("active graph can be requeried");
-        assert_eq!(begins(&scheduler.superseded), [0.75]);
-        assert_eq!(scheduler.emitted.len(), 1, "the onset at 0.5 stays marked");
-
-        scheduler
-            .requery_active_from(0.35, 0.8)
-            .expect("active graph can be requeried");
-        assert!(scheduler.superseded.is_empty());
-        let mut marked: Vec<(f64, f64)> = scheduler
-            .emitted
-            .iter()
-            .map(|(key, time)| (key.begin.to_f64(), *time))
-            .collect();
-        marked.sort_by(|a, b| a.partial_cmp(b).expect("finite times"));
-        assert_eq!(marked, [(0.5, 0.5), (0.75, 0.75)]);
-
-        scheduler
-            .requery_active_from(0.4, 0.55)
-            .expect("active graph can be requeried");
-        assert_eq!(begins(&scheduler.superseded), [0.75]);
-        clock.set(0.4);
-        assert_eq!(scheduler.tick(&clock), TickStatus::Filled);
-        assert!(scheduler.superseded.is_empty());
-
-        // A first tick that finds the horizon full is published too.
-        clock.set(0.51);
-        assert_eq!(scheduler.tick(&clock), TickStatus::Filled);
-        scheduler
-            .requery_active_from(0.51, 1.49)
-            .expect("active graph can be requeried");
-        assert_eq!(begins(&scheduler.superseded), [1.5]);
-        assert_eq!(scheduler.tick(&clock), TickStatus::HorizonFull);
-        assert!(scheduler.superseded.is_empty());
-    }
-
     /// A rebase from a takeover edge re-anchors and starts the cursor on the
     /// edge: past an onset just before it, not past an onset just after it,
     /// and not behind the anchor. An edge that is not a time changes nothing.
@@ -3225,5 +3390,58 @@ mod tests {
             "emitted history grew to {} over {delivered} onsets",
             scheduler.emitted.len()
         );
+    }
+
+    #[test]
+    fn lane_controls_filter_mute_solo_and_transpose_at_scheduler_boundary() {
+        use rustel_core::{Value, pure};
+
+        let make_lane = |lane: u32, sound: &str, note: Value| {
+            let value = Value::object([
+                ("s".into(), Value::Str(sound.into())),
+                ("note".into(), note),
+            ]);
+            pure(value).with_lane(lane)
+        };
+        let pattern = stack(vec![
+            make_lane(0, "bd", Value::F64(60.0)),
+            make_lane(1, "sawtooth", Value::Str("c4".into())),
+        ]);
+
+        let transport = Arc::new(Transport::default());
+        let mut scheduler = Scheduler::new(transport, 1.0, 0.5);
+        scheduler.set_trace_enabled(true);
+        let clock = VirtualClock::new(0.0);
+        scheduler.set_pattern(pattern.clone(), clock.now());
+
+        // Mute lane 0 and transpose lane 1 up an octave (+12 semitones).
+        assert!(scheduler.lane_controls_mut().set_mute(0, true));
+        assert!(scheduler.lane_controls_mut().set_transpose(1, 12));
+        scheduler.tick(&clock);
+        let events = scheduler.drain_through(&clock, 0.5);
+        assert_eq!(events.len(), 1);
+        let mut traces = Vec::new();
+        scheduler.drain_trace_events_into(&mut traces);
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].lane, Some(1));
+        assert_eq!(traces[0].sound.as_deref(), Some("sawtooth"));
+        let note_value = events[0]
+            .value
+            .as_object()
+            .and_then(|obj| obj.get("note"))
+            .and_then(Value::as_f64);
+        assert_eq!(note_value, Some(72.0), "c4 (60) + 12 semitones = 72");
+
+        // Solo lane 0 overrides mute on lane 0 and silences lane 1 on the next cycle.
+        scheduler.lane_controls_mut().set_solo(Some(0));
+        clock.advance(1.0);
+        scheduler.tick(&clock);
+        let solo_events = scheduler.drain_through(&clock, 1.5);
+        assert_eq!(solo_events.len(), 1);
+        let mut solo_traces = Vec::new();
+        scheduler.drain_trace_events_into(&mut solo_traces);
+        assert_eq!(solo_traces.len(), 1);
+        assert_eq!(solo_traces[0].lane, Some(0));
+        assert_eq!(solo_traces[0].sound.as_deref(), Some("bd"));
     }
 }

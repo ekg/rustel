@@ -14,6 +14,7 @@ pub(super) const STEPCAT: &str = "stepcat";
 #[derive(Clone, Copy)]
 enum CatKind {
     Slow,
+    SlowPrime,
     Fast,
 }
 
@@ -58,6 +59,7 @@ fn finish_cat<'js>(
     let (patterns, sidecars) = wrapper_values(&ctx, &values)?;
     let pattern = match kind {
         CatKind::Slow => rustel_core::slowcat(patterns),
+        CatKind::SlowPrime => rustel_core::slowcat_prime(patterns),
         CatKind::Fast if patterns.is_empty() => rustel_core::slowcat(patterns),
         CatKind::Fast => rustel_core::fastcat(patterns),
     };
@@ -134,7 +136,7 @@ fn stack_with<'js>(
     for (pattern, value) in patterns.iter_mut().zip(normalized) {
         let wrapper = rquickjs::Class::<NativePatternWrapper>::from_value(&value)?;
         *pattern = pattern_with_own_steps(&ctx, &wrapper)?;
-        if pattern.steps.is_none() {
+        if pattern.steps().is_none() {
             return Err(throw_type_error(
                 &ctx,
                 "aligned stacks require a step count for each pattern",
@@ -376,13 +378,17 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), stack).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    globals
-        .set("stack", stack_fn.clone())
-        .map_err(|error| error.to_string())?;
-    for alias in ["polyrhythm", "pr"] {
+    for name in ["stack", "polyrhythm", "pr"] {
         globals
-            .set(alias, stack_fn.clone())
+            .set(name, stack_fn.clone())
             .map_err(|error| error.to_string())?;
+        record_builtin_global(
+            ctx,
+            name,
+            stack_fn.clone().into_value(),
+            BuiltinGlobal::List(ListKind::Stack),
+        )
+        .map_err(|error| error.to_string())?;
     }
 
     for (name, mode) in [
@@ -410,6 +416,7 @@ pub(super) fn install<'js>(
     for (name, kind) in [
         ("cat", CatKind::Slow),
         ("slowcat", CatKind::Slow),
+        ("slowcatPrime", CatKind::SlowPrime),
         ("fastcat", CatKind::Fast),
         ("sequence", CatKind::Fast),
         ("seq", CatKind::Fast),
@@ -423,8 +430,17 @@ pub(super) fn install<'js>(
         )
         .map_err(|error| error.to_string())?;
         globals
-            .set(name, function)
+            .set(name, function.clone())
             .map_err(|error| error.to_string())?;
+        let list = match kind {
+            CatKind::Slow => Some(ListKind::SlowCat),
+            CatKind::Fast => Some(ListKind::FastCat),
+            CatKind::SlowPrime => None,
+        };
+        if let Some(list) = list {
+            record_builtin_global(ctx, name, function.into_value(), BuiltinGlobal::List(list))
+                .map_err(|error| error.to_string())?;
+        }
     }
 
     let stepcat_fn = ordinary(
@@ -434,12 +450,18 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), stepcat).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    globals
-        .set("stepcat", stepcat_fn.clone())
+    for name in ["stepcat", "timecat"] {
+        globals
+            .set(name, stepcat_fn.clone())
+            .map_err(|error| error.to_string())?;
+        record_builtin_global(
+            ctx,
+            name,
+            stepcat_fn.clone().into_value(),
+            BuiltinGlobal::StepCat,
+        )
         .map_err(|error| error.to_string())?;
-    globals
-        .set("timecat", stepcat_fn.clone())
-        .map_err(|error| error.to_string())?;
+    }
     state
         .set(STEPCAT, stepcat_fn)
         .map_err(|error| error.to_string())?;
@@ -479,12 +501,18 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), polymeter).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    globals
-        .set("polymeter", polymeter.clone())
+    for name in ["polymeter", "pm"] {
+        globals
+            .set(name, polymeter.clone())
+            .map_err(|error| error.to_string())?;
+        record_builtin_global(
+            ctx,
+            name,
+            polymeter.clone().into_value(),
+            BuiltinGlobal::Polymeter,
+        )
         .map_err(|error| error.to_string())?;
-    globals
-        .set("pm", polymeter)
-        .map_err(|error| error.to_string())?;
+    }
 
     let install_canonical_shrink_grow = super::stepwise::install(ctx, globals, proto)
         .map_err(|error| describe_js_error(ctx, error))?;

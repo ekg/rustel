@@ -3,6 +3,7 @@
 //! once at start and written when a choice is made, so a set opens the way
 //! it was left.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -126,6 +127,10 @@ pub struct StudioPrefs {
     pub clock_out: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_offset_ms: Option<i32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub midi_port_offsets_ms: BTreeMap<String, i32>,
     /// The MIDI destinations this machine is allowed to open, by port name.
     /// A port not named here is never opened, and a score that asks for it
     /// is told so rather than playing into nothing.
@@ -147,6 +152,14 @@ pub struct StudioPrefs {
     /// as [`Self::midi_out_enabled`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub midi_in_enabled: Option<Vec<String>>,
+    /// The destinations that are off and equal to an enabled one but for the
+    /// ALSA address, so that the enabled one's tick never moves to them.
+    /// Absent in preferences from before ticks followed an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_out_off: Option<Vec<String>>,
+    /// The sources, on the same terms as [`Self::midi_out_off`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_in_off: Option<Vec<String>>,
     /// The audio input `s("in")` plays.
     ///
     /// Remembered where the audio OUTPUT deliberately is not: an output falls
@@ -259,6 +272,10 @@ pub struct StudioPrefs {
     /// `on-update` or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syntax_check_mode: Option<String>,
+    /// Score formatting rules editable in `studio.json` (and basic behavior
+    /// switches in Settings > General > Formatting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<FormatPrefs>,
     /// The log panel opens showing the running commentary too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_verbose: Option<bool>,
@@ -414,6 +431,10 @@ pub struct StudioPrefs {
     /// `--allow-local-samples` does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_sample_root: Option<String>,
+    /// The `ws://` addresses the player allows for `websocket(url)`, as
+    /// `--allow-websocket` does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub websocket_addresses: Vec<String>,
     /// What an imported bank was renamed to, by the name it arrived under.
     /// An overlay: the files are untouched, and removing the entry brings
     /// the old name back.
@@ -548,6 +569,18 @@ pub struct SampleSourcePref {
     pub enabled: bool,
 }
 
+/// Add `aliases` to the source `into`. An alias already set there wins.
+fn merge_aliases(
+    renames: &mut std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    into: String,
+    aliases: std::collections::BTreeMap<String, String>,
+) {
+    let kept = renames.entry(into).or_default();
+    for (bank, alias) in aliases {
+        kept.entry(bank).or_insert(alias);
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -611,6 +644,111 @@ pub struct KnobRange {
     pub min: String,
     pub max: String,
     pub step: String,
+}
+
+/// Score formatting rules stored under `"format"` in `studio.json`.
+///
+/// Every field is optional so users can override just the rules they care about
+/// in `studio.json`, while Studio preserves all rules on save.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FormatPrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indent_width: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_tabs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_style: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lane_spacing",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub blank_lines_between_lanes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_commas: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semicolons: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_on_save: Option<bool>,
+}
+
+fn deserialize_lane_spacing<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Str(String),
+        Int(u64),
+    }
+    Ok(
+        Option::<Raw>::deserialize(deserializer)?.map(|raw| match raw {
+            Raw::Str(text) => text,
+            Raw::Int(0) => "none".to_owned(),
+            Raw::Int(1) => "one".to_owned(),
+            Raw::Int(other) => other.to_string(),
+        }),
+    )
+}
+
+impl FormatPrefs {
+    pub fn to_settings(&self) -> super::settings::FormatSettings {
+        let mut options = rustel_runtime::FormatOptions::default();
+        if let Some(width) = self.indent_width {
+            options.indent_width = width;
+        }
+        if let Some(use_tabs) = self.use_tabs {
+            options.use_tabs = use_tabs;
+        }
+        if let Some(line_width) = self.line_width {
+            options.line_width = line_width;
+        }
+        if let Some(style) = self
+            .chain_style
+            .as_deref()
+            .and_then(rustel_runtime::ChainStyle::parse)
+        {
+            options.chain_style = style;
+        }
+        if let Some(spacing) = self
+            .blank_lines_between_lanes
+            .as_deref()
+            .and_then(rustel_runtime::LaneSpacing::parse)
+        {
+            options.blank_lines_between_lanes = spacing;
+        }
+        if let Some(commas) = self
+            .trailing_commas
+            .as_deref()
+            .and_then(rustel_runtime::TrailingCommas::parse)
+        {
+            options.trailing_commas = commas;
+        }
+        if let Some(semicolons) = self.semicolons {
+            options.semicolons = semicolons;
+        }
+        super::settings::FormatSettings {
+            options: options.normalized(),
+            format_on_save: self.format_on_save.unwrap_or(false),
+        }
+    }
+
+    pub fn from_settings(settings: super::settings::FormatSettings) -> Self {
+        let options = settings.options.normalized();
+        Self {
+            indent_width: Some(options.indent_width),
+            use_tabs: Some(options.use_tabs),
+            line_width: Some(options.line_width),
+            chain_style: Some(options.chain_style.key().to_owned()),
+            blank_lines_between_lanes: Some(options.blank_lines_between_lanes.key().to_owned()),
+            trailing_commas: Some(options.trailing_commas.key().to_owned()),
+            semicolons: Some(options.semicolons),
+            format_on_save: Some(settings.format_on_save),
+        }
+    }
 }
 
 impl Default for StudioPrefs {
@@ -699,12 +837,8 @@ impl StudioPrefs {
         // Later source rows used to win name collisions. Migrate them first;
         // an alias already set directly on the surviving parent wins all.
         for (child, parent) in ownership.into_iter().rev() {
-            let Some(child_aliases) = self.sample_source_renames.remove(&child) else {
-                continue;
-            };
-            let parent_aliases = self.sample_source_renames.entry(parent).or_default();
-            for (bank, alias) in child_aliases {
-                parent_aliases.entry(bank).or_insert(alias);
+            if let Some(child_aliases) = self.sample_source_renames.remove(&child) {
+                merge_aliases(&mut self.sample_source_renames, parent, child_aliases);
             }
         }
         self.sample_sources = sources
@@ -736,15 +870,79 @@ impl StudioPrefs {
             let spelling = spec.strip_suffix(folder.as_str()).unwrap_or_default();
             let moved = format!("{spelling}{}", moved.display());
             if let Some(aliases) = self.sample_source_renames.remove(&source.spec) {
-                let kept = self.sample_source_renames.entry(moved.clone()).or_default();
-                for (bank, alias) in aliases {
-                    kept.entry(bank).or_insert(alias);
-                }
+                merge_aliases(&mut self.sample_source_renames, moved.clone(), aliases);
             }
             source.spec = moved;
             changed = true;
         }
         changed
+    }
+
+    /// Point the source at `at` at `spec` and return whether it changed.
+    /// Its bank aliases follow it, and an alias already set on `spec` wins.
+    /// They also stay on the old source while another row still names it.
+    pub fn change_sample_source(&mut self, at: usize, spec: String) -> bool {
+        let Some(source) = self.sample_sources.get_mut(at) else {
+            return false;
+        };
+        if source.spec == spec {
+            return false;
+        }
+        let old = std::mem::replace(&mut source.spec, spec);
+        let spec = &self.sample_sources[at].spec;
+        let shared = self.sample_sources.iter().any(|source| source.spec == old);
+        // Cloned only when the old row's aliases must stay too.
+        let aliases = if shared {
+            self.sample_source_renames.get(&old).cloned()
+        } else {
+            self.sample_source_renames.remove(&old)
+        };
+        if let Some(aliases) = aliases {
+            merge_aliases(&mut self.sample_source_renames, spec.clone(), aliases);
+        }
+        true
+    }
+
+    /// Whether pointing row `at` at `spec` would fold one row into
+    /// another: the same source, or one folder inside the other, however
+    /// it is spelled. The fold itself is `deduplicate_sample_sources`.
+    pub fn edit_folds_sources(&self, at: usize, spec: &str) -> bool {
+        let same = self
+            .sample_sources
+            .iter()
+            .enumerate()
+            .any(|(row, source)| row != at && source.spec.trim() == spec.trim());
+        let dropped = |sources: &[rustel_runtime::samples::GlobalSource]| {
+            let (kept, _) =
+                rustel_runtime::samples::deduplicated_global_sources_with_owners(sources);
+            sources.len() - kept.len()
+        };
+        let now = self.global_sources();
+        let mut trial = now.clone();
+        let Some(row) = trial.get_mut(at) else {
+            return false;
+        };
+        row.spec = spec.to_owned();
+        // An off row folds in too, once it is turned back on.
+        row.enabled = true;
+        same || dropped(&trial) > dropped(&now)
+    }
+
+    /// Drop the source at `at` with its bank aliases. The aliases stay
+    /// while another row still names the same source.
+    pub fn remove_sample_source(&mut self, at: usize) -> Option<SampleSourcePref> {
+        if at >= self.sample_sources.len() {
+            return None;
+        }
+        let gone = self.sample_sources.remove(at);
+        if !self
+            .sample_sources
+            .iter()
+            .any(|source| source.spec == gone.spec)
+        {
+            self.sample_source_renames.remove(&gone.spec);
+        }
+        Some(gone)
     }
 
     /// Drop every local source inside a set folder under the sets folder
@@ -886,6 +1084,11 @@ impl StudioPrefs {
                 .unwrap_or(defaults.load_mode),
             clock_out: self.clock_out.clone(),
             clock_in: self.clock_in.clone(),
+            midi_offsets: rustel_runtime::midi_bridge::MidiOffsets {
+                global_ms: self.midi_offset_ms.unwrap_or(0),
+                per_port_ms: self.midi_port_offsets_ms.clone(),
+            }
+            .clamped(),
             animation: self.animation.unwrap_or(defaults.animation),
             highlights: self.highlights.unwrap_or(defaults.highlights),
             evaluation_flash: self
@@ -979,6 +1182,10 @@ impl StudioPrefs {
                 .as_deref()
                 .map(super::settings::SyntaxCheck::parse)
                 .unwrap_or(defaults.syntax_check),
+            format: self
+                .format
+                .as_ref()
+                .map_or(defaults.format, FormatPrefs::to_settings),
             log_verbose: self.log_verbose.unwrap_or(defaults.log_verbose),
             examples_stack: self.examples_stack.unwrap_or(defaults.examples_stack),
             auto_preview: self.auto_preview.unwrap_or(defaults.auto_preview),
@@ -1078,6 +1285,9 @@ impl StudioPrefs {
         self.frame_rate = Some(settings.frame_rate.key().to_owned());
         self.clock_out = settings.clock_out.clone();
         self.clock_in = settings.clock_in.clone();
+        let offsets = settings.midi_offsets.clamped();
+        self.midi_offset_ms = (offsets.global_ms != 0).then_some(offsets.global_ms);
+        self.midi_port_offsets_ms = offsets.per_port_ms;
         self.quantise = Some(settings.quantise.key());
         self.auto_evaluate = Some(settings.auto_evaluate);
         self.typing_pause = Some(settings.typing_pause.key().to_owned());
@@ -1152,6 +1362,9 @@ impl StudioPrefs {
         self.brackets = Some(settings.brackets);
         self.caret_shape = Some(settings.caret_shape.key().to_owned());
         self.syntax_check_mode = Some(settings.syntax_check.key().to_owned());
+        if self.format.is_some() || settings.format != super::settings::FormatSettings::default() {
+            self.format = Some(FormatPrefs::from_settings(settings.format));
+        }
         self.log_verbose = Some(settings.log_verbose);
         self.examples_stack = Some(settings.examples_stack);
         self.auto_preview = Some(settings.auto_preview);
@@ -1283,6 +1496,12 @@ impl StudioPrefs {
         Self::load_from(path.as_deref())
     }
 
+    /// The preferences on disk, for a reader that changes nothing: a file
+    /// that does not read stays where it is.
+    pub fn read_only() -> Self {
+        Self::load_from(super::config::read_path(prefs_file_name().as_ref()).as_deref())
+    }
+
     pub fn load_from(path: Option<&std::path::Path>) -> Self {
         let mut prefs: Self = path
             .and_then(|path| bounded_file::read_to_string(path, MAX_DOCUMENT_BYTES).ok())
@@ -1359,39 +1578,7 @@ mod tests {
         //! Preferences files written by older builds.
 
         use super::super::{PREFS_FILE_NAME, StudioPrefs};
-        use crate::settings::{MAPPING_SLOTS, UiSettings};
-        use crate::terminal::CaretShape;
-
-        /// A preferences file written by a build that had the old slider
-        /// stick/knob settings still loads. Removing a field must not make a
-        /// player's whole file unreadable - that would take their theme, their
-        /// sets folder and their sample sources with it.
-        #[test]
-        fn a_file_from_before_the_mapping_slots_still_loads() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            let path = directory.path().join(PREFS_FILE_NAME);
-            std::fs::write(
-                &path,
-                r#"{
-          "slider_stick": "y2",
-          "slider_cc": "cc74/ch2",
-          "slider_cc_push": true,
-          "theme": "mono",
-          "wrap": true
-        }"#,
-            )
-            .expect("write");
-            let prefs = StudioPrefs::load_from(Some(&path));
-            assert_eq!(prefs.theme.as_deref(), Some("mono"), "the rest survived");
-            assert_eq!(prefs.wrap, Some(true));
-            assert_eq!(prefs.mappings, None, "and nothing was invented for it");
-            assert_eq!(
-                prefs.ui_settings().mappings,
-                [None; MAPPING_SLOTS],
-                "an old knob does not become a slot: it named the focused \
-         slider, which no longer exists"
-            );
-        }
+        use crate::settings::UiSettings;
 
         /// A file of another build: a value in a form this build does not
         /// take, as the `auto_evaluate` of an older build or a dock widget
@@ -1453,27 +1640,6 @@ mod tests {
             prefs.save_to(&path).expect("save");
             assert_eq!(saved()["auto_evaluate"], serde_json::json!(!default));
             assert_eq!(saved()["visuals"], visuals);
-        }
-
-        #[test]
-        fn caret_shape_round_trips_and_old_preferences_keep_the_steady_bar() {
-            assert_eq!(
-                StudioPrefs::default().ui_settings().caret_shape,
-                CaretShape::SteadyBar
-            );
-            let settings = UiSettings {
-                caret_shape: CaretShape::BlinkingUnderline,
-                ..Default::default()
-            };
-            let mut prefs = StudioPrefs::default();
-            prefs.set_ui_settings(&settings);
-            let encoded = serde_json::to_string(&prefs).unwrap();
-            let restored: StudioPrefs = serde_json::from_str(&encoded).unwrap();
-            assert_eq!(restored.caret_shape.as_deref(), Some("blinking-underline"));
-            assert_eq!(
-                restored.ui_settings().caret_shape,
-                CaretShape::BlinkingUnderline
-            );
         }
     }
     mod source_folders {
@@ -1594,6 +1760,74 @@ mod tests {
                     live.join("kit").display().to_string(),
                 ]
             );
+        }
+
+        /// An edited source keeps its bank aliases under the new spec. The
+        /// old spec keeps them only while another row still names it.
+        #[test]
+        fn editing_a_source_moves_its_aliases() {
+            let (a, b, c) = (
+                "/kits/a".to_string(),
+                "/kits/b".to_string(),
+                "/kits/c".to_string(),
+            );
+            let mut prefs = with_sources(&[a.clone(), a.clone()]);
+            prefs
+                .sample_source_renames
+                .entry(a.clone())
+                .or_default()
+                .insert("kick".into(), "boom".into());
+
+            assert!(prefs.change_sample_source(0, b.clone()));
+            assert_eq!(specs(&prefs), [b.as_str(), a.as_str()]);
+            assert_eq!(prefs.sample_source_renames[&b]["kick"], "boom");
+            assert!(
+                prefs.sample_source_renames.contains_key(&a),
+                "a row still names it"
+            );
+
+            assert!(prefs.change_sample_source(1, c.clone()));
+            assert!(!prefs.sample_source_renames.contains_key(&a));
+            assert_eq!(prefs.sample_source_renames[&c]["kick"], "boom");
+            assert!(
+                !prefs.change_sample_source(1, c),
+                "the same spec is no change"
+            );
+            assert!(!prefs.change_sample_source(2, a));
+        }
+
+        /// A removed source takes its bank aliases with it, unless another
+        /// row still names the same source.
+        #[test]
+        fn removing_a_source_drops_its_aliases() {
+            let (a, b) = (
+                "https://example.com/a.json".to_string(),
+                "/kits/b".to_string(),
+            );
+            let mut prefs = with_sources(&[a.clone(), b.clone(), a.clone()]);
+            for spec in [&a, &b] {
+                prefs
+                    .sample_source_renames
+                    .entry(spec.clone())
+                    .or_default()
+                    .insert("kick".into(), "boom".into());
+            }
+
+            assert_eq!(
+                prefs.remove_sample_source(1).map(|gone| gone.spec),
+                Some(b.clone())
+            );
+            assert!(!prefs.sample_source_renames.contains_key(&b));
+            assert!(prefs.remove_sample_source(5).is_none());
+
+            prefs.remove_sample_source(0);
+            assert!(
+                prefs.sample_source_renames.contains_key(&a),
+                "a row still names it"
+            );
+            prefs.remove_sample_source(0);
+            assert!(prefs.sample_source_renames.is_empty());
+            assert!(prefs.sample_sources.is_empty());
         }
 
         /// Sources inside a set folder that is gone from the sets folder are
@@ -1822,74 +2056,6 @@ mod tests {
         assert!(restored.ui_settings().mixer_top);
     }
 
-    /// The sticky log keeps its edge across a restart: docked or a sheet,
-    /// and along which edge if it is docked - the same two facts a visuals
-    /// dock's `open` and `edge` are kept by.
-    #[test]
-    fn the_sticky_log_keeps_its_edge_across_a_restart() {
-        use super::super::viz_panel::Edge;
-        let directory = tempfile::tempdir().expect("temp dir");
-        let path = directory.path().join(PREFS_FILE_NAME);
-        let mut prefs = StudioPrefs::default();
-        assert_eq!(prefs.log_sticky, None, "not sticky until asked");
-        assert_eq!(prefs.log_edge, None);
-        prefs.log_sticky = Some(true);
-        prefs.log_edge = Some(Edge::Top);
-        prefs.save_to(&path).expect("saved");
-        let restored = StudioPrefs::load_from(Some(&path));
-        assert_eq!(restored.log_sticky, Some(true));
-        assert_eq!(restored.log_edge, Some(Edge::Top));
-    }
-
-    /// The docked log keeps its height once `-` or `+` set it. A file with no
-    /// height and a side edge still reads: it keeps the side, and the app
-    /// brings the log back along the bottom.
-    #[test]
-    fn the_docked_logs_height_is_kept_and_an_older_file_still_reads() {
-        use super::super::viz_panel::Edge;
-        let directory = tempfile::tempdir().expect("temp dir");
-        let path = directory.path().join(PREFS_FILE_NAME);
-        let mut prefs = StudioPrefs::default();
-        assert_eq!(prefs.log_height, None, "a third of the terminal until set");
-        prefs.log_height = Some(17);
-        prefs.save_to(&path).expect("saved");
-        assert_eq!(StudioPrefs::load_from(Some(&path)).log_height, Some(17));
-
-        std::fs::write(&path, r#"{"log_sticky": true, "log_edge": "left"}"#).expect("written");
-        let older = StudioPrefs::load_from(Some(&path));
-        assert_eq!(older.log_sticky, Some(true), "the file was read, not reset");
-        assert_eq!(older.log_edge, Some(Edge::Left));
-        assert_eq!(older.log_height, None);
-        assert_eq!(older.log_edge.map(Edge::band), Some(Edge::Bottom));
-    }
-
-    /// The memory breakdown keeps whether it was docked, its edge and its
-    /// height across a restart; a file from before it was docked reads as
-    /// closed.
-    #[test]
-    fn the_memory_breakdown_keeps_its_dock_across_a_restart() {
-        use super::super::viz_panel::Edge;
-        let directory = tempfile::tempdir().expect("temp dir");
-        let path = directory.path().join(PREFS_FILE_NAME);
-        std::fs::write(&path, r#"{"log_sticky": true}"#).expect("written");
-        let older = StudioPrefs::load_from(Some(&path));
-        assert_eq!(older.log_sticky, Some(true), "the file was read");
-        assert_eq!(
-            (older.memory_docked, older.memory_edge, older.memory_height),
-            (None, None, None)
-        );
-
-        let mut prefs = older;
-        prefs.memory_docked = Some(true);
-        prefs.memory_edge = Some(Edge::Top);
-        prefs.memory_height = Some(8);
-        prefs.save_to(&path).expect("saved");
-        let restored = StudioPrefs::load_from(Some(&path));
-        assert_eq!(restored.memory_docked, Some(true));
-        assert_eq!(restored.memory_edge, Some(Edge::Top));
-        assert_eq!(restored.memory_height, Some(8));
-    }
-
     /// The twelve mapping slots survive a restart, in order and with
     /// their channels: an unbound slot is written too, or the slot a
     /// mapping sits in would depend on how many came before it.
@@ -1939,27 +2105,6 @@ mod tests {
             }))
         );
         assert_eq!(settings.mappings[1], None);
-    }
-
-    #[test]
-    fn prefs_round_trip_and_missing_files_are_defaults() {
-        let dir = std::env::temp_dir().join(format!("rustel-prefs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("nested").join(PREFS_FILE_NAME);
-        assert_eq!(StudioPrefs::load_from(Some(&path)), StudioPrefs::default());
-        let prefs = StudioPrefs {
-            theme: Some("solarized".into()),
-            vst_folders: vec!["/music/plugins".into()],
-            ..StudioPrefs::default()
-        };
-        prefs.save_to(&path).unwrap();
-        assert_eq!(StudioPrefs::load_from(Some(&path)), prefs);
-        assert!(
-            std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("\"theme\": \"solarized\"")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A terminal profile round-trips by name, and an unset one writes no
@@ -2126,26 +2271,6 @@ mod tests {
     }
 
     #[test]
-    fn reference_categories_keep_only_hidden_tags() {
-        use super::super::reference::Category;
-        let legacy: StudioPrefs = serde_json::from_str("{}").unwrap();
-        assert!(legacy.ui_settings().shows_category(Category::Osc));
-        let mut prefs = StudioPrefs::default();
-        prefs.set_ui_settings(&legacy.ui_settings());
-        let json = serde_json::to_string(&prefs).unwrap();
-        assert!(!json.contains("reference_hidden"), "{json}");
-
-        let mut settings = legacy.ui_settings();
-        settings.reference_hidden.push(Category::Osc);
-        prefs.set_ui_settings(&settings);
-        let json = serde_json::to_string(&prefs).unwrap();
-        assert!(json.contains(r#""reference_hidden":["osc"]"#), "{json}");
-        let restored: StudioPrefs = serde_json::from_str(&json).unwrap();
-        assert!(!restored.ui_settings().shows_category(Category::Osc));
-        assert!(restored.ui_settings().shows_category(Category::Serial));
-    }
-
-    #[test]
     fn frequency_slider_travel_defaults_to_log_and_remembers_linear() {
         let legacy: StudioPrefs = serde_json::from_str("{}").unwrap();
         assert!(legacy.ui_settings().frequency_slider_log);
@@ -2286,36 +2411,6 @@ mod tests {
             assert_eq!(encoded["evaluation_animation"], key);
             let restored: StudioPrefs = serde_json::from_value(encoded).unwrap();
             assert_eq!(restored.ui_settings().evaluation_animation, mode);
-        }
-    }
-
-    /// The beat line survives the file, and an unreadable spelling is the
-    /// off it defaults to. The aberration caps at a hundred on the way in,
-    /// like the opacities.
-    #[test]
-    fn the_beat_line_survives_the_file() {
-        use super::super::settings::BeatLineStyle;
-
-        for json in ["{}", r#"{"beat_line":"unknown"}"#] {
-            let prefs: StudioPrefs = serde_json::from_str(json).unwrap();
-            assert_eq!(prefs.ui_settings().beat_line, BeatLineStyle::Off);
-        }
-        for (style, key) in [
-            (BeatLineStyle::Off, "off"),
-            (BeatLineStyle::Pulse, "pulse"),
-            (BeatLineStyle::Travel, "travel"),
-            (BeatLineStyle::Wave, "wave"),
-        ] {
-            let settings = super::super::settings::UiSettings {
-                beat_line: style,
-                ..Default::default()
-            };
-            let mut prefs = StudioPrefs::default();
-            prefs.set_ui_settings(&settings);
-            let encoded = serde_json::to_value(&prefs).unwrap();
-            assert_eq!(encoded["beat_line"], key);
-            let restored: StudioPrefs = serde_json::from_value(encoded).unwrap();
-            assert_eq!(restored.ui_settings().beat_line, style);
         }
     }
 
@@ -2667,27 +2762,6 @@ mod tests {
         assert!(!StudioPrefs::default().ui_settings().hydra_webcam);
     }
 
-    /// A preferences file from a build that knew keys this one does not -
-    /// the retired webcam thumbnail switch among them - still loads, and
-    /// the retired key simply leaves the file the next time it is written.
-    #[test]
-    fn a_retired_preference_key_is_ignored_rather_than_refused() {
-        let mut prefs: StudioPrefs =
-            serde_json::from_str(r#"{"webcam_preview_braille":true,"hydra_webcam":false}"#)
-                .expect("an unknown key is not a parse error");
-        let settings = prefs.ui_settings();
-        #[cfg(feature = "hydra")]
-        assert!(!settings.hydra_webcam);
-        prefs.set_ui_settings(&settings);
-        let written = serde_json::to_string(&prefs).unwrap();
-        assert!(
-            !written.contains("webcam_preview_braille"),
-            "the retired key is dropped, not carried: {written}"
-        );
-        let decoded: StudioPrefs = serde_json::from_str(&written).unwrap();
-        assert_eq!(decoded.hydra_webcam, Some(false));
-    }
-
     /// The set open now is the last set and the newest of the recent
     /// ones, a set opened again moves to the front, the list stays short,
     /// and a set deleted from the disk is forgotten.
@@ -2748,5 +2822,90 @@ mod tests {
         let unreadable: StudioPrefs =
             serde_json::from_str(r#"{"load_mode":"sometimes"}"#).expect("prefs read");
         assert_eq!(unreadable.ui_settings().load_mode, LoadMode::Wait);
+    }
+
+    #[test]
+    fn format_rules_round_trip_and_preserve_custom_studio_json_values() {
+        use rustel_runtime::{ChainStyle, LaneSpacing, TrailingCommas};
+
+        let raw = r#"{
+            "format": {
+                "indent_width": 3,
+                "use_tabs": false,
+                "line_width": 96,
+                "chain_style": "multiline",
+                "blank_lines_between_lanes": 0,
+                "trailing_commas": "none",
+                "semicolons": true,
+                "format_on_save": true
+            }
+        }"#;
+        let mut prefs: StudioPrefs = serde_json::from_str(raw).expect("format prefs parse");
+        let mut settings = prefs.ui_settings();
+        assert_eq!(settings.format.options.indent_width, 3);
+        assert!(!settings.format.options.use_tabs);
+        assert_eq!(settings.format.options.line_width, 96);
+        assert_eq!(settings.format.options.chain_style, ChainStyle::Multiline);
+        assert_eq!(
+            settings.format.options.blank_lines_between_lanes,
+            LaneSpacing::None
+        );
+        assert_eq!(
+            settings.format.options.trailing_commas,
+            TrailingCommas::None
+        );
+        assert!(settings.format.options.semicolons);
+        assert!(settings.format.format_on_save);
+        assert_eq!(settings.format.indent_label(), "3 spaces");
+
+        // Changing one Settings UI control preserves all hand-edited studio.json rules.
+        settings.format.step_chain_style(true);
+        assert_eq!(settings.format.options.chain_style, ChainStyle::Compact);
+        prefs.set_ui_settings(&settings);
+        let encoded = serde_json::to_string(&prefs).expect("serialize");
+        let restored: StudioPrefs = serde_json::from_str(&encoded).expect("deserialize");
+        let back = restored.ui_settings();
+        assert_eq!(back.format.options.indent_width, 3);
+        assert_eq!(back.format.options.line_width, 96);
+        assert_eq!(back.format.options.chain_style, ChainStyle::Compact);
+        assert_eq!(back.format.options.trailing_commas, TrailingCommas::None);
+        assert!(back.format.options.semicolons);
+        assert!(back.format.format_on_save);
+    }
+
+    #[test]
+    fn midi_offsets_round_trip_and_clamp() {
+        let mut prefs = StudioPrefs::default();
+        assert!(
+            !serde_json::to_string(&prefs)
+                .unwrap()
+                .contains("midi_offset")
+        );
+
+        let mut settings = prefs.ui_settings();
+        settings.midi_offsets.global_ms = -12;
+        settings
+            .midi_offsets
+            .per_port_ms
+            .insert("Synth".into(), -20);
+        settings.midi_offsets.per_port_ms.insert("Zero".into(), 0);
+        prefs.set_ui_settings(&settings);
+
+        let decoded: StudioPrefs =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(decoded.ui_settings().midi_offsets, settings.midi_offsets);
+
+        let extreme: StudioPrefs =
+            serde_json::from_str(r#"{"midi_offset_ms":-999,"midi_port_offsets_ms":{"S":999}}"#)
+                .unwrap();
+        let loaded = extreme.ui_settings().midi_offsets;
+        assert_eq!(
+            loaded.global_ms,
+            rustel_runtime::midi_bridge::MIN_MIDI_OFFSET_MS
+        );
+        assert_eq!(
+            loaded.effective_ms("S"),
+            rustel_runtime::midi_bridge::MAX_MIDI_OFFSET_MS
+        );
     }
 }

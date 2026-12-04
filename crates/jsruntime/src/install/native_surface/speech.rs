@@ -9,6 +9,16 @@ enum Field {
     Key(String),
 }
 
+/// The text to speak. A number, as mini-notation reads `"42"`, is spoken
+/// as its digits, so `talkit("42")` says forty two.
+fn spoken_text(text: Value) -> Value {
+    match text {
+        // `+ 0.0` turns -0 into 0, as JavaScript prints it.
+        Value::F64(number) if number.is_finite() => Value::Str((number + 0.0).to_string().into()),
+        other => other,
+    }
+}
+
 /// Sets one field of the speech object of a hap:
 /// `talkit: { text: "hello", pitch: 120 }`.
 fn set_speech_field(hap: &Value, field: &Field, setting: &Value) -> Value {
@@ -26,7 +36,10 @@ fn set_speech_field(hap: &Value, field: &Field, setting: &Value) -> Value {
     };
     match field {
         Field::Text => {
-            speech.insert("text".into(), setting);
+            speech.insert("text".into(), spoken_text(setting));
+        }
+        Field::Key(key) if key == "text" => {
+            speech.insert("text".into(), spoken_text(setting));
         }
         Field::Key(key) => {
             speech.insert(key.clone(), setting);
@@ -63,7 +76,10 @@ pub(super) fn speech_free<'js>(
     // per cycle, and `talkit("my name is")` one event per word.
     let mut output = text.fmap_keeping_live(|value| {
         let mut speech = rustel_core::OrderedMap::new();
-        speech.insert("text".into(), rustel_core::materialize_js_value(value));
+        speech.insert(
+            "text".into(),
+            spoken_text(rustel_core::materialize_js_value(value)),
+        );
         Some(Value::object([("talkit".into(), Value::Object(speech))]))
     });
     if let Some(config) = args.0.get(1).and_then(rquickjs::Value::as_object) {
@@ -87,7 +103,7 @@ fn speech_text<'js>(
             .as_string()
             .expect("caller checked is_string")
             .to_string()?;
-        Ok(rustel_core::pure(Value::Str(text)))
+        Ok(rustel_core::pure(Value::Str(text.into())))
     };
     let mut sidecars = Vec::new();
     match args.0.first() {
@@ -161,6 +177,201 @@ fn install_speech<'js>(
         output = speech_options(&ctx, output, &mut sidecars, config)?;
     }
     derive_wrapper(ctx, output, &sidecars)
+}
+
+/// Map a `.speak(lang, voice)` language value onto one `talkit` supports.
+/// Unknown language codes fall back to English so shared strudel.cc scores
+/// still speak instead of refusing the voice.
+fn speak_language(setting: &Value) -> Option<&'static str> {
+    let text = match setting {
+        Value::Str(text) => text.as_str().trim(),
+        _ => return None,
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let lowered = text.to_ascii_lowercase();
+    if lowered == "spanish"
+        || lowered == "es"
+        || lowered.starts_with("es-")
+        || lowered.starts_with("es_")
+    {
+        Some("es")
+    } else {
+        Some("en")
+    }
+}
+
+/// Map a `.speak(lang, voice)` voice index or name onto one of `talkit`'s
+/// built-in personalities. Browser voice names that `talkit` does not have
+/// leave the default personality in place rather than failing.
+fn speak_personality(setting: &Value) -> Option<&'static str> {
+    let voices = rustel_core::reference::reference_choices("talkit", "config.personality")
+        .map(|set| set.choices)
+        .unwrap_or(&[]);
+    if voices.is_empty() {
+        return None;
+    }
+    match setting {
+        Value::F64(number) if number.is_finite() => {
+            let idx = (number.trunc() as i64).rem_euclid(voices.len() as i64) as usize;
+            Some(voices[idx].value)
+        }
+        Value::Str(text) => {
+            let trimmed = text.as_str().trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(number) = trimmed.parse::<f64>()
+                && number.is_finite()
+            {
+                let idx = (number.trunc() as i64).rem_euclid(voices.len() as i64) as usize;
+                return Some(voices[idx].value);
+            }
+            voices
+                .iter()
+                .find(|choice| choice.value.eq_ignore_ascii_case(trimmed))
+                .map(|choice| choice.value)
+        }
+        _ => None,
+    }
+}
+
+/// Convert a receiver hap value (typically a text/number pattern such as
+/// `"hello world"` or `cat("one", "two")`, or a control object) into a
+/// `talkit` control object.
+fn hap_to_speak_object(hap: &Value) -> Value {
+    let materialized = rustel_core::materialize_js_value(hap);
+    match materialized {
+        Value::Object(mut controls) => {
+            let mut speech = match controls.get("talkit") {
+                Some(Value::Object(speech)) => speech.clone(),
+                _ => rustel_core::OrderedMap::new(),
+            };
+            if !speech.contains_key("text") {
+                let candidate = controls
+                    .get("text")
+                    .or_else(|| controls.get("s"))
+                    .or_else(|| controls.get("note"))
+                    .or_else(|| controls.get("value"))
+                    .cloned();
+                if let Some(text) = candidate {
+                    speech.insert("text".into(), spoken_text(text));
+                }
+            }
+            controls.insert("talkit".into(), Value::Object(speech));
+            Value::Object(controls)
+        }
+        Value::Undefined | Value::Null => Value::Undefined,
+        other => {
+            let mut speech = rustel_core::OrderedMap::new();
+            speech.insert("text".into(), spoken_text(other));
+            Value::object([("talkit".into(), Value::Object(speech))])
+        }
+    }
+}
+
+fn apply_speak_language(hap: &Value, setting: &Value) -> Value {
+    let Value::Object(mut controls) = rustel_core::materialize_js_value(hap) else {
+        return Value::Undefined;
+    };
+    let setting = rustel_core::materialize_js_value(setting);
+    if let Some(lang) = speak_language(&setting) {
+        let mut speech = match controls.get("talkit") {
+            Some(Value::Object(speech)) => speech.clone(),
+            _ => rustel_core::OrderedMap::new(),
+        };
+        speech.insert("language".into(), Value::Str(lang.into()));
+        controls.insert("talkit".into(), Value::Object(speech));
+    }
+    Value::Object(controls)
+}
+
+fn apply_speak_voice(hap: &Value, setting: &Value) -> Value {
+    let Value::Object(mut controls) = rustel_core::materialize_js_value(hap) else {
+        return Value::Undefined;
+    };
+    let setting = rustel_core::materialize_js_value(setting);
+    if let Some(voice) = speak_personality(&setting) {
+        let mut speech = match controls.get("talkit") {
+            Some(Value::Object(speech)) => speech.clone(),
+            _ => rustel_core::OrderedMap::new(),
+        };
+        speech.insert("personality".into(), Value::Str(voice.into()));
+        controls.insert("talkit".into(), Value::Object(speech));
+    }
+    Value::Object(controls)
+}
+
+fn apply_speak<'js>(
+    ctx: Ctx<'js>,
+    receiver: Pattern,
+    mut sidecars: Vec<Sidecar<'js>>,
+    lang: Option<&rquickjs::Value<'js>>,
+    voice: Option<&rquickjs::Value<'js>>,
+) -> NativeResult<'js> {
+    let mut output = receiver.fmap_keeping_live(|value| Some(hap_to_speak_object(value)));
+    if let Some(lang) = lang.filter(|v| !v.is_undefined() && !v.is_null()) {
+        let (lang_pat, sidecar) = reify_bridged(&ctx, lang)?;
+        sidecars.push(sidecar);
+        output = output.app_left_with_lookup(
+            lang_pat,
+            apply_speak_language,
+            rustel_core::LookupFlow::Left,
+        );
+    }
+    if let Some(voice) = voice.filter(|v| !v.is_undefined() && !v.is_null()) {
+        let (voice_pat, sidecar) = reify_bridged(&ctx, voice)?;
+        sidecars.push(sidecar);
+        output = output.app_left_with_lookup(
+            voice_pat,
+            apply_speak_voice,
+            rustel_core::LookupFlow::Left,
+        );
+    }
+    derive_wrapper(ctx, output, &sidecars)
+}
+
+/// `.speak(lang?, voice?)`: speak each event's text through the built-in
+/// `talkit` speech synthesizer.
+pub(super) fn speak_method<'js>(
+    ctx: Ctx<'js>,
+    this: rquickjs::function::This<rquickjs::Class<'js, NativePatternWrapper<'js>>>,
+    args: rquickjs::function::Rest<rquickjs::Value<'js>>,
+) -> NativeResult<'js> {
+    let (receiver, sidecars) = {
+        let wrapper = this.0.borrow();
+        (wrapper.pattern.clone(), vec![Sidecar::of(&wrapper)])
+    };
+    apply_speak(ctx, receiver, sidecars, args.0.first(), args.0.get(1))
+}
+
+/// `speak(lang, voice, pat)` (or curried `speak(lang, voice)(pat)`), matching
+/// strudel.cc's `register('speak', (lang, voice, pat) => ...)`.
+pub(super) fn speak_free<'js>(
+    ctx: Ctx<'js>,
+    args: rquickjs::function::Rest<rquickjs::Value<'js>>,
+) -> rquickjs::Result<rquickjs::Value<'js>> {
+    if args.0.len() >= 3 {
+        let (receiver, sidecar) = reify_bridged(&ctx, &args.0[2])?;
+        let wrapped = apply_speak(ctx, receiver, vec![sidecar], args.0.first(), args.0.get(1))?;
+        return Ok(wrapped.into_value());
+    }
+    let lang = args.0.first().cloned();
+    let voice = args.0.get(1).cloned();
+    let curried = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, call_args: rquickjs::function::Rest<rquickjs::Value<'js>>| {
+            let target = call_args
+                .0
+                .first()
+                .cloned()
+                .unwrap_or_else(|| rquickjs::Value::new_undefined(ctx.clone()));
+            let (receiver, sidecar) = reify_bridged(&ctx, &target)?;
+            apply_speak(ctx, receiver, vec![sidecar], lang.as_ref(), voice.as_ref())
+        },
+    )?;
+    Ok(curried.into_value())
 }
 
 #[cfg(test)]
@@ -269,6 +480,21 @@ mod tests {
                     .is_some_and(|name| name == "bd" || name == "hh")
             );
         }
+    }
+
+    #[test]
+    fn numbers_are_spoken_as_their_digits() {
+        let runtime = runtime();
+        let haps = spoken(&runtime, r#"$: talkit("42")"#);
+        assert_eq!(text_of(&haps[0]), "42");
+        let haps = spoken(&runtime, r#"$: talkit(["4 0.5 7"])"#);
+        let words: Vec<String> = haps.iter().map(text_of).collect();
+        assert_eq!(words, ["4", "0.5", "7"]);
+        let haps = spoken(&runtime, r#"$: s("bd").talkit("12")"#);
+        assert_eq!(text_of(&haps[0]), "12");
+        let haps = spoken(&runtime, r#"$: talkit("hi", { text: 7 })"#);
+        assert_eq!(text_of(&haps[0]), "7");
+        assert_eq!(spoken_text(Value::F64(-0.0)), Value::Str("0".into()));
     }
 
     #[test]

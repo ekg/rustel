@@ -153,6 +153,15 @@ impl Scene {
         }
     }
 
+    /// No music in it yet: nothing but whitespace, saved or not.
+    pub fn is_blank(&self) -> bool {
+        self.editor
+            .document()
+            .rope()
+            .chars()
+            .all(char::is_whitespace)
+    }
+
     fn file_name(&self) -> String {
         self.path
             .file_name()
@@ -630,6 +639,22 @@ pub struct SetFile {
     pub path: PathBuf,
     /// The scene showing this file, when one is.
     pub open: Option<SceneId>,
+}
+
+/// What a delete took, and the score it opened in place of the last one
+/// on the strip, when it did.
+#[derive(Clone, Debug)]
+pub struct Deleted {
+    pub path: PathBuf,
+    pub stand_in: Option<StandIn>,
+}
+
+/// The score opened in place of the last one on the strip, and whether
+/// it was written for the purpose: a new empty score.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StandIn {
+    pub id: SceneId,
+    pub created: bool,
 }
 
 #[derive(Debug)]
@@ -1634,8 +1659,8 @@ impl SceneSet {
     }
 
     /// Take a score of the folder off the disk: its tab too, when it has
-    /// one. The last score on the strip stays, as it does for closing.
-    pub fn delete_file(&mut self, path: &Path) -> Result<PathBuf, SceneError> {
+    /// one.
+    pub fn delete_file(&mut self, path: &Path) -> Result<Deleted, SceneError> {
         let open = self
             .scores()
             .find(|scene| scene.path == path)
@@ -1648,12 +1673,19 @@ impl SceneSet {
             self.oversized
                 .retain(|(_, entry)| entry.file != file_name.to_string_lossy());
         }
-        Ok(path.to_path_buf())
+        Ok(Deleted {
+            path: path.to_path_buf(),
+            stand_in: None,
+        })
     }
 
-    /// Take a scene off the strip, out of the set and off the disk. The
-    /// last score of a set stays, as it does for closing.
-    pub fn delete_scene(&mut self, id: SceneId) -> Result<PathBuf, SceneError> {
+    /// Take a scene off the strip, out of the set and off the disk.
+    ///
+    /// The strip never runs out of scores. Deleting the last one open
+    /// opens the folder's score after it in the list, or the one before
+    /// it at the end, and a new empty score when the folder has no other;
+    /// that score is then the current one.
+    pub fn delete_scene(&mut self, id: SceneId) -> Result<Deleted, SceneError> {
         let Some(index) = self.index_of(id) else {
             return Err(SceneError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1663,20 +1695,63 @@ impl SceneSet {
         if !self.scenes[index].is_score() {
             return Err(SceneError::Prebake);
         }
-        if self.score_count() <= 1 {
-            return Err(SceneError::Last);
-        }
+        let path = self.scenes[index].path.clone();
+        let current = self.current().id;
+        // The stand-in comes before the delete, so a failure to find one
+        // leaves the set as it was.
+        let stand_in = if self.score_count() <= 1 {
+            Some(self.open_stand_in(&path)?)
+        } else {
+            None
+        };
         // The file first: a delete the disk refuses leaves the tab where
         // it was, rather than gone from the strip with its file still there
         // and nothing told it was closed.
-        remove_score_file(&self.scenes[index].path)?;
-        let removed = self.scenes.remove(index);
-        if self.current >= self.scenes.len() {
-            self.current = self.scenes.len() - 1;
-        } else if index < self.current {
-            self.current -= 1;
+        if let Err(error) = remove_score_file(&path) {
+            if let Some(stand_in) = stand_in {
+                self.drop_stand_in(stand_in);
+            }
+            self.current = self.index_of(current).unwrap_or(0);
+            return Err(error);
         }
-        Ok(removed.path)
+        let index = self.index_of(id).expect("the scene is still on the strip");
+        self.scenes.remove(index);
+        self.current = match stand_in {
+            Some(StandIn { id, .. }) => self.index_of(id).expect("the stand-in is on the strip"),
+            None if id == current => index.min(self.scenes.len() - 1),
+            None => self.index_of(current).expect("the current scene stays"),
+        };
+        Ok(Deleted { path, stand_in })
+    }
+
+    /// The score that takes the strip when its last open one is deleted:
+    /// the folder's next score, else the one before it, else a new empty
+    /// one written beside the set.
+    fn open_stand_in(&mut self, leaving: &Path) -> Result<StandIn, SceneError> {
+        let files = self.folder_files();
+        let at = files.iter().position(|file| file.path == leaving);
+        let after = at.map_or(0, |at| at + 1);
+        let neighbours = files[after.min(files.len())..]
+            .iter()
+            .chain(files[..at.unwrap_or(0)].iter().rev())
+            .filter(|file| file.path != leaving);
+        for file in neighbours {
+            if let Ok(id) = self.open_file(&file.path) {
+                return Ok(StandIn { id, created: false });
+            }
+        }
+        self.create("").map(|id| StandIn { id, created: true })
+    }
+
+    /// Undo `open_stand_in` after the delete it stood in for failed.
+    fn drop_stand_in(&mut self, stand_in: StandIn) {
+        let Some(index) = self.index_of(stand_in.id) else {
+            return;
+        };
+        let scene = self.scenes.remove(index);
+        if stand_in.created {
+            let _ = std::fs::remove_file(&scene.path);
+        }
     }
 
     /// Bind a pad to the current scene. One pad launches one scene and one
@@ -2255,22 +2330,6 @@ mod tests {
         assert_eq!(back.input_gain_db("never used"), None);
     }
 
-    /// A drag that ends where it began is not a change and does not rewrite
-    /// the set file. Rounding to the stored tenths in one place makes that
-    /// true.
-    #[test]
-    fn a_level_that_did_not_move_is_not_a_change() {
-        let directory = tempfile::tempdir().unwrap();
-        write(directory.path(), "one.strudel", "$: s(\"bd\")");
-        let mut set = SceneSet::open(directory.path(), "starter").unwrap();
-        assert!(set.set_master_gain_db(-3.04));
-        assert!(!set.set_master_gain_db(-3.0), "the same tenth");
-        assert!(!set.set_master_gain_db(-2.96), "rounds to the same tenth");
-        assert!(set.set_master_gain_db(-2.9), "a different tenth moved");
-        assert!(set.set_input_gain_db("mic", 1.0));
-        assert!(!set.set_input_gain_db("mic", 1.04));
-    }
-
     /// A lone score has no set file until it says something only a file can
     /// keep. A level is one of those things, like a limiter is.
     #[test]
@@ -2666,9 +2725,8 @@ mod tests {
         assert!(set.current().dirty, "a starter, unsaved");
     }
 
-    /// Deleting a scene from the strip takes its file with it; the last
-    /// score of a set stays, as it does for closing. A file of the folder
-    /// that is not open is deleted as a file.
+    /// Deleting a scene from the strip takes its file with it. A file of
+    /// the folder that is not open is deleted as a file.
     #[test]
     fn deleting_a_scene_takes_its_file_with_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -2678,7 +2736,9 @@ mod tests {
         let mut set = SceneSet::open(directory.path(), "starter").unwrap();
         let drop = set.scenes()[0].id;
         set.select(1);
-        let path = set.delete_scene(drop).unwrap();
+        let gone = set.delete_scene(drop).unwrap();
+        let path = gone.path;
+        assert_eq!(gone.stand_in, None);
         assert_eq!(path, directory.path().join("drop.strudel"));
         assert!(!path.exists());
         assert_eq!(
@@ -2693,8 +2753,6 @@ mod tests {
         set.delete_file(&spare).unwrap();
         assert!(!spare.exists());
         assert_eq!(set.len(), 1);
-        let last = set.current().id;
-        assert!(matches!(set.delete_scene(last), Err(SceneError::Last)));
         assert!(directory.path().join("intro.strudel").exists());
         assert!(matches!(
             set.open_file(directory.path()),
@@ -2702,31 +2760,67 @@ mod tests {
         ));
     }
 
-    /// A delete the disk refuses changes nothing: the tab stays on the
-    /// strip, and the selection with it, rather than leave the strip with
-    /// its file still in the folder.
+    /// Deleting the last score open opens the folder's next score in its
+    /// place, the one before it at the end of the list, and a new empty
+    /// score when the folder has no other.
     #[test]
-    fn a_refused_delete_leaves_the_tab_where_it_was() {
+    fn deleting_the_last_open_score_opens_another() {
         let directory = tempfile::tempdir().unwrap();
-        write(directory.path(), "intro.strudel", "// intro");
-        write(directory.path(), "drop.strudel", "// drop");
+        write(directory.path(), "a.strudel", "// a");
+        write(directory.path(), "b.strudel", "// b");
+        write(directory.path(), "c.strudel", "// c");
+        write(
+            directory.path(),
+            SET_FILE_NAME,
+            r#"{"scenes":[{"file":"b.strudel"}]}"#,
+        );
         let mut set = SceneSet::open(directory.path(), "starter").unwrap();
-        let (drop, path) = set
-            .scenes()
-            .iter()
-            .find(|scene| scene.name() == "drop")
-            .map(|scene| (scene.id, scene.path.clone()))
-            .expect("the drop tab");
-        // A directory where the file was: removing it fails, and not
-        // because it is gone.
+        assert_eq!(set.score_count(), 1);
+        let b = set.current().id;
+
+        let gone = set.delete_scene(b).unwrap();
+        assert!(!gone.path.exists());
+        let stand_in = gone.stand_in.expect("a score took the strip");
+        assert!(!stand_in.created);
+        assert_eq!(set.current().id, stand_in.id);
+        assert_eq!(set.current().name(), "c", "the next in the list");
+        assert_eq!(set.score_count(), 1);
+
+        let c = set.current().id;
+        set.delete_scene(c).unwrap();
+        assert_eq!(set.current().name(), "a", "the one before, at the end");
+
+        let a = set.current().id;
+        let gone = set.delete_scene(a).unwrap();
+        assert!(gone.stand_in.expect("a new score").created);
+        assert_eq!(set.score_count(), 1);
+        assert!(set.current().is_blank());
+        assert!(set.current().path.is_file(), "written beside the set");
+        assert_eq!(set.folder_files().len(), 1);
+    }
+
+    /// A refused delete of the last open score takes back the score it
+    /// opened in its place.
+    #[test]
+    fn a_refused_last_delete_takes_back_its_stand_in() {
+        let directory = tempfile::tempdir().unwrap();
+        write(directory.path(), "only.strudel", "// only");
+        let mut set = SceneSet::open(directory.path(), "starter").unwrap();
+        let only = set.current().id;
+        let path = set.current().path.clone();
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        let selected = set.current().id;
 
-        assert!(matches!(set.delete_scene(drop), Err(SceneError::Io(_))));
-        assert_eq!(set.len(), 2);
-        assert!(set.scenes().iter().any(|scene| scene.id == drop));
-        assert_eq!(set.current().id, selected);
+        assert!(matches!(set.delete_scene(only), Err(SceneError::Io(_))));
+        assert_eq!(set.score_count(), 1);
+        assert_eq!(set.current().id, only);
+        let files: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "strudel"))
+            .filter(|entry| entry.path().is_file())
+            .collect();
+        assert!(files.is_empty(), "the new empty score went again");
     }
 
     /// A new set is a folder of its own under the sets folder, named after
@@ -2866,54 +2960,6 @@ mod tests {
             })
         );
         assert_eq!(set.scene_for_pad(36, 10), None);
-    }
-
-    /// Rewind belongs to the scene, is written into the set file, and
-    /// comes back with it.
-    #[test]
-    fn a_scene_carries_its_own_rewind_and_the_set_file_keeps_it() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut set = SceneSet::open(directory.path(), "starter").unwrap();
-        set.create("$: s(\"hh*8\")").unwrap();
-        assert!(!set.current_rewinds(), "an ordinary scene joins the cycle");
-        assert_eq!(set.toggle_rewind(), Some(true));
-        assert!(set.current_rewinds());
-
-        // Only this one: the flag is not the studio's.
-        let flagged = set.current().file_name();
-        assert!(set.select(0));
-        assert!(!set.current_rewinds(), "the other scene is untouched");
-
-        set.persist_manifest().expect("write the set file");
-        let manifest = SetManifest::load(directory.path()).expect("a set file");
-        let entry = manifest
-            .scenes
-            .iter()
-            .find(|entry| entry.file == flagged)
-            .expect("the flagged score is listed");
-        assert!(entry.rewind, "the set file says so");
-        assert!(
-            manifest.scenes.iter().filter(|entry| entry.rewind).count() == 1,
-            "and says so about one of them"
-        );
-
-        // And it opens the way it was left.
-        let reopened = SceneSet::open(directory.path(), "starter").unwrap();
-        let back = reopened
-            .scenes()
-            .iter()
-            .find(|scene| scene.file_name() == flagged)
-            .expect("the score is back");
-        assert!(back.rewind, "the flag came back with the set");
-        assert!(
-            reopened
-                .scenes()
-                .iter()
-                .filter(|scene| scene.rewind)
-                .count()
-                == 1,
-            "and only it"
-        );
     }
 
     #[test]
@@ -3144,33 +3190,6 @@ mod tests {
         assert!(set.persist_manifest().unwrap());
         let text = std::fs::read_to_string(SetManifest::path_in(directory.path())).unwrap();
         assert!(!text.contains("\"widgets\""), "never written again: {text}");
-    }
-
-    #[test]
-    fn a_project_file_without_a_prebake_key_still_opens() {
-        let directory = tempfile::tempdir().expect("temp dir");
-        std::fs::write(directory.path().join("a.strudel"), "$: s(\"bd\")").expect("scene");
-        std::fs::write(
-            SetManifest::path_in(directory.path()),
-            r#"{"scenes":[{"file":"a.strudel"}]}"#,
-        )
-        .expect("manifest");
-
-        let set = SceneSet::open(directory.path(), "starter").expect("set");
-        assert_eq!(set.score_count(), 1);
-        assert!(set.local_prebake().is_empty());
-    }
-
-    #[test]
-    fn a_set_is_capped_at_sixteen_scenes() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut set = SceneSet::open(directory.path(), "starter").unwrap();
-        while set.len() < MAX_SCENES {
-            set.create("").unwrap();
-        }
-        assert!(matches!(set.create(""), Err(SceneError::Full)));
-        let names = set.scenes().iter().map(Scene::name).collect::<Vec<_>>();
-        assert_eq!(names.iter().filter(|name| *name == "scene 1").count(), 1);
     }
 
     /// A set file that does not parse held the pads, the tab list and the

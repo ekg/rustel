@@ -370,7 +370,8 @@ loaded, as `latency 1024 samples`. The last copy of each preset at each
 sample rate counts, also after the copy ends. `rustel vst` shows no latency,
 because it loads no plugin copy. At the cleanup of unused
 samples, Studio unloads a plugin that no chain of the score has and no open
-tab names. The chains keep their plugins also after a Stop, so a plugin from
+tab names. While the score plays, the plugin of a lane you remove
+unloads a few seconds after its chains end, not at the next Stop. The chains keep their plugins also after a Stop, so a plugin from
 a prebake, an import or a name the score computes stays loaded. A plugin
 call in a tab names its plugin, also with a part of the name. Another string
 names a plugin only with its whole name, as in `const fx = 'ott'`.
@@ -401,6 +402,10 @@ start that reuses that output loads no copy. While the output is stopped,
 each plugin plays out its tail with no sound, until it is quiet for as long
 as the tail it reports, 0.25 seconds at least and 3 seconds at most. A start
 after that has no old tail under its first note.
+
+Outside Piano mode, a stopped output that plays nothing for 30 seconds
+closes, which frees its memory. Its copies go back to the host, and the next
+start opens a new output.
 
 On Linux, with no output chosen, the next start after a Stop opens a new
 output to follow the default device. If you open Piano mode or play a note

@@ -69,29 +69,6 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         origin: "rustel",
     },
     ReferenceEntry {
-        name: "aliasBank",
-        synonyms: &[],
-        summary: "Custom bank aliases are not supported.",
-        description: "Accepted for compatibility; the arguments are ignored. The default aliases are already applied.",
-        params: &[
-            ReferenceParam {
-                name: "bank",
-                r#type: "string",
-                description: "Bank name.",
-            },
-            ReferenceParam {
-                name: "alias",
-                r#type: "string",
-                description: "Alias name.",
-            },
-        ],
-        examples: &[],
-        tags: &["samples"],
-        no_autocomplete: false,
-        deprecated: false,
-        origin: "rustel",
-    },
-    ReferenceEntry {
         name: "all",
         synonyms: &[],
         summary: "Applies a function to all the running patterns.",
@@ -721,6 +698,18 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         origin: "rustel",
     },
     ReferenceEntry {
+        name: "each",
+        synonyms: &[],
+        summary: "Applies a function to each of the running patterns separately.",
+        description: "Applies a function to each of the running patterns separately. This is intended for future use with upcoming 'stepwise' features. See `all` for a version that applies the function to all the patterns stacked together into a single pattern.\n\nNote: Patterns must be labeled (e.g. with `$:`) to be picked up by `each`. An unlabeled\npattern such as `note(\"c4\")` is not registered and will produce no audio when `each` is present.\nUse `$: note(\"c4\")` instead.\n```\n$: sound(\"bd - cp sd\")\n$: sound(\"hh*8\")\neach(fast(\"<2 3>\"))\n```",
+        params: &[],
+        examples: &[],
+        tags: &["combiners"],
+        no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
         name: "edo",
         synonyms: &[],
         summary: "The ratios of an equal division of the octave.",
@@ -1006,7 +995,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "inhabit",
         synonyms: &["pickSqueeze"],
         summary: "Picks patterns (or plain values) either from a list (by index) or a lookup table (by name).",
-        description: "Picks patterns (or plain values) either from a list (by index) or a lookup table (by name).\nSimilar to `pick`, but cycles are squeezed into the target ('inhabited') pattern.",
+        description: "Picks patterns (or plain values) either from a list (by index) or a lookup table (by name).\nSimilar to `pick`, but cycles are squeezed into the target ('inhabited') pattern.\nCalled as a function, it takes the list first, as on strudel.cc: `inhabit([a, b], \"0 1\")`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1032,7 +1021,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "inhabitmod",
         synonyms: &["pickmodSqueeze"],
         summary: "The same as `inhabit`, but if you pick a number greater than the size of the list, it wraps around, rather than sticking at the maximum value.",
-        description: "The same as `inhabit`, but if you pick a number greater than the size of the list,\nit wraps around, rather than sticking at the maximum value.\nFor example, if you pick the fifth pattern of a list of three, you'll get the\nsecond one.",
+        description: "The same as `inhabit`, but if you pick a number greater than the size of the list,\nit wraps around, rather than sticking at the maximum value.\nFor example, if you pick the fifth pattern of a list of three, you'll get the\nsecond one.\nCalled as a function, it takes the list first, as on strudel.cc: `inhabitmod([a, b], \"0 1\")`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1483,24 +1472,128 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
     ReferenceEntry {
         name: "onSchedule",
         synonyms: &["onTrigger"],
-        summary: "Playback callbacks are not supported in Rustel.",
-        description: "Returns the pattern unchanged without calling the callback.",
-        params: &[],
-        examples: &[],
-        tags: &["rustel", "external_io"],
-        no_autocomplete: true,
+        summary: "Calls a JavaScript callback when each onset is scheduled.",
+        description: "Attaches a callback called with `(hap, time, cps)` when each onset is scheduled on the host thread (or `(hap, currentTime, cps, targetTime)` for the legacy `onTrigger` alias). Pass `true` as the second argument to suppress local audio for those onsets.",
+        params: &[
+            ReferenceParam {
+                name: "func",
+                r#type: "function",
+                description: "callback invoked with `(hap, time, cps)` for each scheduled onset",
+            },
+            ReferenceParam {
+                name: "dominant",
+                r#type: "boolean",
+                description: "when true, suppresses local audio output for these events",
+            },
+        ],
+        examples: &[
+            "s(\"bd sd\").onSchedule((hap, time, cps) => { console.log(hap.value.s, time, cps) })",
+        ],
+        tags: &["external_io"],
+        no_autocomplete: false,
         deprecated: false,
         origin: "rustel",
     },
     ReferenceEntry {
         name: "onTriggerTime",
         synonyms: &[],
-        summary: "Timed playback callbacks are not supported in Rustel.",
-        description: "Returns the pattern unchanged without calling the callback.",
-        params: &[],
-        examples: &[],
+        summary: "Calls a JavaScript callback when playback reaches each onset's time.",
+        description: "Attaches a callback called with `(hap)` when playback reaches each onset's scheduled trigger time on the host thread, leaving local audio enabled.",
+        params: &[ReferenceParam {
+            name: "func",
+            r#type: "function",
+            description: "callback invoked with `(hap)` near each onset's trigger time",
+        }],
+        examples: &["s(\"bd!8\").onTriggerTime((hap) => { console.log(hap) })"],
         tags: &["external_io"],
         no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
+        name: "mqtt",
+        synonyms: &[],
+        summary: "Publishes scheduled events as MQTT 3.1.1 messages.",
+        description: "Publishes each scheduled event to an MQTT broker over TCP (`mqtt://` or `tcp://`) or WebSockets (`ws://`). Loopback brokers are permitted by default; other IP literals require `--allow-mqtt-host <IP>`. Hostnames other than `localhost` and TLS schemes are refused.",
+        params: &[
+            ReferenceParam {
+                name: "username",
+                r#type: "string",
+                description: "optional broker username",
+            },
+            ReferenceParam {
+                name: "password",
+                r#type: "string",
+                description: "optional broker password",
+            },
+            ReferenceParam {
+                name: "topic",
+                r#type: "string",
+                description: "MQTT topic; falls back to the event's `topic` control",
+            },
+            ReferenceParam {
+                name: "host",
+                r#type: "string",
+                description: "broker URL; defaults to `'mqtt://127.0.0.1:1883'`",
+            },
+            ReferenceParam {
+                name: "client",
+                r#type: "string",
+                description: "optional MQTT client identifier",
+            },
+            ReferenceParam {
+                name: "latency",
+                r#type: "number",
+                description: "extra send offset in seconds; defaults to `0`",
+            },
+            ReferenceParam {
+                name: "add_meta",
+                r#type: "boolean",
+                description: "include `duration` and `cps` in JSON payloads; defaults to `true`",
+            },
+        ],
+        examples: &["s(\"bd sd\").mqtt(undefined, undefined, '/beats', 'mqtt://127.0.0.1:1883')"],
+        tags: &["external_io", "mqtt"],
+        no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
+        name: "robot",
+        synonyms: &[],
+        summary: "Publishes movement patterns to a robot over MQTT.",
+        description: "Shorthand for `.mqtt(undefined, undefined, '/move/' + robot_id, address)`. Use with `motor()` and `move()`.",
+        params: &[
+            ReferenceParam {
+                name: "robot_id",
+                r#type: "string",
+                description: "robot identifier appended to `/move/`",
+            },
+            ReferenceParam {
+                name: "address",
+                r#type: "string",
+                description: "broker URL; defaults to `'ws://192.168.8.248:9001/mqtt'`",
+            },
+        ],
+        examples: &["motor(1).move(\"forward stop\").robot('bot1', 'ws://127.0.0.1:9001/mqtt')"],
+        tags: &["external_io", "mqtt"],
+        no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
+        name: "_keyDown",
+        synonyms: &[],
+        summary: "Returns true when the named key or key chord is currently held.",
+        description: "Immediate boolean lookup of held host keys used by `keyDown` and `whenKey`.",
+        params: &[ReferenceParam {
+            name: "key",
+            r#type: "string | Array",
+            description: "key name or chord to test",
+        }],
+        examples: &[],
+        tags: &["external_io"],
+        no_autocomplete: true,
         deprecated: false,
         origin: "rustel",
     },
@@ -1597,7 +1690,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "pick",
         synonyms: &[],
         summary: "Picks patterns (or plain values) either from a list (by index) or a lookup table (by name).",
-        description: "Picks patterns (or plain values) either from a list (by index) or a lookup table (by name).\nSimilar to `inhabit`, but maintains the structure of the original patterns.",
+        description: "Picks patterns (or plain values) either from a list (by index) or a lookup table (by name).\nSimilar to `inhabit`, but maintains the structure of the original patterns.\nCalled as a function, it takes the list or table first, as on strudel.cc: `pick({a: x, b: y}, \"<a b>\")`. A list given second is taken the other way round.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1625,7 +1718,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "pickF",
         synonyms: &[],
         summary: "pickF lets you use a pattern of numbers to pick which function to apply to another pattern.",
-        description: "pickF lets you use a pattern of numbers to pick which function to apply to another pattern.",
+        description: "pickF lets you use a pattern of numbers to pick which function to apply to another pattern.\nCalled as a function, it takes the pattern last, as on strudel.cc: `pickF(\"<0 1>\", [rev, fast(2)], s(\"bd sd\"))`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1657,7 +1750,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "pickmod",
         synonyms: &[],
         summary: "The same as `pick`, but if you pick a number greater than the size of the list, it wraps around, rather than sticking at the maximum value.",
-        description: "The same as `pick`, but if you pick a number greater than the size of the list,\nit wraps around, rather than sticking at the maximum value.\nFor example, if you pick the fifth pattern of a list of three, you'll get the\nsecond one.",
+        description: "The same as `pick`, but if you pick a number greater than the size of the list,\nit wraps around, rather than sticking at the maximum value.\nFor example, if you pick the fifth pattern of a list of three, you'll get the\nsecond one.\nCalled as a function, it takes the list first, as on strudel.cc: `pickmod([a, b], \"0 1\")`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1680,7 +1773,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "pickmodF",
         synonyms: &[],
         summary: "The same as `pickF`, but if you pick a number greater than the size of the functions list, it wraps around, rather than sticking at the maximum value.",
-        description: "The same as `pickF`, but if you pick a number greater than the size of the functions list,\nit wraps around, rather than sticking at the maximum value.",
+        description: "The same as `pickF`, but if you pick a number greater than the size of the functions list,\nit wraps around, rather than sticking at the maximum value.\nCalled as a function, it takes the pattern last, as on strudel.cc: `pickmodF(\"<0 1>\", [rev, fast(2)], s(\"bd sd\"))`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1708,7 +1801,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "pickmodOut",
         synonyms: &[],
         summary: "The same as `pickOut`, but if you pick a number greater than the size of the list, it wraps around, rather than sticking at the maximum value.",
-        description: "The same as `pickOut`, but if you pick a number greater than the size of the list,\nit wraps around, rather than sticking at the maximum value.",
+        description: "The same as `pickOut`, but if you pick a number greater than the size of the list,\nit wraps around, rather than sticking at the maximum value.\nCalled as a function, it takes the list first, as on strudel.cc: `pickmodOut([a, b], \"0 1\")`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1731,7 +1824,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "pickmodReset",
         synonyms: &[],
         summary: "The same as `pickReset`, but if you pick a number greater than the size of the list, it wraps around, rather than sticking at the maximum value.",
-        description: "The same as `pickReset`, but if you pick a number greater than the size of the list,\nit wraps around, rather than sticking at the maximum value.",
+        description: "The same as `pickReset`, but if you pick a number greater than the size of the list,\nit wraps around, rather than sticking at the maximum value.\nCalled as a function, it takes the list first, as on strudel.cc: `pickmodReset([a, b], \"0 1\")`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1754,7 +1847,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "pickmodRestart",
         synonyms: &[],
         summary: "The same as `pickRestart`, but if you pick a number greater than the size of the list, it wraps around, rather than sticking at the maximum value.",
-        description: "The same as `pickRestart`, but if you pick a number greater than the size of the list,\nit wraps around, rather than sticking at the maximum value.",
+        description: "The same as `pickRestart`, but if you pick a number greater than the size of the list,\nit wraps around, rather than sticking at the maximum value.\nCalled as a function, it takes the list first, as on strudel.cc: `pickmodRestart([a, b], \"0 1\")`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1779,7 +1872,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "pickOut",
         synonyms: &[],
         summary: "Similar to `pick`, but it applies an outerJoin instead of an innerJoin.",
-        description: "Similar to `pick`, but it applies an outerJoin instead of an innerJoin.",
+        description: "Similar to `pick`, but it applies an outerJoin instead of an innerJoin.\nCalled as a function, it takes the list first, as on strudel.cc: `pickOut([a, b], \"0 1\")`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1802,7 +1895,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "pickReset",
         synonyms: &[],
         summary: "Similar to `pick`, but the choosen pattern is reset when its index is triggered.",
-        description: "Similar to `pick`, but the choosen pattern is reset when its index is triggered.",
+        description: "Similar to `pick`, but the choosen pattern is reset when its index is triggered.\nCalled as a function, it takes the list first, as on strudel.cc: `pickReset([a, b], \"0 1\")`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1825,7 +1918,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "pickRestart",
         synonyms: &[],
         summary: "Similar to `pick`, but the choosen pattern is restarted when its index is triggered.",
-        description: "Similar to `pick`, but the choosen pattern is restarted when its index is triggered.",
+        description: "Similar to `pick`, but the choosen pattern is restarted when its index is triggered.\nCalled as a function, it takes the list first, as on strudel.cc: `pickRestart([a, b], \"0 1\")`.",
         params: &[
             ReferenceParam {
                 name: "pat",
@@ -1902,6 +1995,51 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
             "// The same as note(\"{c eb g, c2 g2}%6\")\npolymeter(\"c eb g\", \"c2 g2\").note()",
         ],
         tags: &["stepwise", "experimental"],
+        no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
+        name: "groupmod",
+        synonyms: &["gmod"],
+        summary: "Changes the controls of notes while they play.",
+        description: "The notes take the controls of the modulator when they start. Each later event of the modulator changes the notes of the same `group` that are still playing, at its exact time and with no new note. Each change is a short, smooth glide, so it does not click. Half of it is done after about 3 ms.\n\n`gain`, `lpf`, `lpq` and `fm` change on a playing note. Any other control waits for the next note. The note needs the filter or the FM from its start. An `lpf` with an envelope, such as `lpenv`, keeps its cutoff. A continuous pattern such as `sine` has no events, so give it some with `segment`. A note played by a plugin does not change. A note that goes through a plugin effect with latency changes that much later.",
+        params: &[ReferenceParam {
+            name: "modulator",
+            r#type: "Pattern",
+            description: "pattern of the controls to change",
+        }],
+        examples: &[
+            "note(\"<[c3,eb3,g3]>\").s(\"sawtooth\").group(1)\n.groupmod(lpf(\"400 800 1600 3200\"))",
+            "note(\"c2\").s(\"sawtooth\").group(1)\n.groupmod(lpf(sine.range(200, 4000).segment(16)).lpq(8))",
+        ],
+        tags: &["filter", "modulation"],
+        no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
+        name: "print",
+        synonyms: &[],
+        summary: "Pattern method: writes the time and the values of each event, when the event sounds, to the console (the studio's log panel).",
+        description: "`pattern.print()` writes one line for each event when the event sounds. The label gives the position of the call among the `print()` calls of the score:\n\n    [print(line:1)] 0.25    : s:sd\n\nThe time is the begin of the event, in cycles. The options set how the time shows.\n\nThe line shows the event as it is at the `print()` call, so call it last in the chain. Each event keeps one line: a later `print()` or `log()` on the same events replaces it.",
+        params: &[
+            ReferenceParam {
+                name: "round",
+                r#type: "number",
+                description: "decimal digits for the event time. defaults to 4. `0` shows only the cycle",
+            },
+            ReferenceParam {
+                name: "padding",
+                r#type: "number",
+                description: "integer digits reserved for the cycle, so it stays aligned once cycles reach 10 or 100. defaults to 3",
+            },
+        ],
+        examples: &[
+            "s(\"bd sd hh cp\").print()",
+            "s(\"bd sd hh*2 cp\").print({ round: 2 })",
+        ],
+        tags: &["visualization"],
         no_autocomplete: false,
         deprecated: false,
         origin: "rustel",
@@ -2040,8 +2178,8 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
     ReferenceEntry {
         name: "removeUndefineds",
         synonyms: &[],
-        summary: "Returns a new pattern, with haps containing undefined values removed from query results.",
-        description: "Returns a new pattern, with haps containing undefined values removed from\nquery results.",
+        summary: "Returns an array without its undefined values.",
+        description: "Takes an array and returns it without its undefined values, as strudel does, for example removeUndefineds([s(\"bd\"), undefined]).",
         params: &[],
         examples: &[],
         tags: &["internals"],
@@ -2616,9 +2754,28 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
     },
     ReferenceEntry {
         name: "theme",
-        synonyms: &["fontFamily", "fontSize"],
-        summary: "Score-driven editor styling is not supported in Studio.",
-        description: "theme, fontFamily and fontSize do not change Studio's appearance. Set the theme with Ctrl+T and the font in your terminal.",
+        synonyms: &[],
+        summary: "Switch Studio's color theme from score code.",
+        description: "Applies a Studio theme for the active score without overwriting your saved theme preference. Works standalone (`theme('night')`) or chained on a pattern (`s('bd*4').theme('<night paper>')`). Common strudel.cc theme names map to built-in Studio themes. Set your default theme with Ctrl+T.",
+        params: &[ReferenceParam {
+            name: "name",
+            r#type: "string | Pattern",
+            description: "built-in Studio theme name, user theme name, or strudel.cc theme alias",
+        }],
+        examples: &[
+            "theme('paper')\n$: s(\"bd sd\")",
+            "$: s(\"bd*4\").theme(\"<night paper>\")",
+        ],
+        tags: &["visualization", "rustel"],
+        no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
+        name: "fontFamily",
+        synonyms: &["fontSize"],
+        summary: "Terminal font styling is controlled by your terminal.",
+        description: "fontFamily and fontSize are accepted for compatibility and do not change Studio's appearance. Set fonts in your terminal.",
         params: &[],
         examples: &[],
         tags: &["rustel"],
@@ -2698,7 +2855,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "vst",
         synonyms: &[],
         summary: "Sends the note through a VST3 effect plugin.",
-        description: "Sends the note through a VST3 effect plugin in the pattern's chain. A second `.vst()` call adds an effect after the first, and one chain holds 4 effects at most. Separate patterns on the same orbit keep separate chains. A note with no `.vst()` stays dry. For a plugin that makes the sound, such as a synth, see `vsti`.\n\nThe first argument is the plugin name, as the vst tab of the reference panel lists the plugins. Upper case, spaces and punctuation in the name do not matter: `\"valhalla supermassive\"` finds `ValhallaSupermassive`.\n\nThe second argument sets parameters by name, each from 0 to 1. Each value is a pattern, so a slider or a mini-notation string gives one value to each note. A note carries 16 parameter values at most. `preset` names a `.vstpreset` file in `~/.rustel/vst/<plugin name>/`.\n\nThe plugin shows no window. A plugin not yet loaded takes a moment, and the first notes play dry.",
+        description: "Sends the note through a VST3 effect plugin in the pattern's chain. A second `.vst()` call adds an effect after the first, and one chain holds 4 effects at most. Separate patterns on the same orbit keep separate chains. A note with no `.vst()` stays dry. For a plugin that makes the sound, such as a synth, see `vsti`.\n\nThe first argument is the plugin name, as the vst tab of the reference panel lists the plugins. Upper case, spaces and punctuation in the name do not matter: `\"valhalla supermassive\"` finds `ValhallaSupermassive`.\n\nThe second argument sets parameters by name, each from 0 to 1. Each value is a pattern, so a slider or a mini-notation string gives one value to each note. A note carries 16 parameter values at most. `preset` names a `.vstpreset` file in `~/.rustel/vst/<plugin name>/`. Chain `.lfo({ sc: \"mix\" })`, `.env({ sc: \"mix\" })`, or `.bmod({ b: \"mod\", sc: \"mix\" })` to modulate a parameter continuously (use `c: \"vst0\"`..`\"vst3\"` to target a specific effect stage).\n\nThe plugin shows no window. A plugin not yet loaded takes a moment, and the first notes play dry.",
         params: &[
             ReferenceParam {
                 name: "name",
@@ -2731,7 +2888,7 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
         name: "vsti",
         synonyms: &[],
         summary: "Plays the note on a VST3 instrument plugin.",
-        description: "Plays the note on a VST3 instrument plugin, such as a synth. The plugin gets the pitch, velocity and length of the note, and makes the sound with its own envelope: `attack`, `decay`, `sustain` and `release` do not reach the plugin. `gain` sets the instrument's audio level before effects. `postgain` sets the level after the complete effect chain. The sound of the engine for the note, `s` included, is silent. Each chain holds one instrument. Separate instrument chains share an orbit without sharing their sound or effects.\n\nWith `.vst()` on the same note, the instrument goes through the effect plugins: `.vsti(\"serum 2\").vst(\"ott\")`. `vsti(\"serum 2\")` starts a chain too, with one note for each cycle.\n\nThe arguments are the arguments of `vst`: the plugin name, then parameter values by name from 0 to 1, and `preset`.\n\nThe plugin shows no window. The notes are silent until the plugin is loaded.",
+        description: "Plays the note on a VST3 instrument plugin, such as a synth. The plugin gets the pitch, velocity and length of the note, and makes the sound with its own envelope: `attack`, `decay`, `sustain` and `release` do not reach the plugin. `gain` sets the instrument's audio level before effects. `postgain` sets the level after the complete effect chain. The sound of the engine for the note, `s` included, is silent. Each chain holds one instrument. Separate instrument chains share an orbit without sharing their sound or effects.\n\nWith `.vst()` on the same note, the instrument goes through the effect plugins: `.vsti(\"serum 2\").vst(\"ott\")`. `vsti(\"serum 2\")` starts a chain too, with one note for each cycle.\n\nThe arguments are the arguments of `vst`: the plugin name, then parameter values by name from 0 to 1, and `preset`. Plugins exposing `IMidiMapping` also accept MIDI controller keys (`modwheel`, `aftertouch`, `pitchbend`, `breath`, `expression`, `sustain`, `cc0`..`cc127`), a `cc` map (`{ cc: { 1: 0.5, 64: 1 } }`), and chained `.midibend()` (`-1..1`), `.miditouch()` (`0..1`), or `.ccn().ccv()`. Chain `.lfo({ sc: \"modwheel\" })`, `.env({ sc: \"cutoff\" })`, or `.bmod({ b: \"mod\", sc: \"cutoff\" })` to modulate parameters or MIDI CCs continuously.\n\nThe plugin shows no window. The notes are silent until the plugin is loaded.",
         params: &[
             ReferenceParam {
                 name: "name",
@@ -2741,18 +2898,24 @@ pub(super) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
             ReferenceParam {
                 name: "config",
                 r#type: "Object",
-                description: "Parameter values by name, each from 0 to 1.",
+                description: "Parameter and MIDI CC values by name, each from 0 to 1.",
             },
             ReferenceParam {
                 name: "config.preset",
                 r#type: "string",
                 description: "Name of a `.vstpreset` file of the plugin.",
             },
+            ReferenceParam {
+                name: "config.cc",
+                r#type: "Object",
+                description: "Map of MIDI CC numbers (0-127) or names to 0..1 values or patterns.",
+            },
         ],
         examples: &[
             "note(\"c2 eb2 g2 bb2\").vsti(\"serum 2\")",
             "vsti(\"serum 2\").seg(8).note(\"<c2 eb2>\")",
-            "note(\"<c3 eb3>*4\").vsti(\"serum 2\", { macro1: slider(0.2, 0, 1) })\n  .vst(\"ott\", { depth: 0.6 })",
+            "note(\"<c3 eb3>*4\").vsti(\"serum 2\", { macro1: slider(0.2, 0, 1), cc: { 1: \"0 0.5\" } })\n  .vst(\"ott\", { depth: 0.6 })",
+            "note(\"c3\").vsti(\"serum 2\").lfo({ sc: \"modwheel\", r: 2, da: 0.5, dc: 0.5 })",
         ],
         tags: &["orbit", "audio", "experimental"],
         no_autocomplete: false,

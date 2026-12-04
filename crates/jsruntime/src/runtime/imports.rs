@@ -11,21 +11,31 @@ const MAX_REPL_EVALUATIONS: usize = 8;
 const MAX_REPL_CODE_BYTES: usize = 1024 * 1024;
 
 impl JsRuntime {
-    /// Whether this realm has run the script that `specifier` names.
-    pub fn import_loaded(&self, specifier: &str) -> bool {
-        self.loaded_imports.borrow().contains(specifier)
+    /// Whether this realm has loaded any script import.
+    #[inline]
+    pub fn has_loaded_imports(&self) -> bool {
+        self.loaded_imports
+            .get()
+            .is_some_and(|loaded| !loaded.borrow().is_empty())
     }
 
-    /// Run a fetched script as setup code. From then on `import(specifier)`
-    /// resolves, to an empty module.
+    /// Whether this realm has run the script that `specifier` names.
+    pub fn import_loaded(&self, specifier: &str) -> bool {
+        self.loaded_imports
+            .get()
+            .is_some_and(|loaded| loaded.borrow().contains_key(specifier))
+    }
+
+    /// Run a fetched script or ES module.
     ///
-    /// The script is JavaScript as written: a double-quoted string is not
-    /// mini-notation, as in a browser import. While the script runs,
-    /// `strudelMirror.repl.evaluate(code)` is defined. Each `code` runs after
-    /// the script as setup code with mini-notation. A script that carries
-    /// its helpers as text compiles them with this call.
+    /// Classic scripts run as setup code (with `/* mini-off */`) and make
+    /// `import(specifier)` resolve to an empty module. Scripts containing top-
+    /// level ES module syntax (`export` / `import`) are declared and evaluated
+    /// as real QuickJS ES modules so `await import(specifier)` returns their
+    /// named and default exports without running the module twice.
     ///
-    /// Definitions made before a failure stay, as for any setup file.
+    /// While the script runs, `strudelMirror.repl.evaluate(code)` is defined.
+    /// Each `code` runs after the script as setup code with mini-notation.
     ///
     /// With [`ImportScope::Score`] the realm tracks the names the script
     /// sets, and [`Self::show_imports`] picks their meaning for each score.
@@ -38,6 +48,17 @@ impl JsRuntime {
         cancellation: &std::sync::atomic::AtomicBool,
         scope: ImportScope,
     ) -> Result<Vec<ScoreEffects>, QueryError> {
+        self.ensure_surface().map_err(QueryError::Message)?;
+        let es_module = rustel_transpiler::is_es_module(source);
+        if es_module {
+            self.loaded_imports
+                .get_or_init(LoadedImports::default)
+                .borrow_mut()
+                .insert(
+                    specifier.to_owned(),
+                    LoadedImport::EsModule(Arc::from(source)),
+                );
+        }
         let queued = Rc::new(RefCell::new(Vec::<String>::new()));
         let setup = |source: &str| {
             self.evaluate_prelude_with_effects_cancellable(source, options, budget, cancellation)
@@ -45,23 +66,36 @@ impl JsRuntime {
         };
         let effects = with_ctx(self, |ctx| {
             let globals = ctx.globals();
-            let before = match scope {
+            let (before_score, before_shared) = match scope {
                 ImportScope::Score => {
                     // A name the last score registered goes back first. The
                     // script then takes the name from the surface, and the
                     // value of that score does not become the base.
                     restore_registration_surface(&ctx).map_err(script_error)?;
-                    Some(import_surface::snapshot(&ctx).map_err(script_error)?)
+                    (
+                        Some(import_surface::snapshot(&ctx).map_err(script_error)?),
+                        None,
+                    )
                 }
-                ImportScope::Shared => None,
+                ImportScope::Shared => (
+                    None,
+                    Some(import_surface::snapshot_descriptors(&ctx).map_err(script_error)?),
+                ),
             };
             let outer: rquickjs::Value = globals.get("strudelMirror").map_err(script_error)?;
             globals
                 .set("strudelMirror", repl_mirror(&ctx, queued.clone())?)
                 .map_err(script_error)?;
             let run = || {
-                // The comment keeps the script's first line on line 1.
-                let mut effects = vec![setup(&format!("/* mini-off */{source}"))?];
+                let first = if es_module {
+                    let quoted = serde_json::to_string(specifier)
+                        .map_err(|error| QueryError::Message(error.to_string()))?;
+                    setup(&format!("/* mini-off */await import({quoted});"))?
+                } else {
+                    // The comment keeps the script's first line on line 1.
+                    setup(&format!("/* mini-off */{source}"))?
+                };
+                let mut effects = vec![first];
                 let mut evaluations = 0;
                 loop {
                     let code = queued.take();
@@ -81,18 +115,39 @@ impl JsRuntime {
             };
             let effects = run();
             globals.set("strudelMirror", outer).map_err(script_error)?;
-            if let (Ok(_), Some(before)) = (&effects, before) {
-                self.import_surface
-                    .borrow_mut()
-                    .record(&ctx, specifier, &before)
-                    .map_err(script_error)?;
+            if effects.is_ok() {
+                if let Some(before) = before_score {
+                    self.import_surface
+                        .borrow_mut()
+                        .record(&ctx, specifier, &before)
+                        .map_err(script_error)?;
+                }
+                if let Some(before) = before_shared {
+                    let names = import_surface::diff_descriptors(&ctx, &before);
+                    self.import_surface
+                        .borrow_mut()
+                        .record_shared_names(specifier, names);
+                }
             }
             effects
-        })?;
-        self.loaded_imports
-            .borrow_mut()
-            .insert(specifier.to_owned());
-        Ok(effects)
+        });
+        match effects {
+            Ok(effects) => {
+                if !es_module {
+                    self.loaded_imports
+                        .get_or_init(LoadedImports::default)
+                        .borrow_mut()
+                        .insert(specifier.to_owned(), LoadedImport::ClassicScript);
+                }
+                Ok(effects)
+            }
+            Err(error) => {
+                if es_module && let Some(loaded) = self.loaded_imports.get() {
+                    loaded.borrow_mut().remove(specifier);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Give a score the names of its own imports. `specifiers` are the

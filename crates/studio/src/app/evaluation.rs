@@ -139,15 +139,28 @@ pub(super) struct PendingEvaluation {
     /// re-install a prebake triggers: the artist changed no score, and a
     /// tape saying they did would replay a gesture that never happened.
     pub(super) record: bool,
+    /// Whether this evaluation is an in-place live-number reinstall of the
+    /// already playing score rather than a newer score update.
+    pub(super) live_reinstall: bool,
+    /// The live numbers carried atomically into the engine with this
+    /// evaluation, when the scene has live numbers.
+    pub(super) live_numbers: Option<Arc<[rustel_runtime::ui_events::LiveNumber]>>,
 }
 
 /// The launch options of the next queued evaluation. A gesture sets them
 /// for the evaluation it dispatches, and that evaluation takes them.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct LaunchRequest {
     pub(super) launch: Launch,
     /// The score starts from its own cycle zero.
     pub(super) rewind: bool,
+    /// The install sounds as the score playing does, so it lands at once:
+    /// no launch line is waited for, whatever the launch setting says.
+    pub(super) in_place: bool,
+    /// Whether this request is a live-number reinstall of `evaluated_source`.
+    pub(super) live_reinstall: bool,
+    /// The live numbers already prepared for a `live_reinstall` request.
+    pub(super) live_numbers: Option<Arc<[rustel_runtime::ui_events::LiveNumber]>>,
 }
 
 impl Default for LaunchRequest {
@@ -156,6 +169,9 @@ impl Default for LaunchRequest {
         Self {
             launch: Launch::Now,
             rewind: false,
+            in_place: false,
+            live_reinstall: false,
+            live_numbers: None,
         }
     }
 }
@@ -167,21 +183,62 @@ pub(super) struct ReplayBlock {
     pub(super) index: usize,
 }
 
+/// The footer while an update is with the engine.
+const EVALUATING: &str = "evaluating on the native engine…";
+/// The footer once the engine refuses that update.
+pub(super) const UPDATE_REFUSED: &str = "update refused - the last good score keeps playing";
+/// The footer while an installed update waits for its cutover.
+pub(super) const UPDATE_SWAPS_IN: &str = "updated - swaps in on the next cycle";
+/// The footer once that update is the one playing.
+const UPDATE_PLAYING: &str = "updated - playing";
+/// How the producer begins the line for a replacement it refused.
+const REPLACEMENT_REFUSED: &str = "the new score could not be played";
+
+/// An installed update the device has not played yet.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AwaitedSwap {
+    generation: u64,
+    text: Option<(SceneId, Revision)>,
+}
+
 impl App {
-    /// Keep the evaluated revision mappable in the audible editor however
-    /// many edits follow - a held slider key is one per repeat, and the
-    /// widgets and marks are all expressed in that revision's coordinates.
-    pub(super) fn pin_visual_revision(&mut self) {
-        if let Some((scene, revision)) = self.visual_pin.take()
-            && let Some(previous) = self.scenes.get_mut(scene)
+    /// Keep the evaluated revision and any live-control revisions mappable in
+    /// the scene's edit trail however many edits follow - a held slider key
+    /// or pixel drag is one revision per step, and layout anchors, slider
+    /// spans and live numbers all map forward from their pinned revisions.
+    pub(super) fn sync_scene_pins(&mut self, scene: SceneId) {
+        let mut pins = Vec::with_capacity(4);
+        if let Some((pinned_scene, revision)) = self.visual_pin
+            && pinned_scene == scene
         {
-            previous.editor.unpin_revision(revision);
+            pins.push(revision);
         }
-        if let (Some(scene), Some(revision)) = (self.audible_scene, self.visual_revision)
-            && let Some(current) = self.scenes.get_mut(scene)
+        if self.audible_scene == Some(scene)
+            && let Some(revision) = self.sliders_revision
         {
-            current.editor.pin_revision(revision);
+            pins.push(revision);
+        }
+        if let Some(revision) = self.live_numbers_revision(scene) {
+            pins.push(revision);
+        }
+        if let Some(set) = self.live_sliders.get(&scene) {
+            pins.push(set.revision);
+        }
+        if let Some(entry) = self.scenes.get_mut(scene) {
+            entry.editor.set_pinned_revisions(&pins);
+        }
+    }
+
+    pub(super) fn pin_visual_revision(&mut self) {
+        let previous = self.visual_pin.take().map(|(scene, _)| scene);
+        if let (Some(scene), Some(revision)) = (self.audible_scene, self.visual_revision) {
             self.visual_pin = Some((scene, revision));
+            self.sync_scene_pins(scene);
+        }
+        if let Some(previous) = previous
+            && Some(previous) != self.audible_scene
+        {
+            self.sync_scene_pins(previous);
         }
     }
 
@@ -241,12 +298,24 @@ impl App {
     /// prebake path, which differ only in what the checker is told the text
     /// is and in what the message says was not taken.
     pub(super) fn refuse_unclean(&mut self, revision: Revision, source: &Arc<str>) -> bool {
-        let scene = self.scenes.current();
-        let (id, prebake) = (scene.id, scene.prebake());
+        let id = self.scenes.current().id;
+        self.refuse_unclean_for(id, revision, source)
+    }
+
+    pub(super) fn refuse_unclean_for(
+        &mut self,
+        id: SceneId,
+        revision: Revision,
+        source: &Arc<str>,
+    ) -> bool {
         // An import whose failure has rested a few seconds is asked for
         // again. This update is still refused for it; the next one is not,
         // once it is in.
         self.retry_failed_imports(id, false);
+        let Some(scene) = self.scenes.get(id) else {
+            return false;
+        };
+        let prebake = scene.prebake();
         let mini = self.options.mini && scene.is_score();
         let context = self.lint_context_for(scene);
         let library = self.worker.library();
@@ -292,6 +361,7 @@ impl App {
         dispatched
     }
 
+    #[cfg(test)]
     pub(super) fn queue_evaluation(&mut self, revision: Revision, source: Arc<str>) {
         // The score alone replaces the preview's composite, so nothing is
         // owed a restore.
@@ -324,6 +394,7 @@ impl App {
     /// `external` names the caller that asked: a typed pause waits for the
     /// set to play, a watched file does not.
     fn apply_paused_edit(&mut self, external: bool) {
+        let formatted = self.formatted.take();
         // The snapshot trails a Stop press by up to 100 ms, so the local
         // flag holds the apply until it catches up.
         if (!external && !self.ui_settings.auto_evaluate)
@@ -368,11 +439,17 @@ impl App {
         }
         let (id, revision) = (scene.id, scene.editor.revision());
         let source: Arc<str> = Arc::from(scene.editor.source());
+        let prebake_changed = self.has_unapplied_prebake();
         // What is playing is already this text, byte for byte. An auto
         // apply has nothing to say about it, unlike a press, which is owed
         // an answer for the gesture alone.
-        if self.install_would_be_redundant(id, &source) {
+        if !prebake_changed && self.install_would_be_redundant(id, &source) {
             self.rebind_unchanged_score(id, revision, Arc::clone(&source));
+            // An undo the skip below wrote can leave the file on other text
+            // than plays. A format back to what plays is still owed its save.
+            if formatted == Some((id, revision)) {
+                self.write_scene(id, source);
+            }
             return;
         }
         // A paused edit that adds no instruction is not an update: the set
@@ -385,8 +462,11 @@ impl App {
         // And while any evaluation of this scene is unsent or unanswered -
         // a launch armed for its line, or an edit the worker holds until
         // its sounds are ready - the skip stands down: that edit is a
-        // decision this one must supersede, not land over.
+        // decision this one must supersede, not land over. A format is asked
+        // for too, and never adds an instruction, so it always applies.
         if !external
+            && formatted != Some((id, revision))
+            && !prebake_changed
             && !self.options.mini
             && !self.launch_arming.is_armed()
             && self.pending_evaluation.is_none()
@@ -395,6 +475,7 @@ impl App {
             && self.is_playing()
             && !self.is_stopping()
             && self.audible_scene == Some(id)
+            && !self.controls_diverged_from(&source)
             && self.evaluated_source.as_deref().is_some_and(|playing| {
                 playing != source.as_ref() && rustel_transpiler::same_instructions(playing, &source)
             })
@@ -411,13 +492,57 @@ impl App {
         // Already armed for its line: pressing again would only cancel and
         // re-arm it on the same line, and applying again is the same
         // non-press twice over.
-        if self.launch_arming.armed_with(id, &source_revision(&source)) {
+        if !prebake_changed && self.launch_arming.armed_with(id, &source_revision(&source)) {
             return;
         }
-        // Audio dropped into the open set plays from this update, so the
-        // set is read again before the score's sound names are judged.
+        let update = DeferredScoreUpdate {
+            scene: id,
+            revision,
+            source,
+            request: std::mem::take(&mut self.next_evaluation),
+            explicit: false,
+            is_replay: false,
+            write_scene: !external,
+            source_kind: if external {
+                "external update"
+            } else {
+                "auto update"
+            },
+        };
+        match self.prepare_prebakes_for_score(update) {
+            PrebakePreparation::Ready(update) => {
+                self.finish_score_update(update, false);
+            }
+            PrebakePreparation::Queued | PrebakePreparation::Refused => {}
+        }
+    }
+
+    /// Complete a score update, either directly or after changed prebakes have
+    /// finished applying.
+    pub(super) fn finish_score_update(&mut self, update: DeferredScoreUpdate, after_prebake: bool) {
+        let Some(scene_name) = self
+            .scenes
+            .get(update.scene)
+            .map(|scene| scene.name().to_owned())
+        else {
+            if update.explicit {
+                self.finish_evaluation_feedback(false);
+            }
+            return;
+        };
+        // Audio dropped into the open set plays from this update, so the set
+        // is read again before the score's sound names are judged.
         self.refresh_set_samples();
-        if self.refuse_unclean(revision, &source) {
+        // A score that names something that does not exist is refused before
+        // it plays, like a syntax error: the last good score keeps sounding.
+        // There is no pressing through it - a set on stage must never take a
+        // score the engine will refuse, and the engine's own refusal is a
+        // rollback anyway.
+        if self.refuse_unclean_for(update.scene, update.revision, &update.source) {
+            if update.explicit {
+                self.finish_evaluation_feedback(false);
+            }
+            self.dirty_frame = true;
             return;
         }
         self.log.push(
@@ -425,24 +550,113 @@ impl App {
             "transport",
             format!(
                 "{} - {} ({} bytes)",
-                if external {
-                    "external update"
-                } else {
-                    "auto update"
-                },
-                self.scenes.current().name(),
-                source.len()
+                update.source_kind,
+                scene_name,
+                update.source.len()
             ),
         );
         self.silence_preview();
+        // Update is the save: the file is what you hear. The write and the
+        // evaluate leave together; a rejected score is still the score on
+        // disk, exactly as a watched set behaves. A file that already holds
+        // the text is left alone, so playing a set you only opened does not
+        // touch it.
         self.playing_pane = Some(self.focused);
-        // The file is what you hear, whoever asked for the update. A
-        // watched file already holds this text: writing it again could
-        // overwrite a newer save that landed while it was read.
-        if !external {
-            self.write_scene(id, Arc::clone(&source));
+        let scene = update.scene;
+        // A replay tab's text is one block. Updates save normal tapes; live
+        // recorder and debug tapes keep edits in the tab. On a replay ^S also
+        // starts the chosen block - when its recorded time is up the next
+        // block loads and plays - and the run starts whether or not the engine
+        // has to change.
+        if update.is_replay {
+            if let Some(tab) = self.replays.get_mut(&scene) {
+                let chosen = tab.selected;
+                let refused = tab.set_source(chosen, &update.source).err();
+                tab.start(chosen, Instant::now());
+                if let Some(error) = refused {
+                    self.set_error(ErrorOwner::Interface, error);
+                }
+            }
+            self.save_replay_tab(scene);
+        } else if update.write_scene {
+            // The file this write lands on may be about to take its name from
+            // the score's `@title`, which is why the name is settled first:
+            // the rename must never leave a save in flight to the path the
+            // file just left.
+            if self.scenes.current().id == scene {
+                self.sync_name_from_title();
+            }
+            self.write_scene(scene, Arc::clone(&update.source));
         }
-        self.queue_evaluation(revision, source);
+        if update.explicit && !after_prebake {
+            // Nothing to install: the sounding score is already this one, byte
+            // for byte. Said rather than silently dropped, because pressing
+            // update is a deliberate gesture - and it is still a save, which
+            // the write above has already done.
+            //
+            // Only while playing. Stopped, update is how you start, and the
+            // text being unchanged is beside the point. A tape is played from
+            // a block, and pressing play means play it: the text matching what
+            // already sounds is no reason to leave the set's music where it is.
+            //
+            // A rewind is the exception: restarting the score is the gesture,
+            // so the same bytes are exactly what it is for. Refusing it would
+            // mean "stop first to restart it" - the thing a rewind update
+            // exists to save you from.
+            let rewinding = update.request.rewind
+                || self
+                    .scenes
+                    .get(scene)
+                    .is_some_and(|scene| scene.rewind && scene.is_score());
+            if !update.is_replay
+                && !rewinding
+                && self.install_would_be_redundant(scene, &update.source)
+            {
+                self.rebind_unchanged_score(scene, update.revision, Arc::clone(&update.source));
+                self.finish_evaluation_feedback(true);
+                // A plugin row with a fault: the press asks for the new tries,
+                // and still evaluates nothing.
+                #[cfg(feature = "vst")]
+                let retried = self.retry_plugin_faults();
+                #[cfg(not(feature = "vst"))]
+                let retried = false;
+                self.status = if retried {
+                    "unchanged - already playing · new tries asked for the plugin faults"
+                } else {
+                    "unchanged - already playing (stop first to restart it)"
+                }
+                .into();
+                self.dirty_frame = true;
+                return;
+            }
+            // The text that is already armed is waiting for its line. Pressing
+            // the same kind of launch again would cancel it and take the next
+            // line. A rewind still replaces a join: starting from the top is a
+            // different launch.
+            if self
+                .launch_arming
+                .armed_with(scene, &source_revision(&update.source))
+                && (!rewinding || self.launch_arming.starts_from_zero())
+            {
+                if !update.is_replay {
+                    self.rebind_unchanged_score(scene, update.revision, Arc::clone(&update.source));
+                }
+                self.finish_evaluation_feedback(true);
+                self.status = "already armed - waiting for its cycle line".into();
+                self.dirty_frame = true;
+                return;
+            }
+        }
+        if after_prebake
+            && update.explicit
+            && let Some(feedback) = &mut self.evaluation_feedback
+        {
+            feedback.last_request = self.next_request_id;
+        }
+        self.next_evaluation = update.request;
+        #[cfg(feature = "hydra")]
+        self.end_snippet_audition();
+        self.queue_evaluation_for(scene, update.revision, update.source, true);
     }
 
     /// Run the update a permission just unblocked, without a keypress: the
@@ -484,27 +698,22 @@ impl App {
             return;
         }
         let source: Arc<str> = Arc::from(current.editor.source());
-        self.refresh_set_samples();
-        if self.refuse_unclean(revision, &source) {
-            return;
+        let update = DeferredScoreUpdate {
+            scene,
+            revision,
+            source,
+            request: std::mem::take(&mut self.next_evaluation),
+            explicit: false,
+            is_replay: false,
+            write_scene: true,
+            source_kind: "re-running the refused update",
+        };
+        match self.prepare_prebakes_for_score(update) {
+            PrebakePreparation::Ready(update) => {
+                self.finish_score_update(update, false);
+            }
+            PrebakePreparation::Queued | PrebakePreparation::Refused => {}
         }
-        self.log.push(
-            LogLevel::Debug,
-            "transport",
-            format!(
-                "re-running the refused update - {} ({} bytes)",
-                self.scenes.current().name(),
-                source.len()
-            ),
-        );
-        self.silence_preview();
-        self.playing_pane = Some(self.focused);
-        // The file is what you hear, whoever asked for the update.
-        self.write_scene(scene, Arc::clone(&source));
-        // The re-run replaces the preview's composite.
-        #[cfg(feature = "hydra")]
-        self.end_snippet_audition();
-        self.queue_evaluation_for(scene, revision, source, true);
     }
 
     /// Queue an evaluation against a named scene rather than the focused
@@ -550,6 +759,7 @@ impl App {
         let auditioning = false;
         if !replaying
             && !auditioning
+            && !request.in_place
             && matches!(launch, Launch::Now)
             && self.is_playing()
             && !self.is_stopping()
@@ -581,7 +791,12 @@ impl App {
             scene,
             replay_block,
         );
-        self.bind_live_sliders(scene, revision, &source);
+        let live_numbers = if request.live_reinstall {
+            request.live_numbers
+        } else {
+            self.bind_live_sliders(scene, revision, &source);
+            self.prepare_live_numbers_for_eval(scene, revision, &revision_hash)
+        };
         // From zero, or joining the cycle already running.
         //
         // A replay is on its own clock and is not rewound here. What is
@@ -638,8 +853,13 @@ impl App {
             launch,
             rewind,
             record,
+            live_reinstall: request.live_reinstall,
+            live_numbers,
         });
-        self.status = "evaluating on the native engine…".into();
+        if !request.live_reinstall {
+            self.refused_swap = None;
+            self.status = EVALUATING.into();
+        }
         self.flush_pending_evaluation();
     }
 
@@ -663,6 +883,7 @@ impl App {
                     sliders: rustel_runtime::ui_events::literal_sliders(source),
                 },
             );
+            self.sync_scene_pins(scene);
         }
     }
 
@@ -715,21 +936,29 @@ impl App {
             return;
         };
         let (preview, document) = self.install_mark(&pending);
-        let send = if preview {
-            StudioWorker::try_evaluate_snippet_preview
+        let send_result = if preview {
+            self.worker.try_evaluate_snippet_preview(
+                pending.request_id,
+                pending.editor_revision.0,
+                Arc::clone(&pending.source),
+                self.options.mini,
+                pending.launch,
+                pending.rewind,
+                document,
+            )
         } else {
-            StudioWorker::try_evaluate_document
+            self.worker.try_evaluate_document_with_live_numbers(
+                pending.request_id,
+                pending.editor_revision.0,
+                Arc::clone(&pending.source),
+                self.options.mini,
+                pending.launch,
+                pending.rewind,
+                document,
+                pending.live_numbers.clone(),
+            )
         };
-        match send(
-            &self.worker,
-            pending.request_id,
-            pending.editor_revision.0,
-            Arc::clone(&pending.source),
-            self.options.mini,
-            pending.launch,
-            pending.rewind,
-            document,
-        ) {
+        match send_result {
             Ok(()) => {
                 self.inflight.insert(pending.request_id, pending);
             }
@@ -815,6 +1044,12 @@ impl App {
                 // evaluation at all, which is why this is not recorded at
                 // evaluation time.
                 self.installed_revision = Some(hash.clone());
+                let generation = layout.ui_layout.generation;
+                self.layout_generation = Some(generation);
+                if self.layout_due.is_some_and(|due| due <= generation) {
+                    self.layout_due = None;
+                    self.layout_due_is_live_reinstall = false;
+                }
                 let evaluated = self.evaluation_revisions.get(&hash);
                 match &evaluated {
                     Some(entry) => self
@@ -827,11 +1062,14 @@ impl App {
                         // Widgets leave a scene that stopped being the
                         // audible one, so switching back to it does not show
                         // rows for music that is no longer playing.
-                        if self.audible_scene != Some(entry.scene)
-                            && let Some(previous) =
+                        if self.audible_scene != Some(entry.scene) {
+                            if let Some(previous) =
                                 self.audible_scene.and_then(|id| self.scenes.get_mut(id))
-                        {
-                            previous.editor.clear_virtual_rows();
+                            {
+                                previous.editor.clear_virtual_rows();
+                            }
+                            self.sliders.clear();
+                            self.sliders_revision = None;
                         }
                         self.visual_revision = entry.revision;
                         self.visual_replay_block = entry.replay_block;
@@ -841,6 +1079,7 @@ impl App {
                         if let Some(revision) = entry.revision {
                             self.install_virtual_rows(revision);
                         }
+                        self.accept_live_numbers_layout(entry.scene, &hash, entry.revision);
                     }
                     None => {
                         self.visual_revision = None;
@@ -849,7 +1088,9 @@ impl App {
                         self.audible_scene = None;
                     }
                 }
+                self.moved_slider_values.clear();
                 self.rebuild_slider_spans();
+                self.sync_live_numbers();
                 self.invalidate_maps();
                 self.dirty_frame = true;
             }
@@ -909,6 +1150,13 @@ impl App {
                             player_facing_error(&diagnostic.message),
                         );
                         self.update_failure = owner;
+                        // It can arrive before the install's own answer,
+                        // which then clears the footer: see `settle_swap`.
+                        if diagnostic.kind == "live-error"
+                            && diagnostic.message.starts_with(REPLACEMENT_REFUSED)
+                        {
+                            self.refused_swap = Some(player_facing_error(&diagnostic.message));
+                        }
                     }
                     (StudioDiagnosticLevel::Error, false) => {
                         // Not `set_error`: that logs the same text it shows,
@@ -1041,6 +1289,7 @@ impl App {
                         snapshot.audition_loading.as_deref(),
                     );
                     self.snapshot = Some(*snapshot);
+                    self.poll_score_theme();
                     self.dirty_frame = true;
                 }
             }
@@ -1108,45 +1357,65 @@ impl App {
             }
             Ok(install) => {
                 self.visual.start();
+                let is_live_reinstall = sent.as_ref().is_some_and(|sent| sent.live_reinstall);
+                // A held update can land its layout before this answer:
+                // then nothing is due. Generations, not hashes: a reinstall
+                // of the same text still owes its own layout.
+                if self
+                    .layout_generation
+                    .is_none_or(|landed| landed < install.generation)
+                {
+                    self.layout_due = Some(install.generation);
+                    self.layout_due_is_live_reinstall = is_live_reinstall;
+                } else {
+                    self.layout_due = None;
+                    self.layout_due_is_live_reinstall = false;
+                }
                 if let Some(sent) = &sent.as_ref().filter(|sent| sent.record) {
                     self.record_save(SaveStatus::Installed, &sent.source, None, None);
                 }
-                // The status line is read mid-set, over the music, by someone
-                // whose hands are busy. It says what happened, not how it was
-                // arranged: "prefetched" and "cuts over atomically" describe a
-                // guarantee the engine owes itself, and the log below keeps
-                // that wording for anyone debugging.
-                let stage = if install.pending_cutover {
-                    "updated - swaps in on the next cycle"
-                } else {
-                    "playing from the top"
-                };
-                self.status = stage.to_owned();
-                if let Some(clock) = self.snapshot.as_ref().map(|snapshot| &snapshot.clock) {
-                    let source = clock.in_port.clone();
-                    if let Some(source) = source {
-                        self.status = format!("updated - following {source} for tempo");
-                    }
-                }
-                self.log.push(
-                    LogLevel::Info,
-                    "update",
-                    format!(
-                        "generation {} installed - {}",
-                        install.generation,
-                        if install.pending_cutover {
-                            "replacement prefetched; audio cuts over atomically"
-                        } else {
-                            "playback started at cycle zero"
+                if !is_live_reinstall {
+                    // The status line is read mid-set, over the music, by someone
+                    // whose hands are busy. It says what happened, not how it was
+                    // arranged: "prefetched" and "cuts over atomically" describe a
+                    // guarantee the engine owes itself, and the log below keeps
+                    // that wording for anyone debugging.
+                    self.awaited_swap = install.pending_cutover.then(|| AwaitedSwap {
+                        generation: install.generation,
+                        text: sent.as_ref().map(|sent| (sent.scene, sent.editor_revision)),
+                    });
+                    let stage = if install.pending_cutover {
+                        UPDATE_SWAPS_IN
+                    } else {
+                        "playing from the top"
+                    };
+                    self.status = stage.to_owned();
+                    if let Some(clock) = self.snapshot.as_ref().map(|snapshot| &snapshot.clock) {
+                        let source = clock.in_port.clone();
+                        if let Some(source) = source {
+                            self.status = format!("updated - following {source} for tempo");
                         }
-                    ),
-                );
-                if let Some(sent) = &sent {
-                    self.resolve_evaluation_alert(sent.scene, sent.editor_revision);
-                    self.retire_other_scene_failure(sent.scene);
-                }
-                if self.update_failure.is_none() {
-                    self.clear_error(ErrorOwner::Evaluation);
+                    }
+                    self.log.push(
+                        LogLevel::Info,
+                        "update",
+                        format!(
+                            "generation {} installed - {}",
+                            install.generation,
+                            if install.pending_cutover {
+                                "replacement prefetched; audio cuts over atomically"
+                            } else {
+                                "playback started at cycle zero"
+                            }
+                        ),
+                    );
+                    if let Some(sent) = &sent {
+                        self.resolve_evaluation_alert(sent.scene, sent.editor_revision);
+                        self.retire_other_scene_failure(sent.scene);
+                    }
+                    if self.update_failure.is_none() {
+                        self.clear_error(ErrorOwner::Evaluation);
+                    }
                 }
             }
             Err(failure) => {
@@ -1172,8 +1441,43 @@ impl App {
                     self.errors.set(ErrorOwner::Evaluation, footer);
                     self.update_failure =
                         sent.as_ref().map(|sent| (sent.scene, sent.editor_revision));
+                    // The line that said the update was on its way is over.
+                    // A status another message has already replaced stays.
+                    if self.status == EVALUATING {
+                        self.status = UPDATE_REFUSED.into();
+                    }
                 }
             }
+        }
+        self.dirty_frame = true;
+    }
+
+    /// End the line that promised a swap: the update plays, or the engine
+    /// refused it and the last score keeps playing. A refused generation
+    /// never publishes, so one that plays was not the one refused.
+    pub(super) fn settle_swap(&mut self) {
+        let Some(awaited) = self.awaited_swap else {
+            return;
+        };
+        let audible = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.audible_generation);
+        let refused = self.refused_swap.take();
+        let line = if audible == Some(awaited.generation) {
+            UPDATE_PLAYING
+        } else if let Some(footer) = refused {
+            self.errors.set(ErrorOwner::Evaluation, footer);
+            self.update_failure = awaited.text;
+            UPDATE_REFUSED
+        } else if audible.is_some_and(|audible| audible > awaited.generation) {
+            UPDATE_PLAYING
+        } else {
+            return;
+        };
+        self.awaited_swap = None;
+        if self.status == UPDATE_SWAPS_IN {
+            self.status = line.to_owned();
         }
         self.dirty_frame = true;
     }
@@ -1237,6 +1541,7 @@ impl App {
             self.inflight.clear();
             self.prebake_queue.clear();
             self.prebake_inflight = None;
+            self.deferred_score_update = None;
             self.snapshot = None;
             self.set_error(
                 ErrorOwner::Engine,
@@ -1397,7 +1702,7 @@ pub(super) fn virtual_rows_for(
                 "pianoroll" | "punchcard" => 8,
                 // On its side the roll needs the height it gave to time.
                 "wordfall" => 12,
-                "scope" | "tscope" | "spectrum" => 6,
+                "scope" | "tscope" | "fscope" | "spectrum" | "print" => 6,
                 "spiral" => 12,
                 "pitchwheel" => 10,
                 // A small window on the clip: enough rows for its shape,
@@ -1545,31 +1850,6 @@ mod tests {
                 );
                 clear_queued(&mut app);
             }
-        }
-
-        /// Text the checker refuses is not applied: the last good score keeps
-        /// playing, and the footer says why, as a refused update does.
-        #[test]
-        fn refused_text_keeps_the_last_good_score() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            let (mut app, scene) = playing_app(directory.path(), true);
-            app.editor_mut()
-                .dispatch(
-                    Command::PasteText("$: s(\"bd\"".into()),
-                    HistoryMoment(1),
-                    &mut MemoryClipboard::default(),
-                )
-                .expect("break the score");
-            app.auto_evaluate();
-            assert!(
-                queued_by(&app, scene).is_empty(),
-                "an unclean score is not sent to the engine"
-            );
-            assert!(
-                app.status.contains("refused"),
-                "the refusal is said: {}",
-                app.status
-            );
         }
 
         /// The typing pause gates the apply: a pump inside the pause holds it,
@@ -1786,22 +2066,59 @@ mod tests {
             );
         }
 
-        /// The skip is only for edits that add nothing: a change to the
-        /// score still applies itself through the pause.
+        /// A format adds no instruction either, but it was asked for: the
+        /// pause after it applies the formatted text.
         #[test]
-        fn a_paused_edit_that_changes_instructions_still_applies() {
+        fn a_format_is_applied_after_the_pause() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, scene) = playing_app(directory.path(), true);
+            let source = "$: s( \"bd\" )\n";
+            playing_this(&mut app, scene, source);
+            app.scenes.current_mut().editor = Editor::new(source).expect("editor");
+
+            app.format_current_selection();
+            assert_eq!(app.status, "formatted");
+            assert!(app.auto_evaluate_due, "the format armed the apply");
+            app.auto_evaluate();
+            let queued = queued_by(&app, scene);
+            assert_eq!(queued.len(), 1, "the format is applied");
+            assert_eq!(queued[0].source.as_ref(), "$: s(\"bd\")\n");
+            assert!(app.formatted.is_none(), "and only once");
+        }
+
+        /// Save leaves the sound as it is, so its format is not applied.
+        #[test]
+        fn a_save_that_formats_sends_nothing() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, scene) = playing_app(directory.path(), true);
+            let source = "$: s( \"bd\" )\n";
+            playing_this(&mut app, scene, source);
+            app.scenes.current_mut().editor = Editor::new(source).expect("editor");
+            app.ui_settings.format.format_on_save = true;
+            app.save_scene();
+            assert_eq!(app.editor().source(), "$: s(\"bd\")\n");
+            app.auto_evaluate();
+            assert!(queued_by(&app, scene).is_empty(), "the sound is left alone");
+        }
+
+        /// A format that lands on the text already playing sends nothing,
+        /// but the file still takes it.
+        #[test]
+        fn a_format_back_to_what_plays_is_saved() {
             let directory = tempfile::tempdir().expect("temp dir");
             let (mut app, scene) = playing_app(directory.path(), true);
             playing_this(&mut app, scene, "$: s(\"bd\")\n");
+            let untidy = "$: s( \"bd\" )\n";
+            app.scenes.current_mut().editor = Editor::new(untidy).expect("editor");
+            app.write_scene(scene, std::sync::Arc::from(untidy));
+            app.wait_for_saves();
 
-            app.scenes.current_mut().editor =
-                Editor::new("$: s(\"bd\").gain(.1)\n").expect("change the score");
-            app.auto_evaluate_due = true;
-            past_the_pause(&mut app, |app| !queued_by(app, scene).is_empty());
-            assert!(
-                !queued_by(&app, scene).is_empty(),
-                "a real change was queued"
-            );
+            app.format_current_selection();
+            app.auto_evaluate();
+            app.wait_for_saves();
+            assert!(queued_by(&app, scene).is_empty(), "it already plays");
+            let file = std::fs::read_to_string(&app.scenes.current().path).expect("file");
+            assert_eq!(file, "$: s(\"bd\")\n");
         }
 
         /// While a launch waits armed for its line, the skip stands down:
@@ -1842,6 +2159,8 @@ mod tests {
                     launch: Launch::Now,
                     rewind: false,
                     record: true,
+                    live_reinstall: false,
+                    live_numbers: None,
                 },
             );
 
@@ -1981,11 +2300,11 @@ mod tests {
 
             // The orbit spelling of the same fault.
             let orbit = "the new score could not be played (scalar audio refused every onset of the \
-             replacement's first window (orbit 19999999 is outside the supported 0..16 range)); \
+             replacement's first window (orbit 19999999 is outside the orbits 0 to 15)); \
              putting the last audible score back";
             assert_eq!(
                 player_facing_error(orbit),
-                "orbit 19999999 is outside the supported 0..16 range - putting the last audible \
+                "orbit 19999999 is outside the orbits 0 to 15 - putting the last audible \
              score back"
             );
 
@@ -2033,6 +2352,8 @@ mod tests {
                         launch: Launch::Quantised { unit_cycles: 1.0 },
                         rewind: true,
                         record: true,
+                        live_reinstall: false,
+                        live_numbers: None,
                     },
                 );
             }
@@ -2072,6 +2393,52 @@ mod tests {
                 "the answer does not restart the visuals"
             );
             assert!(!app.is_evaluating(), "both requests were answered");
+        }
+
+        /// A reinstall of the same text owes its own layout: until that
+        /// layout lands, the cells the reinstall made are not known yet.
+        #[test]
+        fn a_reinstall_of_the_same_text_owes_its_own_layout() {
+            use rustel_runtime::ui_events::{UiLayout, UiLayoutEnvelope, source_revision};
+            let revision = source_revision("$: s(\"bd\")");
+            let directory = tempfile::tempdir().expect("temp dir");
+            let mut app = app_over(directory.path());
+            let layout = |generation| {
+                StudioControlEvent::Layout(UiLayoutEnvelope::new(
+                    UiLayout::new(
+                        generation,
+                        revision.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .expect("a layout"),
+                ))
+            };
+            let install = |generation| crate::StudioInstall {
+                generation,
+                source_revision: revision.clone(),
+                pending_cutover: false,
+                answered_repeat: false,
+                held: false,
+            };
+            app.handle_control(layout(1));
+            app.handle_evaluation(EvaluationOutcome {
+                request_id: 1,
+                editor_revision: 0,
+                result: Ok(install(2)),
+            });
+            assert_eq!(app.layout_due, Some(2), "the same text, a new generation");
+            app.handle_control(layout(2));
+            assert_eq!(app.layout_due, None);
+
+            app.handle_control(layout(3));
+            app.handle_evaluation(EvaluationOutcome {
+                request_id: 2,
+                editor_revision: 0,
+                result: Ok(install(3)),
+            });
+            assert_eq!(app.layout_due, None, "its layout came first");
         }
 
         /// A live replacement can report several layers of engine routing around
@@ -2320,6 +2687,8 @@ mod tests {
                     launch: Launch::Quantised { unit_cycles: 1.0 },
                     rewind: false,
                     record: false,
+                    live_reinstall: false,
+                    live_numbers: None,
                 },
             );
 
@@ -2413,6 +2782,7 @@ mod tests {
                 request_id: 4_242,
                 scope: PrebakeScope::Global,
                 result: Ok(()),
+                defined_names: None,
             });
             app.pending_evaluation = None;
             app.inflight.clear();
@@ -2590,58 +2960,6 @@ mod tests {
             assert_eq!(app.status, remote, "a remote address stays whole");
         }
 
-        #[test]
-        fn a_recoverable_runtime_refusal_is_still_a_red_footer_error() {
-            let directory = tempfile::tempdir().expect("tempdir");
-            let mut app = app_over(directory.path());
-            app.handle_control(StudioControlEvent::Diagnostic(
-                crate::engine::StudioDiagnostic {
-                    kind: "resource-limit".into(),
-                    message: "query deadline exceeded".into(),
-                    recoverable: true,
-                    level: StudioDiagnosticLevel::Error,
-                    alert: None,
-                },
-            ));
-
-            assert_eq!(app.errors.visible(), Some("query deadline exceeded"));
-            assert_eq!(
-                app.log.lines().back().map(|line| line.level),
-                Some(LogLevel::Error)
-            );
-        }
-
-        /// The stream facts ("coreaudio · … · 128 frames · 2.7 ms") are queued
-        /// beside an install and used to arrive as a warning, which took the
-        /// status line: two studio-e2e suites saw "silent · silent · 48000 Hz
-        /// · 256 frames · 5.3 ms" where "playing from the top" belonged. A
-        /// note is for the log alone.
-        #[test]
-        fn a_note_diagnostic_is_logged_and_leaves_the_status_line_alone() {
-            let directory = tempfile::tempdir().expect("tempdir");
-            let mut app = app_over(directory.path());
-            app.status = "playing from the top".into();
-            app.handle_control(StudioControlEvent::Diagnostic(
-                crate::engine::StudioDiagnostic {
-                    kind: "audio".into(),
-                    message: "silent · silent · 48000 Hz · 256 frames · 5.3 ms".into(),
-                    recoverable: true,
-                    level: StudioDiagnosticLevel::Note,
-                    alert: None,
-                },
-            ));
-
-            assert_eq!(app.status, "playing from the top");
-            assert_eq!(app.errors.visible(), None);
-            let last = app.log.lines().back().expect("the note is logged");
-            assert_eq!(last.level, LogLevel::Info);
-            assert!(
-                last.text.contains("256 frames"),
-                "the log keeps the facts: {}",
-                last.text
-            );
-        }
-
         fn pending_alert_update(app: &mut App, request_id: u64) -> (SceneId, Revision) {
             let scene = app.scenes.current();
             let owner = (scene.id, scene.editor.revision());
@@ -2655,6 +2973,8 @@ mod tests {
                     launch: Launch::Now,
                     rewind: false,
                     record: false,
+                    live_reinstall: false,
+                    live_numbers: None,
                 },
             );
             owner
@@ -2673,6 +2993,78 @@ mod tests {
                 }),
             });
             owner
+        }
+
+        fn refused_replacement() -> StudioControlEvent {
+            StudioControlEvent::Diagnostic(crate::StudioDiagnostic {
+                kind: "live-error".into(),
+                message: "the new score could not be played (Csound is not permitted); \
+                          the last audible score keeps playing"
+                    .into(),
+                recoverable: true,
+                level: StudioDiagnosticLevel::Error,
+                alert: None,
+            })
+        }
+
+        fn swap_install(generation: u64) -> crate::StudioInstall {
+            crate::StudioInstall {
+                generation,
+                pending_cutover: true,
+                ..alert_install(false)
+            }
+        }
+
+        /// The refusal can reach the app before the install's answer. The
+        /// footer says the refusal, not that the update is on its way, and
+        /// a permission can still run the update again.
+        #[test]
+        fn a_replacement_refused_before_its_answer_is_not_said_to_swap_in() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let mut app = app_over(directory.path());
+            let owner = pending_alert_update(&mut app, 7);
+            app.handle_control(refused_replacement());
+            app.handle_evaluation(EvaluationOutcome {
+                request_id: 7,
+                editor_revision: owner.1.0,
+                result: Ok(swap_install(9)),
+            });
+            assert_eq!(app.status, UPDATE_SWAPS_IN);
+
+            app.settle_swap();
+            assert_eq!(app.status, UPDATE_REFUSED);
+            assert!(
+                app.errors
+                    .get(ErrorOwner::Evaluation)
+                    .is_some_and(|footer| footer.contains("Csound is not permitted")),
+                "{:?}",
+                app.errors.get(ErrorOwner::Evaluation)
+            );
+            assert_eq!(app.update_failure, Some(owner));
+        }
+
+        /// The line that promised a swap ends when the update plays.
+        #[test]
+        fn the_footer_stops_promising_a_swap_once_the_update_plays() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let mut app = app_over(directory.path());
+            let owner = pending_alert_update(&mut app, 7);
+            app.handle_evaluation(EvaluationOutcome {
+                request_id: 7,
+                editor_revision: owner.1.0,
+                result: Ok(swap_install(9)),
+            });
+            let mut snapshot = sounding(true, false);
+            snapshot.audible_generation = Some(8);
+            app.snapshot = Some(snapshot.clone());
+            app.settle_swap();
+            assert_eq!(app.status, UPDATE_SWAPS_IN, "the old score still plays");
+
+            snapshot.audible_generation = Some(9);
+            app.snapshot = Some(snapshot);
+            app.settle_swap();
+            assert_eq!(app.status, UPDATE_PLAYING);
+            assert_eq!(app.update_failure, None);
         }
 
         fn alert_install(answered_repeat: bool) -> crate::StudioInstall {

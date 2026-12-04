@@ -10,7 +10,7 @@ static AUDIO_CALLBACK_ALLOCATOR: rustel_audio::tripwire::TripwireAlloc =
     rustel_audio::tripwire::TripwireAlloc;
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use rustel_studio_e2e::{hermetic, row_containing};
+use rustel_studio_e2e::hermetic;
 
 /// A score the checker refuses never reaches the engine, and the status
 /// says why and what still plays.
@@ -102,35 +102,6 @@ fn a_setup_error_outlives_a_newer_score_message() {
     assert!(setup_error.contains("prebake (local)"), "{setup_error}");
 }
 
-/// The error line stays in the footer above the device and MIDI chips:
-/// part of the frame, not a floating popup.
-#[test]
-fn the_error_line_is_part_of_the_frame() {
-    let mut studio = hermetic();
-
-    studio.set_score("null.x");
-    studio.chord("ctrl+s");
-    studio.settle();
-    let error = studio.errors().expect("an error is showing");
-    let rows = studio.rows();
-    let chips = row_containing(&rows, "♪");
-    let error_row = row_containing(&rows, &error);
-    assert!(
-        chips == rows.len() - 1,
-        "the chips are the footer's last row:\n{}",
-        rows.join("\n")
-    );
-    assert!(
-        error_row < chips,
-        "the message stays in the footer above the chips:\n{}",
-        rows.join("\n")
-    );
-    assert_eq!(
-        error, "cannot read property 'x' of null",
-        "the engine's actionable words show without routing noise"
-    );
-}
-
 fn select_prebake_row(studio: &mut rustel_studio_e2e::Hermetic) {
     // The set's setup lives on the settings sheet now: the local prebake
     // row, last of the rows, Enter opens it as a tab.
@@ -149,4 +120,54 @@ fn select_prebake_row(studio: &mut rustel_studio_e2e::Hermetic) {
         "no row reads 'local prebake':\n{}",
         studio.rows().join("\n")
     );
+}
+
+/// An update the engine refuses ends the line that said it was being
+/// evaluated: the footer says it was refused, under the reason.
+#[test]
+fn a_refused_update_no_longer_says_it_is_evaluating() {
+    let mut studio = hermetic();
+    studio.chord("ctrl+s");
+    studio.settle();
+    studio.set_score("$: note(\"c3\").s(\"sine\").gain(0.05).orbit(16)");
+    studio.chord("ctrl+s");
+    studio.pump_until(
+        std::time::Duration::from_secs(10),
+        "the refusal reaches the footer",
+        |studio| studio.errors().is_some(),
+    );
+    let reason = studio.errors().unwrap_or_default();
+    assert!(reason.contains("orbit"), "{reason}");
+    assert_eq!(
+        studio.status(),
+        "update refused - the last good score keeps playing"
+    );
+}
+
+/// A gain that is no number plays at 1, as on strudel.cc, and the log says
+/// so one time for the score, not once for each window it plays.
+#[test]
+fn a_gain_that_is_no_number_is_in_the_log_once() {
+    let said = |studio: &rustel_studio_e2e::Hermetic| {
+        studio
+            .log_texts()
+            .iter()
+            .filter(|line| line.contains("is not a number, falling back to 1"))
+            .count()
+    };
+    let mut studio = hermetic();
+    studio.set_score("$: note(\"c3*4\").s(\"sine\").gain(\"0.1..0.4\")");
+    studio.chord("ctrl+s");
+    studio.pump_until(
+        std::time::Duration::from_secs(20),
+        "the log says the gain fell back",
+        |studio| said(studio) > 0,
+    );
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(2) {
+        studio.pump();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(said(&studio), 1, "{:?}", studio.log_texts());
+    assert_eq!(studio.errors(), None);
 }

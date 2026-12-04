@@ -1,18 +1,29 @@
 use super::{patterns::choose_lookup, *};
-fn distort_pattern(pattern: Pattern, args: Pattern, algorithm: &'static str) -> Pattern {
-    let args = args.fmap(
-        move |value| match rustel_core::materialize_js_value(value) {
-            Value::List(mut values) => {
-                values.push(Value::Str(algorithm.into()));
-                Value::List(values)
-            }
-            value => Value::List(vec![value, Value::F64(1.0), Value::Str(algorithm.into())]),
-        },
-    );
-    control_registry()
-        .get("distort")
-        .expect("distort control")
-        .apply(&pattern, Some(args))
+/// A distortion of `pattern` from the arguments of a script call, as
+/// [`distort_with_algorithm`] builds it.
+fn distort_with<'js>(
+    ctx: &Ctx<'js>,
+    pattern: Pattern,
+    args: &rquickjs::function::Rest<rquickjs::Value<'js>>,
+    algorithm: &'static str,
+    sidecars: &mut Vec<Sidecar<'js>>,
+) -> rquickjs::Result<Pattern> {
+    let first = args
+        .0
+        .first()
+        .cloned()
+        .unwrap_or_else(|| rquickjs::Value::new_undefined(ctx.clone()));
+    let (amount, sidecar) = reify_bridged(ctx, &first)?;
+    sidecars.push(sidecar);
+    let volume = match args.0.get(1).filter(|value| !value.is_undefined()) {
+        Some(volume) => {
+            let (volume, sidecar) = reify_bridged(ctx, volume)?;
+            sidecars.push(sidecar);
+            Some(volume)
+        }
+        None => None,
+    };
+    Ok(distort_with_algorithm(pattern, amount, volume, algorithm))
 }
 
 pub(super) fn distort_method<'js>(
@@ -25,14 +36,8 @@ pub(super) fn distort_method<'js>(
         let wrapper = this.0.borrow();
         (wrapper.pattern.clone(), vec![Sidecar::of(&wrapper)])
     };
-    let value = args
-        .0
-        .first()
-        .cloned()
-        .unwrap_or_else(|| rquickjs::Value::new_undefined(ctx.clone()));
-    let (args, sidecar) = reify_bridged(&ctx, &value)?;
-    sidecars.push(sidecar);
-    derive_wrapper(ctx, distort_pattern(receiver, args, algorithm), &sidecars)
+    let distorted = distort_with(&ctx, receiver, &args, algorithm, &mut sidecars)?;
+    derive_wrapper(ctx, distorted, &sidecars)
 }
 
 pub(super) fn distort_free<'js>(
@@ -40,14 +45,10 @@ pub(super) fn distort_free<'js>(
     args: rquickjs::function::Rest<rquickjs::Value<'js>>,
     algorithm: &'static str,
 ) -> NativeResult<'js> {
-    let value = args
-        .0
-        .first()
-        .cloned()
-        .unwrap_or_else(|| rquickjs::Value::new_undefined(ctx.clone()));
-    let (args, sidecar) = reify_bridged(&ctx, &value)?;
     let receiver = rustel_core::pure(Value::object(std::iter::empty()));
-    derive_wrapper(ctx, distort_pattern(receiver, args, algorithm), &[sidecar])
+    let mut sidecars = Vec::new();
+    let distorted = distort_with(&ctx, receiver, &args, algorithm, &mut sidecars)?;
+    derive_wrapper(ctx, distorted, &sidecars)
 }
 
 pub(super) fn span_signal(kind: &str) -> Pattern {
@@ -64,11 +65,11 @@ pub(super) fn span_signal(kind: &str) -> Pattern {
 
 pub(super) fn append_pattern_value(left: &Value, right: &Value) -> Value {
     let mut values = match rustel_core::materialize_js_value(left) {
-        Value::List(values) => values,
+        Value::List(values) => values.to_vec(),
         value => vec![value],
     };
     values.push(rustel_core::materialize_js_value(right));
-    Value::List(values)
+    Value::list(values)
 }
 
 fn reify_pattern_list<'js>(
@@ -79,7 +80,7 @@ fn reify_pattern_list<'js>(
         let (pattern, sidecar) = reify_bridged(ctx, value)?;
         return Ok((pattern, vec![sidecar]));
     };
-    let mut result = rustel_core::pure(Value::List(Vec::new()));
+    let mut result = rustel_core::pure(Value::list(Vec::new()));
     let mut sidecars = reserve_js_array(ctx, js_array_len(array)?)?;
     for value in array.iter::<rquickjs::Value>() {
         let (pattern, sidecar) = reify_bridged(ctx, &value?)?;
@@ -173,16 +174,16 @@ pub(super) fn fx<'js>(
             let mut combined = match controls
                 .get("FX")
                 .cloned()
-                .unwrap_or(Value::List(Vec::new()))
+                .unwrap_or_else(|| Value::list(Vec::new()))
             {
-                Value::List(values) => values,
+                Value::List(values) => values.to_vec(),
                 value => vec![value],
             };
             match rustel_core::materialize_js_value(effects) {
-                Value::List(values) => combined.extend(values),
+                Value::List(values) => combined.extend_from_slice(&values),
                 value => combined.push(value),
             }
-            controls.insert("FX".into(), Value::List(combined));
+            controls.insert("FX".into(), Value::list(combined));
             Value::Object(controls)
         },
         rustel_core::LookupFlow::LeftControls,

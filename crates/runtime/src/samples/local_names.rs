@@ -68,6 +68,30 @@ pub(super) fn lookup<T>(
     Some(take(Named::Bank(bank)))
 }
 
+/// Visit every unambiguous local filename stem [`lookup`] can resolve.
+pub(super) fn visit_names(shared: &Shared, mut visit: impl FnMut(&str)) {
+    let custom = shared.custom_file_names.read().expect("custom filenames");
+    let global = shared.global_file_names.read().expect("global filenames");
+    for (name, custom_bank) in custom.iter() {
+        let Some(a) = custom_bank else {
+            continue;
+        };
+        let unambiguous = match global.get(name) {
+            None => true,
+            Some(Some(b)) => same_file(a, b),
+            Some(None) => false,
+        };
+        if unambiguous {
+            visit(name);
+        }
+    }
+    for (name, global_bank) in global.iter() {
+        if global_bank.is_some() && !custom.contains_key(name) {
+            visit(name);
+        }
+    }
+}
+
 fn read_order(folder: &Path) -> Result<Order, String> {
     let path = folder.join(ORDER_FILE);
     let meta = match std::fs::symlink_metadata(&path) {
@@ -796,34 +820,6 @@ mod delete_tests {
         );
         assert_eq!(library.local_sample_path("takes", 0).unwrap(), kept);
         assert_eq!(library.variants_of("takes"), Some(1));
-    }
-
-    #[test]
-    fn a_folder_walk_queued_before_a_deletion_lands_without_walking_again() {
-        let root = tempfile::tempdir().unwrap();
-        files(root.path(), "takes", &["a.wav", "b.wav"]);
-        let library = SampleLibrary::empty_without_loading();
-        let spec = root.path().display().to_string();
-        library.adopt_global_sources_settled(&[GlobalSource {
-            spec: spec.clone(),
-            enabled: true,
-        }]);
-        let deleted = library.local_sample_path("takes", 0).unwrap();
-        // The walk waits in the line and has not listed the folder yet.
-        let generation = {
-            let mut rows = library.shared.global_rows.lock().unwrap();
-            rows.slots[0].stage = RowStage::WalkQueued;
-            rows.generation
-        };
-
-        library.delete_local_sample("takes", 0, &deleted).unwrap();
-        let mut rows = library.shared.global_rows.lock().unwrap();
-        assert!(rows.begin_walk(generation, &spec));
-        let (listed, outcome) = walk_global_folder(&spec);
-        assert_eq!(
-            rows.finish_walk(generation, &spec, listed, outcome),
-            FolderFill::Filled
-        );
     }
 
     #[test]

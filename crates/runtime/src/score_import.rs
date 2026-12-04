@@ -4,6 +4,7 @@
 //! before the text that imports it. The realm itself opens no connection.
 //! Nothing loads by default: the host trusts each origin by name.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -18,6 +19,9 @@ const MAX_IMPORT_BYTES: usize = 1024 * 1024;
 /// How long the fetch of one script takes at most. The evaluation waits for
 /// it, so a live update is late by this time on a host that does not answer.
 const IMPORT_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Folder beneath `<config>/cache/` holding offline copies of fetched scripts.
+const IMPORT_CACHE_DIR: &str = "imports";
 
 /// The origins a score imports scripts from. The default trusts none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,6 +39,14 @@ pub(crate) enum ImportRefusal {
         origin: String,
     },
     Invalid(String),
+}
+
+/// An approved script import source: either a remote URL on a trusted origin
+/// or a confined relative path (`./...`) inside `ScoreImportAccess::local_root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovedImport {
+    Remote(Url),
+    Local(String),
 }
 
 impl ScoreImportAccess {
@@ -131,6 +143,60 @@ impl ScoreImportAccess {
         String::from_utf8(bytes).map_err(|_| "local orchestra is not UTF-8 text".into())
     }
 
+    pub(crate) fn approve_import(&self, specifier: &str) -> Result<ApprovedImport, ImportRefusal> {
+        if specifier.starts_with("./") {
+            if self.local_root.is_none() {
+                return Err(ImportRefusal::Invalid(
+                    "relative script import is disabled without a trusted local directory"
+                        .to_owned(),
+                ));
+            }
+            let rel = std::path::Path::new(specifier);
+            if rel.is_absolute()
+                || rel
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err(ImportRefusal::Invalid(
+                    "relative script import must stay inside the trusted directory".to_owned(),
+                ));
+            }
+            return Ok(ApprovedImport::Local(specifier.to_owned()));
+        }
+        self.approve(specifier).map(ApprovedImport::Remote)
+    }
+
+    pub(crate) fn read_local_script(&self, specifier: &str) -> Result<String, String> {
+        use std::io::Read;
+
+        let root = self
+            .local_root
+            .as_ref()
+            .ok_or("local script import access is not enabled")?;
+        let rel = specifier
+            .strip_prefix("./")
+            .ok_or("relative script import must begin with './'")?;
+        let path = std::path::Path::new(rel);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err("local script is outside the trusted directory or cannot be read".into());
+        }
+        let (file, _) = root
+            .open_score_file(&root.path().join(path))
+            .map_err(|_| "local script is outside the trusted directory or cannot be read")?;
+        let mut bytes = Vec::new();
+        file.take(MAX_IMPORT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "cannot read local script")?;
+        if bytes.len() > MAX_IMPORT_BYTES {
+            return Err("local script is larger than 1024 KiB".into());
+        }
+        String::from_utf8(bytes).map_err(|_| "local script is not UTF-8 text".into())
+    }
+
     pub(crate) fn approve(&self, specifier: &str) -> Result<Url, ImportRefusal> {
         let url = sample_fetch::web_address(specifier)
             .map_err(|error| ImportRefusal::Invalid(format!("import URL {error}")))?;
@@ -169,10 +235,103 @@ fn check_transport(url: &Url) -> Result<(), String> {
     }
 }
 
-/// Fetch the text of an approved script. Every redirect stays on the origin
-/// of `url`, and every connection passes the address rules of the sample
-/// client.
+/// Fetch the text of an approved script, caching successful fetches on disk
+/// and falling back to the cached copy when the network fetch fails. Every
+/// redirect stays on the origin of `url`, and every connection passes the
+/// address rules of the sample client.
 pub(crate) fn fetch(url: &Url) -> Result<String, String> {
+    let cache = cache_dir_for(url);
+    fetch_with_cache(url, cache.as_deref())
+}
+
+fn cache_dir_for(url: &Url) -> Option<PathBuf> {
+    // Keep loopback HTTP fetches from unit tests out of the user's real
+    // `~/.rustel` directory unless an explicit `RUSTEL_CONFIG_DIR` is set.
+    let explicit_config =
+        std::env::var_os(crate::config_dir::CONFIG_DIR_VAR).is_some_and(|value| !value.is_empty());
+    if url.scheme() != "https" && !explicit_config {
+        return None;
+    }
+    Some(
+        crate::config_dir::canonical()?
+            .join("cache")
+            .join(IMPORT_CACHE_DIR),
+    )
+}
+
+fn cache_path(dir: &Path, url: &Url) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"rustel-script-import-v1\0");
+    hasher.update(url.as_str().as_bytes());
+    let digest = hasher.finalize();
+    let mut name = String::with_capacity(digest.len() * 2 + 3);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut name, "{byte:02x}");
+    }
+    name.push_str(".js");
+    dir.join(name)
+}
+
+fn read_cached(path: &Path) -> Option<String> {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+
+    if !std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IMPORT_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IMPORT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn write_cached(path: &Path, text: &str) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let _ = crate::atomic_file::replace_file_bytes(path, ".import-", text.as_bytes());
+}
+
+fn fetch_with_cache(url: &Url, cache_dir: Option<&Path>) -> Result<String, String> {
+    match fetch_network(url) {
+        Ok(text) => {
+            if let Some(dir) = cache_dir {
+                write_cached(&cache_path(dir, url), &text);
+            }
+            Ok(text)
+        }
+        Err(error) => {
+            if let Some(cached) = cache_dir.and_then(|dir| read_cached(&cache_path(dir, url))) {
+                return Ok(cached);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn fetch_network(url: &Url) -> Result<String, String> {
     use std::io::Read;
 
     let budget = sample_fetch::FetchBudget::until(
@@ -378,5 +537,50 @@ mod tests {
                 .contains("leaves the trusted origin")
         );
         assert!(get("/big").unwrap_err().contains("larger than"));
+    }
+
+    #[test]
+    fn a_cached_script_serves_when_the_host_stops_answering() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let cache = tempfile::tempdir().expect("cache dir");
+        let body = "globalThis.offlineHelper = () => note('c3')";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    line.clear();
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = (&stream).write_all(response.as_bytes());
+            }
+        });
+        let url = Url::parse(&format!("http://{addr}/scripts.js")).expect("url");
+        assert_eq!(
+            fetch_with_cache(&url, Some(cache.path())).as_deref(),
+            Ok(body)
+        );
+        server.join().expect("server exits after one request");
+
+        // The listener is dropped; a second fetch falls back to the disk copy.
+        assert_eq!(
+            fetch_with_cache(&url, Some(cache.path())).as_deref(),
+            Ok(body)
+        );
+
+        // An uncached URL on the dead port still reports the network failure.
+        let uncached = Url::parse(&format!("http://{addr}/missing.js")).expect("url");
+        assert!(fetch_with_cache(&uncached, Some(cache.path())).is_err());
+
+        // An oversized cached file is ignored instead of trusted blindly.
+        let cached_file = cache_path(cache.path(), &url);
+        std::fs::write(&cached_file, vec![b'x'; MAX_IMPORT_BYTES + 1]).expect("oversized");
+        assert!(fetch_with_cache(&url, Some(cache.path())).is_err());
     }
 }

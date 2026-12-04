@@ -136,12 +136,13 @@ impl Studio {
         })?;
         let theme = Theme::resolve(options.theme.as_deref())
             .map_err(|error| RuntimeError::Message(error.to_string()))?;
-        let studio_options = StudioOptions {
+        let mut studio_options = StudioOptions {
             path: Some(directory.clone()),
             mini: false,
-            // As `run_once` does: the session reads the terminal pointer.
+            // As `run_once` does: the session reads the terminal pointer and held keys.
             session: rustel_runtime::SessionConfig::default()
-                .with_pointer(rustel_core::host_value::Pointer::default()),
+                .with_pointer(rustel_core::host_value::Pointer::default())
+                .with_held_keys(rustel_core::host_value::HeldKeys::default()),
             theme: options.theme,
             output: Some("silent".to_owned()),
             output_buffer_frames: None,
@@ -170,6 +171,11 @@ impl Studio {
             // the environment pins - never in the runner's real home.
             memory_clipboard: true,
         };
+        studio_options
+            .session
+            .score_websocket_access
+            .enable_refused_tracking();
+        let prefs = crate::prefs::StudioPrefs::load();
         let worker = StudioWorker::spawn(
             StudioConfig {
                 output: studio_options.output.clone(),
@@ -189,8 +195,9 @@ impl Studio {
                 // gives it.
                 session: studio_options.session.clone(),
                 // As `run_once` does: the permissions page of the last studio.
-                import_origins: crate::prefs::StudioPrefs::load().import_origins,
-                sample_grants: crate::prefs::StudioPrefs::load().sample_grants(),
+                import_origins: prefs.import_origins.clone(),
+                sample_grants: prefs.sample_grants(),
+                websocket_addresses: prefs.websocket_addresses,
                 ..Default::default()
             },
             #[cfg(feature = "hydra")]
@@ -405,6 +412,7 @@ impl Studio {
             let app = &self.app;
             let quiet = app.prebake_inflight.is_none()
                 && app.prebake_queue.is_empty()
+                && app.deferred_score_update.is_none()
                 && app.pending_evaluation.is_none()
                 && app.inflight.is_empty()
                 && !app.lint_pending
@@ -524,6 +532,11 @@ impl Studio {
     pub fn score_pointer(&self) -> Option<(f64, f64)> {
         let pointer = self.app.options.session.pointer.as_ref()?;
         Some((pointer.x.get(), pointer.y.get()))
+    }
+
+    /// Live held-key handle shared with the session for `keyDown` / `whenKey`.
+    pub fn score_held_keys(&self) -> Option<rustel_core::host_value::HeldKeys> {
+        self.app.options.session.held_keys.clone()
     }
 
     /// Clear the status bar so a test can wait for the next notice.

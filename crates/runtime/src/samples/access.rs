@@ -25,6 +25,48 @@ impl ScoreSampleAccess {
         }
     }
 
+    /// Approve `file`, an entry of a map read from `folder` beneath the
+    /// local root, as the file URL it is read from. A leading `/` means the
+    /// root, as it does on a sample server. Names are taken as written, not
+    /// as URLs, so `C#3.wav` is a file name. The read stays confined to the
+    /// root.
+    pub(super) fn approve_local(
+        &self,
+        folder: &str,
+        file: &str,
+    ) -> Result<(Arc<str>, ScoreFetchAccess), String> {
+        let root = self.local_root.as_ref().ok_or_else(|| {
+            self.note_local_refused();
+            "samples('local:') requires a host-selected local sample root (--allow-local-samples, or the Studio Permissions page)".to_owned()
+        })?;
+        let refused =
+            || format!("local sample {file:?} must be a file inside the permitted folder");
+        let (folder, file) = match file.strip_prefix('/') {
+            Some(from_root) => ("", from_root),
+            None => (folder, file),
+        };
+        // `//host/kick.wav`, and `\\kick.wav` on Windows, name no file here.
+        if file.starts_with(LOCAL_PATH_SEPARATORS) {
+            return Err(refused());
+        }
+        let mut named = local_path_parts(file).peekable();
+        // `""` and `"."` name the map's own folder, not a sample.
+        if named.peek().is_none() {
+            return Err(refused());
+        }
+        let relative: PathBuf = local_path_parts(folder).chain(named).collect();
+        if !crate::sample_server::relative_sample_path_allowed(&relative) {
+            return Err(refused());
+        }
+        let url = Url::from_file_path(root.path().join(relative)).map_err(|()| refused())?;
+        Ok((
+            Arc::from(url.as_str()),
+            ScoreFetchAccess::Local {
+                root: Arc::clone(root),
+            },
+        ))
+    }
+
     /// The sources this policy allows, in the order they were given.
     pub fn sources(&self) -> &[SourceRule] {
         &self.sources
@@ -98,7 +140,10 @@ impl ScoreSampleAccess {
     /// A remote grant takes this policy's sources, which judge its redirects.
     pub(super) fn regrant(&self, url: &str, grant: &ScoreFetchAccess) -> ScoreFetchAccess {
         match grant {
-            ScoreFetchAccess::Remote { .. } if matches!(self.source_for(url), Ok(Some(_))) => {
+            // A source allowed again gives back the files it was taken from.
+            ScoreFetchAccess::Remote { .. } | ScoreFetchAccess::Withdrawn
+                if matches!(self.source_for(url), Ok(Some(_))) =>
+            {
                 ScoreFetchAccess::Remote {
                     sources: Arc::clone(&self.sources),
                 }
@@ -108,6 +153,10 @@ impl ScoreSampleAccess {
             }
             _ => ScoreFetchAccess::Withdrawn,
         }
+    }
+
+    pub(super) fn local_root_arc(&self) -> Option<Arc<crate::sample_server::ServedRoot>> {
+        self.local_root.clone()
     }
 
     /// Apply the same sources to a score's Hydra image or video, and give
@@ -188,9 +237,22 @@ pub(crate) fn read_local_media(
     let relative = Path::new(path);
     let relative = relative.strip_prefix(".").unwrap_or(relative);
     if !crate::sample_server::relative_sample_path_allowed(relative) {
-        return Err(format!(
-            "{label} {path:?} must be a relative path inside the folder, without `..`"
-        ));
+        // A hidden name is its own refusal, in a path that is otherwise
+        // plain names: a `..` or a root is refused for being one.
+        let plain = relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        let hidden = plain
+            && relative.components().any(|part| {
+                matches!(part, std::path::Component::Normal(name) if name.to_string_lossy().starts_with('.'))
+            });
+        return Err(if hidden {
+            format!(
+                "{label} {path:?} names a hidden entry, one that starts with `.`, which a score cannot read"
+            )
+        } else {
+            format!("{label} {path:?} must be a relative path inside the folder, without `..`")
+        });
     }
     let (file, length) = root
         .open_score_file(&root.path().join(relative))
@@ -468,7 +530,7 @@ impl Shorthand {
     ///
     /// Prefixes without a trailing separator need a boundary check so
     /// `shabda/speechify` is not mistaken for `shabda/speech`.
-    fn read<'a>(&self, source: &'a str) -> Option<&'a str> {
+    pub(super) fn read<'a>(&self, source: &'a str) -> Option<&'a str> {
         let rest = source.strip_prefix(self.prefix)?;
         if self.prefix.ends_with(':') || rest.is_empty() {
             return Some(rest);
@@ -482,7 +544,7 @@ impl Shorthand {
 /// shorthand asks for - the manifest name when a map is being fetched, and
 /// nothing when the answer is a base for other paths to hang off.
 pub(super) fn read_source(source: &str, subpath: &str) -> SampleSource {
-    let mut source = source.to_owned();
+    let mut source = repo_page_source(source).unwrap_or_else(|| source.to_owned());
     // A spelling can expand into another spelling - `bubo:` expands into
     // `github:` - so this walks. Bounded by the table's own length: a row
     // added in a cycle must not hang the score that named it.
@@ -539,6 +601,50 @@ fn speech_path(rest: &str, pattern: &str, language: &str, gender: &str) -> Strin
         .replace("{gender}", gender)
 }
 
+/// A repository page in [`REPO_PAGES`] as the shorthand that reads it.
+///
+/// The repository itself, a folder in it (`tree/<branch>/<dir>`) and a file
+/// in it (`blob/` or `raw/`) map to `<shorthand>user/repo[/branch[/path]]`.
+/// Anything else, such as an issue page or a URL with a login or a port,
+/// is `None` and is fetched as written.
+pub(super) fn repo_page_source(source: &str) -> Option<String> {
+    let url = Url::parse(source.trim_ascii()).ok()?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let page = REPO_PAGES.iter().find(|page| page.host == host)?;
+    let mut segments = url.path_segments()?.filter(|segment| !segment.is_empty());
+    let user = segments.next()?;
+    let repo = segments.next()?;
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    let mut path = vec![user, repo];
+    match segments.next() {
+        None => {}
+        Some(kind @ ("tree" | "blob" | "raw")) => {
+            let start = path.len();
+            path.extend(segments);
+            // The branch is what these pages name first, and a file page
+            // reads only when the file is a map.
+            let names_a_map = path
+                .last()
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".json"));
+            if path.len() == start || (kind != "tree" && !names_a_map) {
+                return None;
+            }
+        }
+        Some(_) => return None,
+    }
+    Some(format!("{}{}", page.shorthand, path.join("/")))
+}
+
+/// `user[/repo[/branch[/path]]]` under raw.githubusercontent. A path that
+/// names a `.json` file is the map itself, so `subpath` is not added to it.
 fn github_path(path: &str, subpath: &str) -> String {
     let path = path.strip_suffix('/').unwrap_or(path);
     let mut components = path.split('/');
@@ -546,7 +652,12 @@ fn github_path(path: &str, subpath: &str) -> String {
     let repo = components.next().unwrap_or("samples");
     let branch = components.next().unwrap_or("main");
     let mut other: Vec<&str> = components.collect();
-    other.push(subpath);
+    let names_a_map = other
+        .last()
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".json"));
+    if !names_a_map {
+        other.push(subpath);
+    }
     format!(
         "https://raw.githubusercontent.com/{user}/{repo}/{branch}/{}",
         other.join("/")
@@ -662,8 +773,38 @@ fn repair_vcsl_relative<'a>(base: &str, entry: &'a str) -> std::borrow::Cow<'a, 
     }
 }
 
+/// The separators a `local:` path is split on. Windows also takes `\\`.
+pub(super) const LOCAL_PATH_SEPARATORS: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+
+/// The named parts of a `local:` path, without empty and `.` parts, so
+/// `kits//808/./q.json/` is `kits`, `808`, `q.json`.
+pub(super) fn local_path_parts(path: &str) -> impl Iterator<Item = &str> {
+    path.split(LOCAL_PATH_SEPARATORS)
+        .filter(|part| !part.is_empty() && *part != ".")
+}
+
+/// Whether a map entry is a whole web address. Schemes ignore case.
+fn is_web_address(entry: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        entry
+            .get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    })
+}
+
+/// What the relative entries of a map hang off.
+#[derive(Clone, Copy)]
+pub(super) enum EntryBase<'a> {
+    /// An address prefix such as `https://example.com/kits/`.
+    Web(&'a str),
+    /// A folder beneath the local root, for a map read from that root.
+    /// Only a map read with `local:` gets one, so a fetched map never
+    /// reaches local files.
+    Local(&'a str),
+}
+
 fn approve_score_url(
-    base: &str,
+    base: EntryBase<'_>,
     file: &str,
     access: &ScoreSampleAccess,
     sources: &mut Vec<(Arc<str>, ScoreFetchAccess)>,
@@ -676,14 +817,18 @@ fn approve_score_url(
     sources
         .try_reserve(1)
         .map_err(|_| "not enough host memory for sample sources".to_owned())?;
-    let (url, source_access) = access.approve_remote(&join_url(base, file))?;
+    let (url, source_access) = match base {
+        EntryBase::Local(folder) if !is_web_address(file) => access.approve_local(folder, file)?,
+        EntryBase::Local(_) => access.approve_remote(file)?,
+        EntryBase::Web(base) => access.approve_remote(&join_url(base, file))?,
+    };
     sources.push((url.clone(), source_access));
     Ok(url)
 }
 
 pub(super) fn parse_score_bank(
     entry: &serde_json::Value,
-    base: &str,
+    base: EntryBase<'_>,
     access: &ScoreSampleAccess,
     sources: &mut Vec<(Arc<str>, ScoreFetchAccess)>,
 ) -> Result<Option<Bank>, String> {
@@ -853,8 +998,7 @@ mod tests {
     #[cfg(test)]
     mod base_url_tests {
         use super::{
-            GITHUB_SAMPLE_MANIFEST, SHORTHANDS, SampleSource, base_url, expand_base, github_path,
-            read_source,
+            GITHUB_SAMPLE_MANIFEST, SHORTHANDS, SampleSource, base_url, expand_base, read_source,
         };
 
         /// Every shorthand goes through the one table, and a spelling that
@@ -929,13 +1073,60 @@ mod tests {
             assert_eq!(SHORTHANDS.len(), 5, "a new shorthand is a row, and a test");
         }
 
+        /// A repository page reads as the `github:` shorthand, so both
+        /// spellings fetch the same map.
         #[test]
-        fn github_shorthand_keeps_the_standard_manifest_name() {
-            assert_eq!(GITHUB_SAMPLE_MANIFEST, "strudel.json");
+        fn a_repository_page_reads_as_its_shorthand() {
+            let url = |source: &str| match read_source(source, GITHUB_SAMPLE_MANIFEST) {
+                SampleSource::Url(url) => url,
+                SampleSource::LocalFolder(rest) => panic!("{source} read as the folder {rest:?}"),
+            };
+            let repo = url("github:terefang/strudel-tunes");
             assert_eq!(
-                github_path("user/repo", GITHUB_SAMPLE_MANIFEST),
-                "https://raw.githubusercontent.com/user/repo/main/strudel.json"
+                repo,
+                "https://raw.githubusercontent.com/terefang/strudel-tunes/main/strudel.json"
             );
+            for page in [
+                "https://github.com/terefang/strudel-tunes",
+                "https://github.com/terefang/strudel-tunes/",
+                "https://www.github.com/terefang/strudel-tunes.git",
+                "http://github.com/terefang/strudel-tunes?tab=readme#top",
+                " https://github.com/terefang/strudel-tunes\n",
+            ] {
+                assert_eq!(url(page), repo, "{page}");
+            }
+            assert_eq!(
+                url("https://github.com/me/kit/tree/dev/drums"),
+                "https://raw.githubusercontent.com/me/kit/dev/drums/strudel.json"
+            );
+            assert_eq!(
+                url("https://github.com/me/kit/blob/dev/maps/mine.json"),
+                "https://raw.githubusercontent.com/me/kit/dev/maps/mine.json"
+            );
+            assert_eq!(
+                url("github:me/kit/dev/maps/mine.json"),
+                "https://raw.githubusercontent.com/me/kit/dev/maps/mine.json",
+                "a shorthand naming a map is that map"
+            );
+            // A base is the folder, from either spelling.
+            assert_eq!(
+                expand_base("https://github.com/me/kit"),
+                expand_base("github:me/kit")
+            );
+            // Pages that are not a repository, and URLs with a login or a
+            // port, are fetched as written.
+            for other in [
+                "https://github.com/me",
+                "https://github.com/me/kit/issues/1",
+                "https://github.com/me/kit/tree",
+                "https://github.com/me/kit/blob/main/README.md",
+                "https://user@github.com/me/kit",
+                "https://github.com:8443/me/kit",
+                "https://example.com/me/kit",
+                "ftp://github.com/me/kit",
+            ] {
+                assert_eq!(url(other), other.trim_ascii(), "{other}");
+            }
         }
 
         #[test]
@@ -944,21 +1135,24 @@ mod tests {
             assert_eq!(base_url("http://localhost:5432"), "http://localhost:5432/");
             assert_eq!(base_url("http://127.0.0.1:5432"), "http://127.0.0.1:5432/");
         }
+    }
 
-        #[test]
-        fn a_map_url_resolves_against_its_own_folder() {
-            assert_eq!(
-                base_url("https://example.com/kit/strudel.json"),
-                "https://example.com/kit/"
-            );
-            assert_eq!(
-                base_url("https://example.com/strudel.json"),
-                "https://example.com/"
-            );
-            assert_eq!(
-                base_url("https://example.com/kit/"),
-                "https://example.com/kit/"
-            );
+    /// A hidden Hydra file is refused for being hidden, and a path that
+    /// climbs out is refused for its `..`.
+    #[cfg(feature = "hydra")]
+    #[test]
+    fn a_hidden_media_file_is_refused_for_being_hidden() {
+        let folder = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(folder.path().join("media")).expect("media folder");
+        std::fs::write(folder.path().join("media/.hid.png"), b"png").expect("hidden file");
+        let root = crate::sample_server::ServedRoot::open(folder.path()).expect("root");
+        let image = sample_fetch::HydraMedia::Image;
+        let hidden = read_local_media(&root, "media/.hid.png", image).unwrap_err();
+        assert!(hidden.contains("names a hidden entry"), "{hidden}");
+        assert!(!hidden.contains("`..`"), "{hidden}");
+        for climbing in ["../x.png", "../.hid.png", "/.hid.png"] {
+            let refused = read_local_media(&root, climbing, image).unwrap_err();
+            assert!(refused.contains("without `..`"), "{climbing}: {refused}");
         }
     }
 }

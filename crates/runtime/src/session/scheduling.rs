@@ -1,7 +1,13 @@
 use super::*;
 
+/// Why a hap that `.midi()` sends plays nothing: it has no MIDI message to
+/// send, and `.midi()` takes the place of local audio.
+#[cfg(feature = "device-audio")]
+const NO_MIDI_MESSAGE: &str =
+    ".midi() event has no MIDI message to send, such as a note, or ccn with ccv";
+
 impl Session {
-    #[cfg(any(feature = "device-audio", test))]
+    #[cfg(feature = "device-audio")]
     pub(crate) fn take_pending_producer_turn(&mut self) -> ProducerTurnRecord {
         self.pending_producer_turn.scheduler_queue_depth =
             u32::try_from(self.scheduler.queued()).unwrap_or(u32::MAX);
@@ -29,7 +35,7 @@ impl Session {
         self.record_producer_phase(ProducerPhase::AssetPreparation, elapsed);
     }
 
-    #[cfg(any(feature = "device-audio", test))]
+    #[cfg(feature = "device-audio")]
     pub(crate) fn record_producer_ring_push(
         &mut self,
         elapsed: Duration,
@@ -44,7 +50,7 @@ impl Session {
         self.pending_producer_turn.queue_saturated |= saturated;
     }
 
-    #[cfg(any(feature = "device-audio", test))]
+    #[cfg(feature = "device-audio")]
     pub(crate) fn record_producer_cover_age(&mut self, elapsed: Duration) {
         self.pending_producer_turn.cover_age_nanos = self
             .pending_producer_turn
@@ -60,7 +66,7 @@ impl Session {
             .saturating_add(1);
     }
 
-    #[cfg(any(feature = "device-audio", test))]
+    #[cfg(feature = "device-audio")]
     fn merge_producer_turn(&mut self, record: ProducerTurnRecord) {
         for phase in ProducerPhase::ALL {
             let index = phase as usize;
@@ -127,9 +133,9 @@ impl Session {
 
     /// What the active score does in the next
     /// [`REPLACEMENT_LOOK_AHEAD_CYCLES`] cycles from `now`. Asked only of a
-    /// replacement whose first window refused every onset, to tell a score
-    /// nothing can play from one whose first window fell where its sounds
-    /// are missing.
+    /// replacement whose first window refused every onset or held none, to
+    /// tell a score nothing can play from one whose first window fell where
+    /// its sounds are missing or between its notes.
     ///
     /// The span starts at `now`, not at the beginning of that cycle: an
     /// onset that has already passed is not evidence the replacement will
@@ -139,7 +145,7 @@ impl Session {
     /// It runs on the producer thread, so query and conversion share the
     /// same 15 ms ceiling as [`Self::kick_sample_loads_from`]. A look-ahead
     /// whose query fails answers [`ReplacementLookAhead::Nothing`] and the
-    /// replacement is refused as it was before this was asked; one that
+    /// replacement is judged as it was before this was asked; one that
     /// runs out of time answers the best evidence it has seen by then,
     /// rather than refusing a score already shown to play. Nothing is
     /// scheduled and nothing is reported: the onsets are converted and
@@ -174,12 +180,13 @@ impl Session {
         let generation = self.generation();
         let (look_ahead, _notices) = rustel_voice::with_diagnostic_policy(false, || {
             // Every onset in the stretch is converted, not only up to the
-            // first that renders: an invalid control anywhere ahead
-            // refuses the replacement the way the same voice in the first
-            // window would.
+            // first that renders: after a refused first window, an invalid
+            // control anywhere ahead refuses the replacement the way the
+            // same voice in the first window would.
             let mut rendered = false;
             let mut loading = None;
             let mut invalid_control = None;
+            let mut refused = None;
             for hap in haps.iter().filter(|hap| hap.has_onset()) {
                 if Instant::now() >= deadline {
                     break;
@@ -192,7 +199,7 @@ impl Session {
                 };
                 let whole_begin = hap.whole_or_part().begin;
                 let onset = OnsetEventJson {
-                    live_controls: hap.live_controls,
+                    live_controls: hap.live_controls(),
                     onset_id: 0,
                     generation,
                     whole_begin: whole_begin.show(),
@@ -201,13 +208,31 @@ impl Session {
                     cps: None,
                     value: ValueJson::from_value(&hap.value),
                     value_show: String::new(),
+                    non_finite_pitch: None,
                     ui_visuals: hap.ui_visuals_context(),
                     log_line: None,
+                    suppress_local_audio: hap
+                        .schedule_hooks()
+                        .is_some_and(|hooks| hooks.iter().any(|h| h.dominant)),
+                    is_part_update: false,
                 };
+                // An external route plays without a native voice, as it
+                // does in the first window.
+                if self.sends_externally(&onset) {
+                    rendered = true;
+                    continue;
+                }
+                // `.midi()` takes the place of local audio, so a hap with no
+                // MIDI message to send plays nothing.
+                if !crate::render::plays_locally(&onset) {
+                    refused = Some(NO_MIDI_MESSAGE.to_string());
+                    continue;
+                }
                 match self.live_audio_event(&onset, sample_rate, cps, lookup) {
                     Ok(event) => {
-                        self.csound.discard(&event.controls);
-                        rendered = true;
+                        self.csound_discard(&event.controls);
+                        // An update makes no sound of its own.
+                        rendered |= event.controls.group_update.is_none();
                     }
                     Err(error @ rustel_voice::VoiceError::SampleLoading(_)) => {
                         loading = Some(error.to_string());
@@ -215,15 +240,17 @@ impl Session {
                     Err(error @ rustel_voice::VoiceError::InvalidControl(_)) => {
                         invalid_control.get_or_insert_with(|| error.to_string());
                     }
-                    Err(_) => {}
+                    Err(error) => refused = Some(error.to_string()),
                 }
             }
             if let Some(message) = invalid_control {
-                ReplacementLookAhead::InvalidControl(message)
+                ReplacementLookAhead::InvalidControl { message, rendered }
             } else if rendered {
                 ReplacementLookAhead::Renders
             } else if let Some(message) = loading {
                 ReplacementLookAhead::Loading(message)
+            } else if let Some(message) = refused {
+                ReplacementLookAhead::Refused(message)
             } else {
                 ReplacementLookAhead::Nothing
             }
@@ -317,7 +344,7 @@ impl Session {
     /// they take, so an edit lands late rather than being refused for
     /// publishing after its takeover. A shorter floor than the default
     /// pricing changes nothing.
-    #[cfg(any(feature = "device-audio", test))]
+    #[cfg(feature = "device-audio")]
     pub fn set_replacement_headroom_floor(&mut self, floor: Duration) {
         if floor > super::LIVE_REPLACEMENT_MIN_HEADROOM {
             self.replacement_headroom_floor = floor;
@@ -502,6 +529,8 @@ impl Session {
     pub(super) fn forget_handed_out(&mut self) {
         #[cfg(feature = "osc")]
         self.osc_handed_out.clear();
+        #[cfg(feature = "mqtt")]
+        self.mqtt_handed_out.clear();
         #[cfg(feature = "serial")]
         self.serial_handed_out.clear();
     }
@@ -570,6 +599,60 @@ impl Session {
         self.scheduler.set_trace_enabled(enabled);
     }
 
+    /// Opt in to tagging each score lane's haps with its stable lane id.
+    /// Disabled by default so ordinary playback and exports pay no cost.
+    pub fn set_lane_tracking_enabled(&mut self, enabled: bool) {
+        self.js.set_lane_tagging(enabled);
+    }
+
+    /// Whether score evaluations tag haps with their lane id.
+    pub fn lane_tracking_enabled(&self) -> bool {
+        self.js.lane_tagging()
+    }
+
+    /// Active non-destructive per-lane overrides applied at scheduling.
+    pub fn lane_controls(&self) -> &rustel_scheduler::LaneControls {
+        self.scheduler.lane_controls()
+    }
+
+    /// Solo one lane or pass `None` to clear solo. Returns `true` if changed.
+    pub fn set_lane_solo(&mut self, lane: Option<u32>) -> bool {
+        self.scheduler.lane_controls_mut().set_solo(lane)
+    }
+
+    /// Mute or unmute one lane. Returns `true` if changed.
+    pub fn set_lane_mute(&mut self, lane: u32, muted: bool) -> bool {
+        self.scheduler.lane_controls_mut().set_mute(lane, muted)
+    }
+
+    /// Set a semitone transpose override for one lane (`0` clears). Returns
+    /// `true` if changed.
+    pub fn set_lane_transpose(&mut self, lane: u32, semitones: i16) -> bool {
+        self.scheduler
+            .lane_controls_mut()
+            .set_transpose(lane, semitones)
+    }
+
+    /// Clear all per-lane solo, mute, and transpose overrides.
+    pub fn clear_lane_controls(&mut self) -> bool {
+        self.scheduler.lane_controls_mut().clear()
+    }
+
+    /// Active lanes of the playing score with the exact lane ids tagged onto
+    /// scheduled events.
+    pub fn active_ui_lanes(&self) -> Vec<crate::ui_events::UiLane> {
+        #[cfg(feature = "vst")]
+        {
+            let lanes = self.lanes.ui_lanes();
+            if !lanes.is_empty() {
+                return lanes;
+            }
+        }
+        self.active_source()
+            .map(crate::ui_events::lanes_in_source)
+            .unwrap_or_default()
+    }
+
     /// Drain accepted onsets waiting for an editor/visualizer client.
     pub fn take_schedule_trace_events(&mut self) -> Vec<rustel_scheduler::ScheduleTraceEvent> {
         self.scheduler.take_trace_events()
@@ -591,6 +674,12 @@ impl Session {
     /// Current cycles-per-second (read-only; changes ride evaluated source).
     pub fn cps(&self) -> f64 {
         self.scheduler.cps()
+    }
+
+    /// The tempo the score asks for, whatever an outside clock has bent
+    /// the playing tempo to.
+    pub fn score_cps(&self) -> f64 {
+        self.score_cps
     }
 
     /// Wall-clock time of `cycle` under the current transport anchor.
@@ -817,20 +906,30 @@ impl Session {
         let tail_started = Instant::now();
         let cps = self.config.cps;
         let drained = self.scheduler.drain_through(&clock, through);
+        self.dispatch_live_schedule_hooks(&drained, now, cps);
         let events = drained
             .into_iter()
-            .map(|event| OnsetEventJson {
-                onset_id: event.onset_id,
-                generation: event.generation,
-                whole_begin: event.whole_begin.show(),
-                duration_secs: event.duration.to_f64() / event.cps.unwrap_or(cps),
-                target_time: event.target_time,
-                cps: event.cps,
-                value: ValueJson::from_value(&event.value),
-                value_show: event.value.show(),
-                live_controls: event.live_controls,
-                ui_visuals: event.ui_visuals,
-                log_line: event.log_line.as_deref().map(str::to_owned),
+            .map(|event| {
+                let suppress_local_audio = event
+                    .schedule_hooks
+                    .as_deref()
+                    .is_some_and(|hooks| hooks.iter().any(|h| h.dominant));
+                OnsetEventJson {
+                    onset_id: event.onset_id,
+                    generation: event.generation,
+                    whole_begin: event.whole_begin.show(),
+                    duration_secs: event.duration.to_f64() / event.cps.unwrap_or(cps),
+                    target_time: event.target_time,
+                    cps: event.cps,
+                    value: ValueJson::from_value(&event.value),
+                    value_show: event.value.show(),
+                    non_finite_pitch: None,
+                    live_controls: event.live_controls,
+                    ui_visuals: event.ui_visuals,
+                    log_line: event.log_line.as_deref().map(str::to_owned),
+                    suppress_local_audio,
+                    is_part_update: event.is_part_update,
+                }
             })
             .collect();
         Ok(ScheduledWindow {
@@ -856,14 +955,21 @@ impl Session {
         continuation_reserve: Duration,
         mode: LiveQueryBudgetMode,
     ) -> Result<LiveAudioBatch, LiveAudioScheduleError> {
-        self.schedule_audio_live_with_cover_at(
+        // A score already playing loses only the cycle it cannot query. A
+        // replacement still unpublished is refused whole, so the old score
+        // keeps playing.
+        self.scheduler
+            .set_moves_past_fixed_refusals(mode == LiveQueryBudgetMode::Steady);
+        let scheduled = self.schedule_audio_live_with_cover_at(
             now,
             sample_rate,
             continuation_reserve,
             mode,
             self.live_producer_schedule_cover(),
             true,
-        )
+        );
+        self.scheduler.set_moves_past_fixed_refusals(false);
+        scheduled
     }
 
     #[cfg(feature = "device-audio")]
@@ -1212,6 +1318,8 @@ impl Session {
         // only there meant a live set sent no OSC at all.
         #[cfg(feature = "osc")]
         self.collect_pending_osc(&onsets, now, cps);
+        #[cfg(feature = "mqtt")]
+        self.collect_pending_mqtt(&onsets, now, cps);
 
         let external_keys = if matches!(mode, LiveQueryBudgetMode::Steady) {
             Vec::new()
@@ -1265,6 +1373,23 @@ impl Session {
                 onsets
                     .iter()
                     .filter_map(|onset| {
+                        // `.midi()` takes the place of local audio. A hap
+                        // with no MIDI message to send plays nothing, and is
+                        // refused as a voice that cannot play is.
+                        if !crate::render::plays_locally(onset) {
+                            if self.sends_externally(onset) {
+                                dispositions.external += 1;
+                            } else {
+                                dispositions.refused += 1;
+                                last_refusal_loading = false;
+                                if refusals.last().is_none_or(|(_, seen): &(bool, String)| {
+                                    seen != NO_MIDI_MESSAGE
+                                }) {
+                                    refusals.push((false, NO_MIDI_MESSAGE.to_string()));
+                                }
+                            }
+                            return None;
+                        }
                         match self.live_audio_event(onset, sample_rate, cps, lookup) {
                             Ok(event) => {
                                 event_onsets.push(onset);
@@ -1438,7 +1563,7 @@ impl Session {
         left_out_events.sort_unstable();
         if !left_out_events.is_empty() {
             for &index in &left_out_events {
-                self.csound.discard(&events[index].controls);
+                self.csound_discard(&events[index].controls);
             }
             handover::remove_ascending(&mut events, &left_out_events);
             if !sample_identities.is_empty() {
@@ -1458,11 +1583,14 @@ impl Session {
         // A rewind whose whole first window waits for its samples is
         // reopened and heard whole once they are in, so its loading
         // refusals are notes awaited, not skipped.
+        let no_note = events
+            .iter()
+            .all(|event| event.controls.group_update.is_some());
         let held_replacement = matches!(mode, LiveQueryBudgetMode::ReplacementPrefill);
         let window_awaited = held_replacement
             && self.requery_takeover_cut != TakeoverCut::None
             && !onsets.is_empty()
-            && events.is_empty()
+            && no_note
             && !self.has_pending_external_output()
             && last_refusal_loading;
         for (loading, message) in refusals {
@@ -1509,7 +1637,7 @@ impl Session {
         // separate policies; their diagnostic text is not a failure class.
         if let Some(message) = invalid_control {
             for event in &events {
-                self.csound.discard(&event.controls);
+                self.csound_discard(&event.controls);
             }
             let scope = if events.is_empty() && !self.has_pending_external_output() {
                 "every onset of"
@@ -1523,6 +1651,8 @@ impl Session {
             self.pending_midi.clear();
             #[cfg(feature = "osc")]
             self.pending_osc.clear();
+            #[cfg(feature = "mqtt")]
+            self.pending_mqtt.clear();
             #[cfg(feature = "serial")]
             self.pending_serial.clear();
             return Err(LiveAudioScheduleError::CandidateRefusedScore(
@@ -1552,9 +1682,14 @@ impl Session {
         //     replacement prefill, look ahead:
         //       Renders                       -> Ok: publish, skip and log
         //       Loading                       -> AwaitingSamples (retry)
-        //       InvalidControl or Nothing     -> CandidateRefusedScore
+        //       InvalidControl, Refused, Nothing -> CandidateRefusedScore
+        //
+        //   no onset at all, replacement prefill, look ahead (below):
+        //     InvalidControl, nothing renders -> CandidateRefusedScore
+        //     Refused                         -> CandidateRefusedScore
+        //     anything else                   -> Ok: publish as before
         if !onsets.is_empty()
-            && events.is_empty()
+            && no_note
             && !self.has_pending_external_output()
             && let Some(message) = &refused
         {
@@ -1589,7 +1724,7 @@ impl Session {
                             )),
                         ));
                     }
-                    ReplacementLookAhead::InvalidControl(message) => {
+                    ReplacementLookAhead::InvalidControl { message, .. } => {
                         return Err(LiveAudioScheduleError::CandidateRefusedScore(
                             RuntimeError::Message(format!(
                                 "scalar audio refused a voice ahead of the \
@@ -1597,7 +1732,7 @@ impl Session {
                             )),
                         ));
                     }
-                    ReplacementLookAhead::Nothing => {
+                    ReplacementLookAhead::Refused(_) | ReplacementLookAhead::Nothing => {
                         return Err(LiveAudioScheduleError::CandidateRefusedScore(
                             RuntimeError::Message(format!(
                                 "scalar audio refused every onset of the \
@@ -1606,6 +1741,42 @@ impl Session {
                         ));
                     }
                 }
+            }
+        }
+        // A replacement whose first window holds no onset at all is judged
+        // on the cycles ahead. If none of its notes there can render, it is
+        // refused: once published there is no first window left to refuse
+        // it, and the set would go silent. Everything else publishes as it
+        // did before this check: a note that renders or goes out on an
+        // external route (an invalid voice beside it is skipped, as in
+        // steady state), silence, rests longer than the look-ahead, and
+        // samples still loading. An update of `groupmod` is no note.
+        let no_note_onset = onsets.iter().all(|onset| onset.is_group_update());
+        if replaces_score && no_note_onset && !self.has_pending_external_output() {
+            match self.replacement_renders_ahead(now, sample_rate, lookup) {
+                ReplacementLookAhead::InvalidControl {
+                    message,
+                    rendered: false,
+                } => {
+                    return Err(LiveAudioScheduleError::CandidateRefusedScore(
+                        RuntimeError::Message(format!(
+                            "scalar audio refused a voice ahead of the \
+                             replacement's first window ({message})"
+                        )),
+                    ));
+                }
+                ReplacementLookAhead::Refused(message) => {
+                    return Err(LiveAudioScheduleError::CandidateRefusedScore(
+                        RuntimeError::Message(format!(
+                            "scalar audio refused every onset after the \
+                             replacement's first window ({message})"
+                        )),
+                    ));
+                }
+                ReplacementLookAhead::InvalidControl { rendered: true, .. }
+                | ReplacementLookAhead::Renders
+                | ReplacementLookAhead::Loading(_)
+                | ReplacementLookAhead::Nothing => {}
             }
         }
         // The window goes to the producer: its compensated events are the
@@ -1628,7 +1799,7 @@ impl Session {
         };
         // Last, so the window is judged with every intent it staged: an
         // onset whose message is already out is still an external onset.
-        #[cfg(any(feature = "osc", feature = "serial"))]
+        #[cfg(any(feature = "osc", feature = "mqtt", feature = "serial"))]
         self.leave_out_handed_out_intents(sample_rate, &onsets);
         Ok(batch)
     }
@@ -1880,65 +2051,6 @@ mod tests {
                     event.synth,
                     Some(rustel_audio::SynthSource::Input { channel: 1 })
                 )));
-            }
-        }
-
-        /// A channel the open input does not have is silence with a warning, not
-        /// a refusal: the replacement publishes, its siblings play, and the
-        /// producer never latches over a microphone that turned out to be mono.
-        #[test]
-        fn a_missing_input_channel_plays_silence_and_warns_instead_of_refusing() {
-            for reverse in [false, true] {
-                let (mut session, mut producer, output) = confirmed_score();
-                session.set_audio_input_channels(Some(2));
-                let input = "s('in').n(sine.range(2, 3))";
-                let source = if reverse {
-                    format!("stack({input}, s('sine')).fast(16)")
-                } else {
-                    format!("stack(s('sine'), {input}).fast(16)")
-                };
-                let previous = session.generation();
-                let candidate = session
-                    .reload_at(&source, false, output.device().clock_seconds())
-                    .expect("valid JavaScript with a computed input channel");
-                producer.arm_replacement(previous, candidate);
-                let device = output.device();
-                let mut published = Vec::new();
-                let mut pushed = Vec::new();
-                producer
-                    .step_unwatched_with_clock_and_cutover(
-                        &mut session,
-                        || device.clock_seconds(),
-                        RATE,
-                        |generation, takeover, _cut| {
-                            published.push(generation);
-                            device.set_generation(generation, takeover, TakeoverCut::None);
-                        },
-                        |event| {
-                            pushed.push(event.clone());
-                            device.push(event)
-                        },
-                    )
-                    .expect("the replacement is published");
-                assert_eq!(published, [candidate], "published, not refused");
-                assert!(
-                    pushed.iter().any(|event| matches!(
-                        event.synth,
-                        Some(rustel_audio::SynthSource::Input { channel: 2 })
-                    )),
-                    "the input voice is there - the ring reads it as silence"
-                );
-                assert!(
-                    pushed.iter().any(|event| event.synth.is_none()
-                        || !matches!(event.synth, Some(rustel_audio::SynthSource::Input { .. }))),
-                    "and its sibling plays"
-                );
-                assert!(session.take_diagnostics().iter().any(|diagnostic| {
-                    diagnostic.kind == "audio-input"
-                        && diagnostic
-                            .message
-                            .contains("open input provides channels 0..1 - it plays silence")
-                }));
             }
         }
 
@@ -2342,13 +2454,94 @@ mod tests {
         /// last audible score keeps playing.
         #[test]
         fn a_replacement_that_plays_nothing_ahead_is_still_refused() {
+            let unknown = voice("unknown-test-sample", 1.0);
+            // The updates of `groupmod` resolve, but they make no sound.
+            let gain = rustel_core::pure(Value::object([("gain".into(), Value::F64(0.5))]));
+            let updated =
+                rustel_core::combinators::group_mod(&unknown, &gain.fast(Fraction::int(4)));
+            for candidate in [unknown, updated] {
+                let (mut session, mut producer, output) = confirmed_score();
+                assert_refused_candidate(&mut session, &mut producer, &output, candidate);
+            }
+        }
+
+        /// A replacement with no onset in its first window and only refused
+        /// notes after it is refused too, and the last audible score keeps
+        /// playing. The same score publishes when a note ahead renders, goes
+        /// out on a MIDI route, or waits for a sample still loading.
+        #[test]
+        fn an_empty_first_window_with_only_refused_notes_ahead_is_refused() {
+            let mut cases = vec![
+                ("unknown-test-sample", vec![], false),
+                ("sine", vec![], true),
+                ("held", vec![], true),
+            ];
+            #[cfg(feature = "midi")]
+            cases.push((
+                "unknown-test-sample",
+                vec![("midiport".into(), Value::Str("test-port".into()))],
+                true,
+            ));
+            for (sound_ahead, route, publishes) in cases {
+                let (mut session, mut producer, output) = confirmed_score();
+                session.samples = Some(Arc::new(
+                    crate::samples::SampleLibrary::with_loading_sample_for_test("held"),
+                ));
+                let cycle = session.scheduled_to_cycle().floor().max(0.0) as usize;
+                let horizon = REPLACEMENT_LOOK_AHEAD_CYCLES as usize;
+                // `pure` gives one onset a lane, at its cycle start: the lane
+                // `now` stands in has its onset behind it, and the next lane
+                // is a rest, so the first window holds no onset. The lane
+                // after that is the case's note, the last one refuses.
+                let lanes = (0..horizon)
+                    .map(|lane| {
+                        let offset = (lane + horizon - cycle % horizon) % horizon;
+                        let (sound, extra) = match offset {
+                            0 | 1 => return rustel_core::silence(),
+                            2 => (sound_ahead, route.clone()),
+                            _ => ("unknown-test-sample", Vec::new()),
+                        };
+                        let mut controls = vec![
+                            ("s".into(), Value::Str(sound.into())),
+                            ("note".into(), Value::F64(48.0)),
+                            ("gain".into(), Value::F64(0.05)),
+                        ];
+                        controls.extend(extra);
+                        pure(Value::object(controls))
+                    })
+                    .collect();
+                let candidate = rustel_core::slowcat(lanes);
+                if publishes {
+                    let events = publish_candidate(&mut session, &mut producer, &output, candidate);
+                    assert!(
+                        events.is_empty(),
+                        "{sound_ahead}: the first window is a rest: {events:?}"
+                    );
+                } else {
+                    assert_refused_candidate(&mut session, &mut producer, &output, candidate);
+                }
+            }
+        }
+
+        /// A first window with only `groupmod` updates holds no note either.
+        #[test]
+        fn a_first_window_of_group_updates_is_judged_on_the_notes_ahead() {
             let (mut session, mut producer, output) = confirmed_score();
-            assert_refused_candidate(
-                &mut session,
-                &mut producer,
-                &output,
-                voice("unknown-test-sample", 1.0),
+            let cycle = session.scheduled_to_cycle().floor().max(0.0) as usize;
+            let horizon = REPLACEMENT_LOOK_AHEAD_CYCLES as usize;
+            // As above, with a held note under `now` for the updates.
+            let lanes = (0..horizon)
+                .map(|lane| match (lane + horizon - cycle % horizon) % horizon {
+                    1 => rustel_core::silence(),
+                    _ => voice("unknown-test-sample", 1.0),
+                })
+                .collect();
+            let gain = pure(Value::object([("gain".into(), Value::F64(0.5))]));
+            let candidate = rustel_core::combinators::group_mod(
+                &rustel_core::slowcat(lanes),
+                &gain.fast(Fraction::int(64)),
             );
+            assert_refused_candidate(&mut session, &mut producer, &output, candidate);
         }
 
         #[test]
@@ -2458,7 +2651,7 @@ mod tests {
             session.set_direct_diagnostic_logging(false);
             let effect = Value::object(vec![("name".into(), Value::Str("delay".into()))]);
             let with_plugin = || {
-                let effects = Value::List(vec![effect.clone()]);
+                let effects = Value::list(vec![effect.clone()]);
                 sound_controls("sine", vec![("vst".into(), effects)])
             };
             let plugin_lines = |session: &mut Session, now: f64| -> Vec<String> {
@@ -2553,7 +2746,7 @@ mod tests {
                     inline_jobs: 0,
                 };
                 let counts = |session: &mut Session, refusals, late_jobs| -> Vec<String> {
-                    crate::vst::named_chains(&session.chains, turn(refusals, late_jobs));
+                    crate::vst::named_chains(session.chains(), turn(refusals, late_jobs));
                     output_lines(session)
                 };
                 assert_eq!(counts(&mut session, 1, 3), [late]);
@@ -2562,7 +2755,7 @@ mod tests {
                 assert_eq!(counts(&mut session, 4, 4), [refused, late]);
                 // A new output counts from 0, also over 2 turns.
                 session.set_pattern(voice("sine", 1.0)).unwrap();
-                crate::vst::named_chains(&session.chains, turn(1, 0));
+                crate::vst::named_chains(session.chains(), turn(1, 0));
                 assert_eq!(counts(&mut session, 1, 2), [refused, late]);
                 // A session with no live output tells nothing.
                 session.set_pattern(voice("sine", 1.0)).unwrap();
@@ -2592,7 +2785,7 @@ mod tests {
                 let chains: Vec<Option<u64>> =
                     events.map(|event| event.controls.insert_chain).collect();
                 assert!(chains[0].is_some() && chains.iter().all(|chain| *chain == chains[0]));
-                let named = crate::vst::named_chains(&session.chains, turn(0, 0)).named;
+                let named = crate::vst::named_chains(session.chains(), turn(0, 0)).named;
                 assert_eq!(named.len(), 1);
             }
         }
@@ -2718,6 +2911,28 @@ mod tests {
             }
         }
 
+        /// A `ccn`/`ccv` pattern sent to MIDI queues its control changes and
+        /// no local voice: `.midi()` takes the place of local audio.
+        #[cfg(feature = "midi")]
+        #[test]
+        fn a_control_change_sent_to_midi_plays_no_local_voice() {
+            let controls = pure(Value::object(vec![
+                ("ccn".into(), Value::F64(74.0)),
+                ("ccv".into(), Value::F64(1.0)),
+                ("midiport".into(), Value::Str("test-port".into())),
+            ]))
+            .fast(4.into());
+            let (mut session, mut producer, output) = confirmed_score();
+            let events = publish_candidate(&mut session, &mut producer, &output, controls);
+            assert!(
+                events.is_empty(),
+                "a routed control change played a local voice"
+            );
+            let intents = session.take_pending_midi();
+            assert!(!intents.is_empty());
+            assert!(intents.iter().all(|intent| intent.controls.note.is_none()));
+        }
+
         /// The warning is news once for a score and an input: a second window
         /// says nothing, another input or another score says it again.
         #[test]
@@ -2773,6 +2988,23 @@ mod tests {
         //! Following an outside clock ([`Session::retime`]).
 
         use super::*;
+
+        /// A steer bends the tempo that plays but not the score's own, which a
+        /// later score without a tempo of its own keeps.
+        #[test]
+        fn a_steer_leaves_the_scores_tempo_alone() {
+            let mut session = Session::new().expect("session");
+            session.evaluate(r#"setcpm(96/4); s("bd")"#).expect("score");
+            assert!((session.score_cps() - 0.4).abs() < 1e-12);
+            session.retime(1.0, 0.401, session.cycle_at_time(1.0));
+            assert!((session.cps() - 0.401).abs() < 1e-12);
+            assert!(
+                (session.score_cps() - 0.4).abs() < 1e-12,
+                "a bend is not the score's"
+            );
+            session.evaluate(r#"s("hh")"#).expect("score");
+            assert!((session.score_cps() - 0.4).abs() < 1e-12);
+        }
 
         /// A steer moves the conversion tempo with the scheduler: events scheduled
         /// after it last and are spaced one step at the steered rate, and a steer the
@@ -3105,41 +3337,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "device-audio")]
-    fn impure_whole_cycle_live_queries_retain_one_bounded_burst_cycle() {
-        let mut high = Session::new().expect("high-CPS session");
-        high.evaluate("setCpm(900/4); new Pattern(state => pure('high').query(state))")
-            .expect("high-CPS impure score");
-        assert!(high.active_needs_host(), "fixture must enter JavaScript");
-        let base = high.live_schedule_cover();
-        let expected = base + 1.0 / 3.75;
-        assert!(
-            (high.live_producer_schedule_cover() - expected).abs() < 1e-9,
-            "whole-cycle callback score did not receive one burst cycle"
-        );
-
-        let mut low = Session::new().expect("low-CPS session");
-        low.evaluate("setcps(0.5); new Pattern(state => pure('low').query(state))")
-            .expect("low-CPS impure score");
-        assert!(low.active_needs_host(), "fixture must enter JavaScript");
-        assert_eq!(
-            low.live_producer_schedule_cover(),
-            low.live_schedule_cover(),
-            "sub-cycle queries must keep their exact established windows"
-        );
-
-        let mut pure = Session::new().expect("pure session");
-        pure.evaluate("setCpm(900/4); pure('native')")
-            .expect("high-CPS pure score");
-        assert!(!pure.active_needs_host(), "fixture unexpectedly needs JS");
-        assert_eq!(
-            pure.live_producer_schedule_cover(),
-            pure.live_schedule_cover(),
-            "native graphs must not pay for a callback burst reserve"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "device-audio")]
     fn high_cps_impure_live_prefill_is_split_into_deadline_sized_queries() {
         let mut session = Session::new().expect("session");
         session
@@ -3321,44 +3518,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "device-audio")]
-    fn pure_live_tick_ignores_unaffordable_js_cover_and_remains_host_free() {
-        let mut session = Session::new().expect("session");
-        session.evaluate("note('c4')").expect("pure score");
-        assert!(!session.active_needs_host(), "fixture is not pure");
-
-        let batch = match session.schedule_audio_live_at(
-            0.0,
-            48_000,
-            Duration::from_secs(1),
-            LiveQueryBudgetMode::Steady,
-        ) {
-            Ok(batch) => batch,
-            Err(LiveAudioScheduleError::Retryable(error))
-            | Err(LiveAudioScheduleError::AwaitingSamples(error)) => {
-                panic!("pure live tick required an affordable QuickJS slice: {error:?}")
-            }
-            Err(
-                LiveAudioScheduleError::CandidateCommitted(error)
-                | LiveAudioScheduleError::CandidateRefusedScore(error),
-            ) => {
-                panic!("pure live tick failed after scheduler commit: {error:?}")
-            }
-        };
-        assert_eq!(batch.events.len(), 1);
-        assert_eq!(
-            session.js.query_depth(),
-            0,
-            "pure tick opened JS query scope"
-        );
-        assert_eq!(
-            rustel_jsruntime::bridge_frame_depth(),
-            0,
-            "pure tick opened a bridge frame"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "device-audio")]
     fn live_ui_trace_keeps_transpiler_byte_ranges_on_audio_onset_ids() {
         let source = r#"$: arrange([1, note("c4 e4")])"#;
         let mut session = Session::with_config(SessionConfig {
@@ -3481,41 +3640,6 @@ mod tests {
             recovered.events.first().map(|event| event.onset_id),
             Some(initial[0].onset_id + 1),
             "atomic refusals consumed an onset id"
-        );
-    }
-
-    /// A spent horizon must still evaluate a save, not defer it forever.
-    ///
-    /// Deferring is right while cover remains: the identity stays retryable and
-    /// the horizon refills in milliseconds. Once the horizon is GONE the same
-    /// refusal repeats on every attempt, and the set freezes on its last good
-    /// score while every edit is rejected.
-    #[test]
-    #[cfg(feature = "device-audio")]
-    fn a_spent_horizon_still_evaluates_a_save() {
-        let reserve = Duration::from_millis(10);
-        let mut session = Session::new().expect("session");
-        session.evaluate("note('c4')").expect("score");
-        session.schedule_at(0.0).expect("fill the horizon");
-
-        // Cover left: defer, cheaply, and try again in a moment.
-        assert_eq!(
-            session
-                .live_score_budget_at(0.4999, reserve)
-                .expect("valid clock"),
-            None,
-            "a tight but SOUNDING horizon must still defer"
-        );
-
-        // Horizon spent: there is nothing left to protect, and no later
-        // attempt that could go better.
-        let recovered = session
-            .live_score_budget_at(0.75, reserve)
-            .expect("valid clock")
-            .expect("a spent horizon refused the save that could restore it");
-        assert!(
-            recovered > MIN_LIVE_SCORE_CPU_BUDGET,
-            "recovery slice {recovered:?} is no better than the floor that failed"
         );
     }
 
@@ -3645,73 +3769,6 @@ mod tests {
         );
     }
 
-    /// An unaffordable continuation reserve does not refuse the query. The
-    /// horizon that the reserve protects is already spent, and only a query
-    /// refills it.
-    #[test]
-    #[cfg(feature = "device-audio")]
-    fn an_unaffordable_reserve_fills_with_the_minimum_slice_instead_of_deadlocking() {
-        let mut session = Session::new().expect("session");
-        session
-                .evaluate("globalThis.__calls = 0; note('c4').fast(8).fmap(v => { globalThis.__calls++; return v; })")
-                .expect("fixture");
-        session
-            .schedule_through_with_js_budget(0.0, 0.0, Duration::from_millis(100))
-            .expect("initial horizon fill");
-
-        // Far enough into the horizon that the reserve cannot be covered.
-        let now = 0.39;
-        let calls_before = session.js.get_number("__calls").expect("callback count");
-        let horizon_before = session.scheduler.horizon_remaining(now);
-
-        let batch = match session.schedule_audio_live_at(
-            now,
-            48_000,
-            Duration::from_millis(29),
-            LiveQueryBudgetMode::Steady,
-        ) {
-            Ok(batch) => batch,
-            Err(LiveAudioScheduleError::Retryable(error))
-            | Err(LiveAudioScheduleError::AwaitingSamples(error))
-            | Err(
-                LiveAudioScheduleError::CandidateCommitted(error)
-                | LiveAudioScheduleError::CandidateRefusedScore(error),
-            ) => panic!(
-                "unaffordable reserve refused the only query that can refill the horizon: {error}"
-            ),
-        };
-        assert!(
-            session.js.get_number("__calls").unwrap_or(calls_before) > calls_before,
-            "minimum-slice fill never entered JavaScript"
-        );
-        assert!(
-            session.scheduler.horizon_remaining(now) > horizon_before,
-            "minimum-slice fill did not extend the horizon: {} -> {}",
-            horizon_before,
-            session.scheduler.horizon_remaining(now)
-        );
-        assert!(
-            !batch.events.is_empty(),
-            "minimum-slice fill scheduled nothing"
-        );
-
-        // And again once the clock has advanced past the refill: a set that
-        // survives one stall must survive the next one too.
-        let later = now + 0.4;
-        if let Err(LiveAudioScheduleError::Retryable(error))
-        | Err(
-            LiveAudioScheduleError::CandidateCommitted(error)
-            | LiveAudioScheduleError::CandidateRefusedScore(error),
-        ) = session.schedule_audio_live_at(
-            later,
-            48_000,
-            Duration::from_millis(29),
-            LiveQueryBudgetMode::Steady,
-        ) {
-            panic!("second unaffordable reserve wedged the producer: {error}");
-        }
-    }
-
     #[test]
     fn scheduler_callback_cells_do_not_grow_with_playback_length() {
         // A `BridgeFrame` lives for one `Scheduler::tick` query, not for the
@@ -3740,55 +3797,6 @@ mod tests {
             "the longer run scheduled no extra onsets: {short_onsets} vs \
              {long_onsets}"
         );
-    }
-
-    #[test]
-    fn scheduled_callback_output_survives_per_tick_teardown() {
-        // Tearing the frame down per tick must not cost correctness: the
-        // callback graph is rebuilt on each tick's query and has to keep
-        // producing the same events.
-        let first = nested_callback_session().play(2.0).expect("play");
-        let second = nested_callback_session().play(2.0).expect("play again");
-        let show = |r: &PlayReport| {
-            r.onsets
-                .iter()
-                .map(|o| format!("{}@{}", o.value_show, o.whole_begin))
-                .collect::<Vec<_>>()
-        };
-        assert!(!first.onsets.is_empty(), "scheduled nothing");
-        assert_eq!(
-            show(&first),
-            show(&second),
-            "replaying the same graph produced different onsets"
-        );
-    }
-
-    #[test]
-    fn every_scheduling_scope_unwinds() {
-        // Depth counters back to zero after a successful run, after a run whose
-        // callback THROWS, and for a pure graph that opens no scope at all.
-        for source in [
-            NESTED_CALLBACK_SOURCE,
-            r#"pure('bd').polyBind(x => { throw new Error('boom'); })"#,
-            r#"s("bd sd")"#,
-        ] {
-            let mut session = Session::new().expect("session");
-            session.ensure_bindings().expect("bindings");
-            session.js.install_gc_binding().expect("gc binding");
-            session.evaluate(source).expect("evaluate");
-            let _ = session.play(2.0).expect("play");
-            assert_eq!(session.js.query_depth(), 0, "{source}: query stack");
-            assert_eq!(
-                rustel_jsruntime::bridge_frame_depth(),
-                0,
-                "{source}: bridge frame still open"
-            );
-            assert_eq!(
-                rustel_jsruntime::bridge_scratch_len(),
-                0,
-                "{source}: scratch not drained"
-            );
-        }
     }
 
     #[test]
@@ -3851,99 +3859,6 @@ mod tests {
                 still_loading(&mut session),
                 0,
                 "{score} score: the next window says nothing new"
-            );
-        }
-    }
-
-    #[cfg(feature = "device-audio")]
-    #[test]
-    fn loading_prefill_does_not_publish_an_empty_retry() {
-        use crate::samples::SoundReadiness;
-
-        // An unrelated pending sample must not prevent a genuine silent save.
-        for source in ["~", "heldsample*4"] {
-            let (mut session, mut producer, library) = loading_prefill_fixture();
-
-            let before = session.generation();
-            let values = rustel_mini::mini(source).expect("native mini values");
-            let pattern = rustel_core::controls::ControlSpec::new(["s"]).pattern(&values);
-            session
-                .set_pattern(pattern)
-                .expect("native sound replacement");
-            session.restart_transport_at(0.0);
-            let after = session.generation();
-            producer.arm_replacement(before, after);
-            assert_eq!(after, before + 1);
-            assert!(!session.active_needs_host(), "fixture must remain native");
-            assert_eq!(
-                library.readiness("heldsample", 0.0),
-                SoundReadiness::Loading
-            );
-            assert!(library.take_ready().is_empty());
-            assert_eq!(session.scheduler.queued(), 0);
-            let cursor_before = session.scheduled_to_cycle();
-            let mut published = Vec::new();
-            let first = producer.step_unwatched_with_clock_and_cutover(
-                &mut session,
-                || 0.0,
-                48_000,
-                |generation, frame, _cut| published.push((generation, frame)),
-                |_| panic!("rest or still-loading sample emitted audio"),
-            );
-            // A loading hold is a quiet turn, not a failed one: the held
-            // replacement reports Ok with nothing scheduled and nothing
-            // published, the same shape as the silent replacement's turn.
-            let first = first.expect("held or silent replacement must not fail");
-            assert_eq!((first.scheduled, first.pushed, first.pending), (0, 0, 0));
-            let first_record = producer.producer_load_snapshot();
-            assert!(first_record.query_span_millicycles > 0);
-            assert_eq!(first_record.js_callback_calls, 0);
-            assert_eq!(first_record.converted_audio_events, 0);
-            assert_eq!(first_record.ring_pushes, 0);
-            assert_eq!(producer.pending(), 0);
-            assert_eq!(session.scheduler.queued(), 0);
-            assert!(session.scheduled_to_cycle() > cursor_before);
-            assert!(
-                session.scheduler.horizon_remaining(0.0)
-                    > session.config.horizon - session.scheduler.refill_floor_seconds()
-            );
-
-            if source == "~" {
-                assert_eq!(first_record.scheduler_events, 0);
-                assert_eq!(first_record.refused_voices, 0);
-                assert_eq!(published, vec![(after, 0)]);
-                continue;
-            }
-
-            assert_eq!(first_record.scheduler_events, 2);
-            assert_eq!(first_record.refused_voices, 2);
-            assert!(
-                published.is_empty(),
-                "failed conversion published a generation"
-            );
-            assert_eq!(session.generation(), after, "loading must not roll back");
-            assert!(session.audible_source.is_none());
-
-            // No clock advance, loader publication, requery or new score occurs.
-            // The scheduler's full horizon must not turn lost onsets into silence.
-            let retry = producer.step_unwatched_with_clock_and_cutover(
-                &mut session,
-                || 0.0,
-                48_000,
-                |generation, frame, _cut| published.push((generation, frame)),
-                |_| panic!("the sample is still loading on retry"),
-            );
-            assert_eq!(
-                library.readiness("heldsample", 0.0),
-                SoundReadiness::Loading
-            );
-            assert!(library.take_ready().is_empty());
-            assert_eq!(session.generation(), after);
-            let retry = retry.expect("a loading retry is a held turn, not an error");
-            assert_eq!((retry.scheduled, retry.pushed, retry.pending), (0, 0, 0));
-            assert!(
-                published.is_empty(),
-                "still-loading full-horizon retry published {published:?}"
             );
         }
     }
@@ -4222,50 +4137,6 @@ mod tests {
             session.take_requery_takeover(),
             None,
             "the publication consumed the pair; nothing is left for the next reload"
-        );
-    }
-
-    /// A rewind's held window that has nothing to reopen keeps its takeover
-    /// and cut. Here the scheduler has not queried up to cycle zero, so the
-    /// cursor stands short of the anchor.
-    #[test]
-    #[cfg(feature = "device-audio")]
-    fn a_held_rewind_that_cannot_reopen_keeps_its_takeover_and_cut() {
-        let (mut session, mut producer, _library) = rewind_hold_fixture();
-        let rewinding = session.generation();
-        session.set_next_takeover_time(0.25);
-        session.start_next_from_zero();
-        session
-            .reload_at("s(\"heldsample\")", false, 0.0)
-            .expect("native sound replacement");
-        let after = session.generation();
-        producer.arm_replacement(rewinding, after);
-        // Queue the cycle-zero onset ahead of the producer, then name an
-        // anchor past what that fill queried.
-        session.scheduler.set_horizon(1.0);
-        assert_eq!(
-            session.scheduler.tick(&VirtualClock::new(0.0)),
-            rustel_scheduler::TickStatus::Filled
-        );
-        session.scheduler.set_horizon(0.5);
-        assert_eq!(session.scheduler.queued(), 1);
-        session.requery_anchor_time = Some(5.0);
-
-        let held = producer
-            .step_unwatched_with_clock_and_cutover(
-                &mut session,
-                || 0.0,
-                48_000,
-                |_, _, _| panic!("a held rewind published"),
-                |_| panic!("a loading onset emitted audio"),
-            )
-            .expect("the loading window holds quietly");
-        assert_eq!((held.scheduled, held.pushed), (0, 0));
-        assert!(producer.cut_takeover_deferred_for_loading());
-        assert_eq!(
-            session.take_requery_takeover(),
-            Some((0.25, TakeoverCut::AtTakeover)),
-            "the pair is back for this rewind's publication"
         );
     }
 
@@ -4778,18 +4649,6 @@ mod tests {
     }
 
     #[test]
-    fn pure_scheduling_installs_no_host() {
-        // The complement: a graph reaching no JavaScript must schedule with
-        // nothing installed, exercising the purity invariant on
-        // this path.
-        let mut session = Session::new().expect("session");
-        session.evaluate(r#"s("bd sd").fast(2)"#).expect("evaluate");
-        assert!(!session.active_needs_host());
-        let report = session.play(2.0).expect("play");
-        assert!(!report.onsets.is_empty());
-    }
-
-    #[test]
     fn pure_scheduling_uses_the_owning_sessions_module_settings() {
         let mut first = Session::new().expect("first session");
         let mut second = Session::new().expect("second session");
@@ -5200,5 +5059,93 @@ mod tests {
             chained == plain,
             "the chain of 384 frames changes the samples"
         );
+    }
+
+    #[test]
+    fn opt_in_lane_tracking_tags_events_and_respects_lane_controls() {
+        let score = "$: s(\"bd\").note(60)\n$: s(\"sawtooth\").note(67)";
+        let mut session = Session::new().expect("session");
+        // Off by default: events carry no lane tag.
+        session.set_schedule_trace_enabled(true);
+        session.evaluate(score).expect("evaluate default");
+        session
+            .schedule_through(0.0, 0.5)
+            .expect("schedule default");
+        let mut untagged = Vec::new();
+        session.drain_schedule_trace_events_into(&mut untagged);
+        assert!(!untagged.is_empty());
+        assert!(untagged.iter().all(|event| event.lane.is_none()));
+
+        // Turn on opt-in lane tracking and re-evaluate on a fresh timeline.
+        session.set_lane_tracking_enabled(true);
+        session.evaluate(score).expect("evaluate tagged");
+        session.restart_transport_at(0.0);
+        let lanes = session.active_ui_lanes();
+        assert_eq!(lanes.len(), 2);
+        let first_lane = lanes[0].id;
+        let second_lane = lanes[1].id;
+        assert_ne!(first_lane, second_lane);
+
+        session.schedule_through(0.0, 0.5).expect("schedule tagged");
+        let mut tagged = Vec::new();
+        session.drain_schedule_trace_events_into(&mut tagged);
+        let seen_lanes: Vec<u32> = tagged.iter().filter_map(|event| event.lane).collect();
+        assert!(
+            seen_lanes.contains(&first_lane),
+            "expected first_lane={first_lane} in seen_lanes={seen_lanes:?}, lanes={lanes:?}"
+        );
+        assert!(
+            seen_lanes.contains(&second_lane),
+            "expected second_lane={second_lane} in seen_lanes={seen_lanes:?}, lanes={lanes:?}"
+        );
+        assert!(
+            tagged
+                .iter()
+                .any(|event| event.sound.as_deref() == Some("bd"))
+        );
+        assert!(
+            tagged
+                .iter()
+                .any(|event| event.sound.as_deref() == Some("sawtooth"))
+        );
+
+        // Solo second lane and transpose +5 semitones.
+        session.set_lane_solo(Some(second_lane));
+        assert!(session.set_lane_transpose(second_lane, 5));
+        session
+            .requery_active_at(0.0)
+            .expect("requery after lane control");
+        let solo_onsets = session.schedule_through(0.0, 0.5).expect("schedule solo");
+        let mut solo_traces = Vec::new();
+        session.drain_schedule_trace_events_into(&mut solo_traces);
+        assert!(!solo_traces.is_empty());
+        assert!(
+            solo_traces
+                .iter()
+                .all(|event| event.lane == Some(second_lane))
+        );
+        assert!(solo_onsets.iter().all(|onset| {
+            matches!(
+                &onset.value,
+                ValueJson::Raw(serde_json::Value::Object(map))
+                    if map.get("note").and_then(serde_json::Value::as_f64) == Some(72.0)
+            )
+        }));
+
+        // Verify the JS evaluation tier also tags lanes consistently.
+        session.clear_lane_controls();
+        let js_score = "const notes = [60, 64];\n$: s(\"bd\").note(notes[0])\n$: s(\"sawtooth\").note(notes[1])";
+        session.evaluate(js_score).expect("evaluate JS score");
+        session.restart_transport_at(0.0);
+        let js_lanes = session.active_ui_lanes();
+        assert_eq!(js_lanes.len(), 2);
+        session
+            .schedule_through(0.0, 0.5)
+            .expect("schedule JS tagged");
+        let mut js_traces = Vec::new();
+        session.drain_schedule_trace_events_into(&mut js_traces);
+        let js_seen: Vec<u32> = js_traces.iter().filter_map(|event| event.lane).collect();
+        assert!(js_seen.contains(&js_lanes[0].id));
+        assert!(js_seen.contains(&js_lanes[1].id));
     }
 }

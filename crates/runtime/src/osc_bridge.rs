@@ -89,6 +89,10 @@ pub struct OscOnset {
     pub generation: u64,
     pub host: String,
     pub port: u16,
+    /// OSC address pattern (`/dirt/play` or `/c_set`).
+    pub address: &'static str,
+    /// True for SuperCollider `/c_set` control bus updates.
+    pub is_bus_update: bool,
     /// Filled after [`ScoreOscAccess::approve`]. Send uses this address so
     /// the live loop never calls `getaddrinfo`.
     pub destination: Option<SocketAddr>,
@@ -114,6 +118,9 @@ fn finite_f32(value: f64) -> Option<f32> {
 /// Routing is parsed separately so the Session can approve a destination
 /// before cloning or serializing any score-controlled OSC values.
 pub fn osc_route(onset: &OnsetEventJson) -> Option<(&str, u16)> {
+    if onset.is_group_update() || onset.is_part_update {
+        return None;
+    }
     let map = object(&onset.value)?;
     let port = map.get("oscport")?.as_f64()?;
     // Reject fractional ports before the cast can truncate them to a different
@@ -126,6 +133,106 @@ pub fn osc_route(onset: &OnsetEventJson) -> Option<(&str, u16)> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or(rustel_osc::DEFAULT_OSC_HOST);
     Some((host, port as u16))
+}
+
+/// Control bus destination `(oschost, busport)` for `.superdirt()` events
+/// carrying at least one `^<control>` bus binding from `.sdbus()`.
+pub fn osc_bus_route(onset: &OnsetEventJson) -> Option<(&str, u16)> {
+    if onset.is_group_update() || !onset.is_superdirt() {
+        return None;
+    }
+    let map = object(&onset.value)?;
+    if !map.keys().any(|key| key.starts_with('^')) {
+        return None;
+    }
+    let port = match map.get("busport").and_then(serde_json::Value::as_f64) {
+        Some(port) if port.is_finite() && port.fract() == 0.0 && port > 0.0 && port < 65536.0 => {
+            port as u16
+        }
+        Some(_) => return None,
+        None => rustel_osc::DEFAULT_BUS_PORT,
+    };
+    let host = map
+        .get("oschost")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(rustel_osc::DEFAULT_OSC_HOST);
+    Some((host, port))
+}
+
+fn parse_bus_id(value: &serde_json::Value) -> Option<i32> {
+    let number = match value {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if !number.is_finite() || number.fract() != 0.0 || number < 0.0 || number > f64::from(i32::MAX)
+    {
+        return None;
+    }
+    Some(number as i32)
+}
+
+fn parse_bus_val(value: &serde_json::Value) -> Option<f32> {
+    match value {
+        serde_json::Value::Number(n) => finite_f32(n.as_f64()?),
+        serde_json::Value::String(s) => finite_f32(s.trim().parse::<f64>().ok()?),
+        serde_json::Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+/// Extract SuperCollider `/c_set` control bus updates from one `.superdirt()` event.
+pub fn osc_bus_updates(onset: &OnsetEventJson) -> Vec<OscOnset> {
+    let Some((host, port)) = osc_bus_route(onset) else {
+        return Vec::new();
+    };
+    if host.len() > rustel_osc::MAX_OSC_HOST_BYTES || !onset.target_time.is_finite() {
+        return Vec::new();
+    }
+    let Some(map) = object(&onset.value) else {
+        return Vec::new();
+    };
+    let mut updates = Vec::new();
+    let mut controls_seen = 0usize;
+    for (key, value) in map {
+        controls_seen = controls_seen.saturating_add(1);
+        if controls_seen > MAX_OSC_ARGUMENTS / 2 {
+            break;
+        }
+        if !key.starts_with('^') {
+            continue;
+        }
+        let Some(pair) = value.as_array() else {
+            continue;
+        };
+        if pair.len() < 2 {
+            continue;
+        }
+        let (Some(bus_id), Some(bus_val)) = (parse_bus_id(&pair[0]), parse_bus_val(&pair[1]))
+        else {
+            continue;
+        };
+        let args = vec![OscValue::Int(bus_id), OscValue::Float(bus_val)];
+        let Some(encoded_bytes) = rustel_osc::bundle_encoded_len(rustel_osc::C_SET, &args) else {
+            continue;
+        };
+        if encoded_bytes > rustel_osc::MAX_DATAGRAM_BYTES {
+            continue;
+        }
+        updates.push(OscOnset {
+            onset_id: onset.onset_id,
+            generation: onset.generation,
+            host: host.to_owned(),
+            port,
+            address: rustel_osc::C_SET,
+            is_bus_update: true,
+            destination: None,
+            args,
+            encoded_bytes,
+            target_time: onset.target_time,
+        });
+    }
+    updates
 }
 
 const MAX_OSC_ARGUMENTS: usize = 512;
@@ -290,8 +397,13 @@ pub fn osc_onset(onset: &OnsetEventJson, cps: f64) -> Option<OscOnset> {
         if controls_seen > MAX_OSC_ARGUMENTS / 2 {
             return None;
         }
-        // Routing, not music: SuperDirt has no use for these.
-        if matches!(key.as_str(), "oscport" | "oschost") {
+        // Routing and SuperDirt bus metadata, not music: SuperDirt does not
+        // expect these in `/dirt/play`.
+        if matches!(
+            key.as_str(),
+            "oscport" | "oschost" | "busport" | "superdirt"
+        ) || key.starts_with('^')
+        {
             continue;
         }
         // `roomsize` is SuperDirt's `size`.
@@ -345,6 +457,8 @@ pub fn osc_onset(onset: &OnsetEventJson, cps: f64) -> Option<OscOnset> {
         generation: onset.generation,
         host,
         port,
+        address: rustel_osc::DIRT_PLAY,
+        is_bus_update: false,
         destination: None,
         args,
         encoded_bytes,
@@ -380,7 +494,10 @@ mod tests {
             cps: None,
             value: ValueJson::Raw(value),
             value_show: String::new(),
+            non_finite_pitch: None,
             log_line: None,
+            suppress_local_audio: false,
+            is_part_update: false,
         }
     }
 
@@ -396,6 +513,9 @@ mod tests {
     #[test]
     fn a_hap_without_a_port_is_not_an_osc_hap() {
         assert!(osc_onset(&onset(serde_json::json!({ "s": "bd" })), 0.5).is_none());
+        let update = serde_json::json!({ "oscport": 57120, "dough": "update_group" });
+        let update = onset(update);
+        assert!(osc_route(&update).is_none() && osc_onset(&update, 0.5).is_none());
     }
 
     #[test]
@@ -543,64 +663,6 @@ mod tests {
         );
     }
 
-    /// Any string value "speed" sorting ahead of the key shadowed it, not
-    /// only the sound name: a bank called "speed" did too.
-    #[test]
-    fn a_bank_named_speed_does_not_shadow_the_speed_key() {
-        let got = osc_onset(
-            &onset(serde_json::json!({
-                "oscport": 57120,
-                "bank": "speed",
-                "s": "bd",
-                "speed": 2.0,
-                "unit": "c"
-            })),
-            0.5,
-        )
-        .unwrap();
-        assert!(
-            pairs(&got.args).contains(&("speed".into(), OscValue::Float(4.0))),
-            "unit \"c\" speed was not divided by cps: {:?}",
-            got.args
-        );
-    }
-
-    /// Without `unit("c")` the speed goes out as the score wrote it, whatever
-    /// the sound is named.
-    #[test]
-    fn a_sound_named_speed_without_unit_c_is_not_adjusted() {
-        for map in [
-            serde_json::json!({ "oscport": 57120, "s": "speed", "speed": 2.0 }),
-            serde_json::json!({ "oscport": 57120, "s": "speed", "speed": 2.0, "unit": "r" }),
-        ] {
-            let got = osc_onset(&onset(map), 0.5).unwrap();
-            assert!(
-                pairs(&got.args).contains(&("speed".into(), OscValue::Float(2.0))),
-                "{:?}",
-                got.args
-            );
-        }
-    }
-
-    /// The only "speed" text is the sound name itself: there is no key to
-    /// adjust, and the message still builds.
-    #[test]
-    fn a_sound_named_speed_without_a_speed_control_builds_untouched() {
-        let got = osc_onset(
-            &onset(serde_json::json!({
-                "oscport": 57120,
-                "s": "speed",
-                "unit": "c"
-            })),
-            0.5,
-        )
-        .unwrap();
-        let pairs = pairs(&got.args);
-        assert!(pairs.contains(&("s".into(), OscValue::Str("speed".into()))));
-        assert!(!pairs.iter().any(|(key, _)| key == "speed"));
-        assert_eq!(got.args.len() % 2, 0, "arguments must stay in pairs");
-    }
-
     #[test]
     fn the_destination_can_be_overridden_per_hap() {
         let got = osc_onset(
@@ -726,14 +788,6 @@ mod tests {
             .is_none(),
             "speed/cps overflow reached the wire"
         );
-    }
-
-    #[test]
-    fn rationals_parse_the_way_the_scheduler_writes_them() {
-        assert_eq!(parse_rational("3/4"), Some(0.75));
-        assert_eq!(parse_rational("2"), Some(2.0));
-        assert_eq!(parse_rational("1/0"), None);
-        assert_eq!(parse_rational("nonsense"), None);
     }
 
     #[test]

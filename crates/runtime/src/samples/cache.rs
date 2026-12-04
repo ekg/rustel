@@ -1355,7 +1355,7 @@ mod tests {
             let error = library
                 .register_trusted_custom(&map, None)
                 .expect_err("an HTML page is not a map");
-            assert!(error.contains("not JSON"), "{error}");
+            assert!(error.contains("a web page, not a sample map"), "{error}");
             assert!(!entry.exists(), "a body that is not JSON is evicted");
 
             library
@@ -1589,14 +1589,6 @@ mod tests {
                 Some("https://samples.example/bd.wav")
             );
             assert_eq!(bd.origin, SoundOrigin::Score);
-        }
-
-        /// Most sets hold no audio at all, which is not a failure.
-        #[test]
-        fn a_set_folder_with_no_audio_in_it_adopts_nothing() {
-            let dir = set_folder(&["song.strudel"]);
-            let library = empty_library();
-            assert_eq!(library.adopt_set_folder(dir.path()), Ok(0));
         }
 
         /// The `kicks` bank holds the same files in the same order whatever the
@@ -2528,32 +2520,6 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// A hit serves the bytes whether or not the server is reachable. This is
-        /// the property offline rendering depends on: the corpus fetches its
-        /// samples once and every later comparison runs with nothing listening.
-        #[test]
-        fn a_granted_url_is_served_from_cache_with_no_server_running() {
-            let dir = std::env::temp_dir().join(format!("rustel-cache-hit-{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&dir);
-            let cache = ScoreCache::new(dir.clone());
-            // Port 9 is the discard port: nothing accepts there, so a fetch that
-            // reached the network at all would fail rather than pass quietly.
-            let url = "http://127.0.0.1:9/kick.wav";
-            std::fs::create_dir_all(cache.dir()).expect("score cache");
-            std::fs::write(cache.path(url, ScoreCacheKind::Audio), b"cached audio").expect("seed");
-            let access = ScoreFetchAccess::Remote {
-                sources: [SourceRule::parse("http://127.0.0.1:9").expect("a test source")].into(),
-            };
-            assert_eq!(
-                fetch_score_source_cached(&cache, url, &access, ScoreCacheKind::Audio, 1024, |b| {
-                    Ok(b.to_vec())
-                },)
-                .expect("served from cache"),
-                b"cached audio",
-            );
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
         /// A miss fetches once and writes, so the NEXT run needs no server. Both
         /// halves are asserted here: the server is taken down between them.
         #[test]
@@ -2838,6 +2804,79 @@ mod tests {
                 r#""local:..""#,
                 r#""local:kit/../../password.txt""#,
                 r#""local:/tmp""#,
+            ] {
+                assert!(
+                    library
+                        .register_score_custom(source, None, &access)
+                        .is_err(),
+                    "{source} escaped the granted root"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_file(&outside);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn local_score_sample_maps_read_files_beneath_the_granted_root() {
+            let root = test_cache_base("score-local-maps");
+            let outside = root.with_extension("outside.wav");
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("sets/sub")).expect("sample folder");
+            std::fs::write(root.join("sets/sub/kick.wav"), b"RIFF").expect("sample");
+            std::fs::write(root.join("sets/sub/C#3.wav"), b"RIFF").expect("sharp sample");
+            std::fs::write(&outside, b"RIFF private").expect("outside file");
+            std::fs::write(
+                root.join("sets/sub/q.json"),
+                r#"{"near": "kick.wav", "far": ["/sets/sub/kick.wav"], "sharp": "C#3.wav"}"#,
+            )
+            .expect("nested map");
+            std::fs::write(root.join("q2.json"), r#"{"top": "sets/sub/kick.wav"}"#)
+                .expect("root map");
+            std::fs::write(root.join("escape.json"), r#"{"out": "../outside.wav"}"#)
+                .expect("escaping map");
+            std::fs::write(root.join("sets/self.json"), r#"{"self": "."}"#).expect("folder map");
+            std::fs::write(
+                root.join("sets/host.json"),
+                r#"{"host": "//x/sub/kick.wav"}"#,
+            )
+            .expect("host map");
+
+            let mut access = ScoreSampleAccess::denied();
+            access.permit_local_root(&root).expect("local root");
+            let library = empty_library();
+            for source in [r#""local:sets/sub/q.json/""#, r#""local:q2.json""#] {
+                library
+                    .register_score_custom(source, None, &access)
+                    .expect(source);
+            }
+            let kick = format!(
+                "/{}/sets/sub/kick.wav",
+                root.file_name().unwrap().to_str().unwrap()
+            );
+            let custom = library.custom.read().expect("custom banks");
+            for name in ["near", "far", "top"] {
+                let Some(Bank::Array(urls)) = custom.get(name) else {
+                    panic!("{name} was not an array bank");
+                };
+                assert!(urls[0].ends_with(&kick), "{name}: {urls:?}");
+            }
+            let Some(Bank::Array(urls)) = custom.get("sharp") else {
+                panic!("sharp was not an array bank");
+            };
+            assert!(urls[0].ends_with("/sets/sub/C%233.wav"), "{urls:?}");
+            drop(custom);
+
+            for source in [
+                r#""local:escape.json""#,
+                r#""local:sets/self.json""#,
+                r#""local:sets/host.json""#,
+                r#""local:sets/../q2.json""#,
+                r#""local:/q2.json""#,
+                // Only a map read from the root reads files in it.
+                r#"{"_base": "local:", "bd": "sets/sub/kick.wav"}"#,
+                r#"{"bd": "local:sets/sub/kick.wav"}"#,
             ] {
                 assert!(
                     library

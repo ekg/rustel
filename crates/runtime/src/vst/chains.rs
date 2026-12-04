@@ -1815,6 +1815,10 @@ impl Batch {
         };
         let mut places: HashMap<ChainOwner, usize> = HashMap::new();
         for (value, sounds) in notes {
+            if value.is_group_update() {
+                batch.notes.push(None);
+                continue;
+            }
             let crate::ValueJson::Raw(value) = value else {
                 batch.notes.push(None);
                 continue;
@@ -2118,6 +2122,24 @@ impl RenderPlan {
                 .controls(*key, request.params)),
             Err(reason) => Err(reason.clone()),
         })
+    }
+
+    /// Resolves a parameter or mapped MIDI controller name on a plugin already
+    /// loaded by this render plan.
+    pub(crate) fn insert_param(
+        &self,
+        name: &str,
+        instrument: bool,
+        param: &str,
+    ) -> Option<(u32, f64)> {
+        let wanted = canonical(name);
+        let (_, key) = self.keys.iter().find(|(known, _)| {
+            known.instrument == instrument && canonical(&known.name) == wanted
+        })?;
+        let Ok(key) = key else {
+            return None;
+        };
+        self.plugins.get(&key.plugin)?.param_with_default(param)
     }
 
     /// Gives each stage of the chain of a converted note the latency the
@@ -3341,7 +3363,10 @@ mod tests {
             cps: None,
             value: crate::ValueJson::Raw(value.clone()),
             value_show: String::new(),
+            non_finite_pitch: None,
             log_line: None,
+            suppress_local_audio: false,
+            is_part_update: false,
         }
     }
 
@@ -4492,7 +4517,7 @@ mod tests {
         let ott = Value::object(vec![("name".into(), Value::Str("ott".into()))]);
         let note = vec![
             ("s".into(), Value::Str("sine".into())),
-            ("vst".into(), Value::List(vec![ott])),
+            ("vst".into(), Value::list(vec![ott])),
         ];
         session
             .set_pattern(rustel_core::pure(Value::object(note)))

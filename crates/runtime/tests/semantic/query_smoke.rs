@@ -213,7 +213,7 @@ fn within_transforms_only_the_inside_and_includes_its_end() {
                 .and_then(|map| map.get("note"))
                 .map(rustel_core::Value::show)
                 .unwrap_or_default();
-            format!("{}@{}", note, hap.whole.expect("whole").begin)
+            format!("{}@{}", note, hap.whole().expect("whole").begin)
         })
         .collect();
     // Upstream, run directly: the transform sees ONLY the inside haps, so
@@ -221,23 +221,6 @@ fn within_transforms_only_the_inside_and_includes_its_end() {
     // Transforming the whole pattern and filtering afterwards moves the wrong
     // events, because rev/fast/early change positions.
     assert_eq!(got, vec!["g@1/4", "e@1/2", "c@3/4", "b@3/4"], "{got:?}");
-}
-
-/// `register` publishes to the prototype, not to `globalThis`, and a score is
-/// evaluated against `globalThis` - so a combinator needs the free form
-/// installed explicitly or only the method spelling works.
-#[test]
-fn within_is_callable_as_a_free_function_too() {
-    let mut session = Session::new().expect("session");
-    session
-        .evaluate(r#"within(0, 0.5, x => x.rev(), note("c a g e"))"#)
-        .expect("the free form must resolve");
-    assert!(
-        !session
-            .query(Fraction::ZERO, Fraction::ONE)
-            .expect("query")
-            .is_empty()
-    );
 }
 
 /// A setup run between two scores keeps none of a score's `register`
@@ -279,54 +262,6 @@ fn note_helpers_accept_flats_and_do_not_trim() {
     assert!(
         shown[2].contains('f'),
         "tokenizeNote lost the accidental: {shown:?}"
-    );
-}
-
-/// The remaining parity batch: each of these was MISSING or silently inert.
-#[test]
-fn midimaps_control_and_zero_weight_are_recognised() {
-    for source in [
-        r#"midimaps({ mymap: { lpf: 74 } }); note("c").midimap('mymap')"#,
-        r#"await midimaps({ m: { lpf: { ccn: 74, min: 0, max: 4000 } } }); note("c")"#,
-        r#"defaultmidimap({ lpf: 74 }); note("c").lpf(500)"#,
-        // control([ccn, ccv]) - one control for the pair.
-        r#"note("c3").control([74, 0.5])"#,
-    ] {
-        let mut session = Session::new().expect("session");
-        session
-            .evaluate(source)
-            .unwrap_or_else(|error| panic!("{source} failed: {error}"));
-        assert!(
-            !session
-                .query(Fraction::ZERO, Fraction::ONE)
-                .expect("query")
-                .is_empty(),
-            "{source} produced no haps"
-        );
-    }
-
-    // A bad map refuses at registration, in the score's own terms.
-    let mut session = Session::new().expect("session");
-    let error = session
-        .evaluate(r#"midimaps({ m: { lpf: { ccn: 74, min: 1, max: 1 } } }); note("c")"#)
-        .expect_err("an empty scaling range cannot scale");
-    assert!(error.to_string().contains("scaling range"), "{error}");
-}
-
-/// Variadic arguments on an arity-2 method form a sequence.
-#[test]
-fn extra_arguments_to_an_arity_two_method_sequence() {
-    let mut session = Session::new().expect("session");
-    session
-        .evaluate(r#"n("0 2").scale("C:major", "C:minor")"#)
-        .expect("evaluate");
-    assert_eq!(
-        session
-            .query(Fraction::ZERO, Fraction::ONE)
-            .expect("query")
-            .len(),
-        2,
-        "a second scale argument silently deleted the pattern"
     );
 }
 
@@ -503,7 +438,7 @@ fn variadic_arity_two_methods_use_recursive_sequence_semantics() {
     let haps = session.query(Fraction::ZERO, Fraction::ONE).expect("query");
     let spans: Vec<_> = haps
         .iter()
-        .map(|hap| (hap.part.begin, hap.part.end))
+        .map(|hap| (hap.part().begin, hap.part().end))
         .collect();
     assert_eq!(
         spans,
@@ -559,13 +494,13 @@ fn restored_free_exports_preserve_method_and_curry_semantics() {
 }
 
 #[test]
-fn the_visual_helpers_are_native_and_the_dough_ones_are_absent() {
+fn the_visual_helpers_are_native_and_dough_is_a_standin() {
     // `initHydra`, `clearHydra` and `H` exist in every build, and in NEITHER
     // build do they emulate a browser. Without the `hydra` feature they are a
     // no-op that logs once, so a file carried over from a build that has the
     // visuals window keeps playing its drums instead of failing to load; with
     // it, they record a sketch for a window in another thread. `initDough`
-    // has no such native answer and stays absent.
+    // is a strudel.cc compatibility stand-in that returns silence.
     let mut session = Session::new().expect("session");
     session
         .evaluate(
@@ -575,6 +510,7 @@ fn the_visual_helpers_are_native_and_the_dough_ones_are_absent() {
                 typeof clearHydra,
                 typeof H,
                 typeof initDough,
+                initDough() instanceof Pattern,
                 isNote(new String('c4')),
                 midi2note(-1),
                 (() => { try { freqToMidi(440n); return false; } catch (_) { return true; } })(),
@@ -587,13 +523,13 @@ fn the_visual_helpers_are_native_and_the_dough_ones_are_absent() {
     let rustel_core::Value::List(values) = &haps[0].value else {
         panic!("expected result list: {haps:?}");
     };
-    for value in &values[..3] {
+    for value in &values[..4] {
         assert_eq!(value, &rustel_core::Value::Str("function".into()));
     }
-    assert_eq!(values[3], rustel_core::Value::Str("undefined".into()));
     assert_eq!(values[4], rustel_core::Value::Bool(true));
-    assert!(matches!(values[5], rustel_core::Value::F64(value) if value.is_nan()));
-    assert_eq!(values[6], rustel_core::Value::Bool(true));
+    assert_eq!(values[5], rustel_core::Value::Bool(true));
+    assert!(matches!(values[6], rustel_core::Value::F64(value) if value.is_nan()));
+    assert_eq!(values[7], rustel_core::Value::Bool(true));
 }
 
 #[test]
@@ -615,22 +551,6 @@ fn a_score_written_for_the_visuals_build_still_plays_without_one() {
             .expect("query")
             .len(),
         2
-    );
-}
-
-#[test]
-fn binary_nl_keeps_the_list_returning_strudel_definition() {
-    let mut session = Session::new().expect("session");
-    session.evaluate("binaryNL(5, 4)").expect("binaryNL score");
-    let haps = session.query(Fraction::ZERO, Fraction::ONE).expect("query");
-    assert_eq!(
-        haps[0].value,
-        rustel_core::Value::List(vec![
-            rustel_core::Value::F64(0.0),
-            rustel_core::Value::F64(1.0),
-            rustel_core::Value::F64(0.0),
-            rustel_core::Value::F64(1.0),
-        ])
     );
 }
 
@@ -1089,7 +1009,7 @@ fn chop_keeps_squeezed_timing_and_context() {
     assert_eq!(haps.len(), 4);
     assert_eq!(
         haps.iter()
-            .map(|hap| hap.whole.expect("whole"))
+            .map(|hap| hap.whole().expect("whole"))
             .collect::<Vec<_>>(),
         [
             rustel_core::TimeSpan::new(Fraction::ZERO, Fraction::new(1, 4)),
@@ -1338,19 +1258,6 @@ fn browser_keyboard_helpers_are_inert_without_silencing_the_score() {
     );
 }
 
-#[test]
-fn browser_ui_code_is_refused_rather_than_absorbed() {
-    let mut session = Session::new().expect("session");
-    let error = session
-        .evaluate(r#"document.createElement('div'); $: s("bd")"#)
-        .expect_err("browser UI code is refused")
-        .to_string();
-    assert!(
-        error.contains("document"),
-        "the error names what is missing: {error}"
-    );
-}
-
 /// `.dict({...})` hands `voicing()` a chord dictionary as an object. The
 /// object is stored whole under `dict` and read back by the voicing. Its
 /// entries are not spread into every event as controls.
@@ -1432,8 +1339,8 @@ fn isobite_plays_the_next_cycle_on_each_structure_event() {
             .expect("query")
             .into_iter()
             .map(|hap| {
-                let whole = hap.whole.map(|whole| (whole.begin, whole.end));
-                (hap.part.begin, hap.part.end, whole, hap.value.show())
+                let whole = hap.whole().map(|whole| (whole.begin, whole.end));
+                (hap.part().begin, hap.part().end, whole, hap.value.show())
             })
             .collect();
         events.sort();

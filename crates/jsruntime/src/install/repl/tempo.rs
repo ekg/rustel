@@ -1,8 +1,4 @@
 use super::*;
-use rquickjs::{
-    class::{JsCell, JsClass, Readable},
-    function::Params,
-};
 
 #[derive(Clone, Copy)]
 enum TempoUnit {
@@ -19,7 +15,7 @@ struct NativeTempoSetter<'js> {
     #[qjs(skip_trace)]
     lane: bool,
     #[qjs(skip_trace)]
-    transaction: Rc<RefCell<Option<ScoreEffects>>>,
+    transaction: Rc<RefCell<EffectTransaction>>,
     #[qjs(skip_trace)]
     policy: Rc<Cell<EffectPolicy>>,
     #[qjs(skip_trace)]
@@ -52,25 +48,10 @@ impl<'js> NativeTempoSetter<'js> {
     }
 }
 
-impl<'js> JsClass<'js> for NativeTempoSetter<'js> {
-    const NAME: &'static str = "NativeTempoSetter";
-    const KIND: rquickjs::class::ClassKind = rquickjs::class::ClassKind::Callable;
-    type Mutable = Readable;
-
-    fn prototype(ctx: &Ctx<'js>) -> rquickjs::Result<Option<rquickjs::Object<'js>>> {
-        Ok(Some(Function::prototype(ctx.clone())))
-    }
-
-    fn constructor(
-        _ctx: &Ctx<'js>,
-    ) -> rquickjs::Result<Option<rquickjs::function::Constructor<'js>>> {
-        Ok(None)
-    }
-
-    fn call<'a>(
-        this: &JsCell<'js, Self>,
-        params: Params<'a, 'js>,
-    ) -> rquickjs::Result<rquickjs::Value<'js>> {
+impl_callable_js_class!(
+    NativeTempoSetter<'js>,
+    "NativeTempoSetter",
+    |this, params| {
         let argument = params
             .arg(0)
             .unwrap_or_else(|| common::undefined(params.ctx()));
@@ -114,7 +95,7 @@ impl<'js> JsClass<'js> for NativeTempoSetter<'js> {
         )?;
         Ok(state.silence.clone())
     }
-}
+);
 
 /// The free `cps(pattern)` form: a lane of `{cps: value}` haps. The
 /// scheduler changes the tempo at the onset of each.
@@ -228,9 +209,9 @@ fn setter<'js>(
             silence,
             unit,
             lane,
-            transaction: runtime.effect_transaction.clone(),
-            policy: runtime.effect_policy.clone(),
-            refusal: runtime.effect_policy_refusal.clone(),
+            transaction: runtime.bridge().effect_transaction.clone(),
+            policy: runtime.bridge().effect_policy.clone(),
+            refusal: runtime.bridge().effect_policy_refusal.clone(),
         },
     )
     .map_err(|error| error.to_string())?
@@ -286,6 +267,14 @@ pub(super) fn install<'js>(
         globals
             .set(name, function.clone())
             .map_err(|error| error.to_string())?;
+        let per_minute = name.ends_with("pm");
+        record_builtin_global(
+            ctx,
+            name,
+            function.clone().into_value(),
+            BuiltinGlobal::Tempo { per_minute },
+        )
+        .map_err(|error| error.to_string())?;
         scope
             .set(name, function)
             .map_err(|error| error.to_string())?;
@@ -299,18 +288,26 @@ pub(super) fn install<'js>(
     globals
         .set("cps", lane.clone())
         .map_err(|error| error.to_string())?;
+    record_builtin_global(
+        ctx,
+        "cps",
+        lane.clone().into_value(),
+        BuiltinGlobal::Tempo { per_minute: false },
+    )
+    .map_err(|error| error.to_string())?;
     scope
         .set("cps", lane.clone())
         .map_err(|error| error.to_string())?;
     canonical.set(6, lane).map_err(|error| error.to_string())?;
     // `getCps()` reads the tempo that `setCps` staged in this evaluation,
     // or else the tempo that plays.
-    let staged = runtime.effect_transaction.clone();
-    let playing = runtime.cps.clone();
+    let bridge = runtime.bridge();
+    let staged = bridge.effect_transaction.clone();
+    let playing = bridge.cps.clone();
     let get_cps = Function::new(ctx.clone(), move || {
         staged
             .borrow()
-            .as_ref()
+            .written()
             .and_then(|effects| effects.cps)
             .unwrap_or_else(|| playing.get())
     })

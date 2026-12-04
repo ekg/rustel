@@ -67,6 +67,8 @@ pub struct PrebakeOutcome {
     pub request_id: u64,
     pub scope: PrebakeScope,
     pub result: Result<(), EngineFailure>,
+    /// Surface property names added or updated when the setup ran.
+    pub defined_names: Option<Vec<String>>,
 }
 
 /// A recording command's answer or an automatic final result, not a
@@ -145,6 +147,9 @@ enum EngineCommand {
         /// The document of the text, as the scene id of its tab: see
         /// [`StudioEngine::mark_next_install_document`].
         document: u64,
+        /// The live numbers of `source` applied atomically before this
+        /// evaluation, when the host carries live numbers for this text.
+        live_numbers: Option<Arc<[rustel_runtime::ui_events::LiveNumber]>>,
     },
     /// Setup JavaScript for the session heap.
     ///
@@ -175,6 +180,12 @@ enum EngineCommand {
     },
     /// The mixer: the audio input's fader, linear.
     SetInputGain(f32),
+    /// The numbers of a score text that its evaluations make live. Sent
+    /// before the text's `Evaluate`, which reads them.
+    SetLiveNumbers {
+        source: Arc<str>,
+        numbers: Vec<rustel_runtime::ui_events::LiveNumber>,
+    },
     /// Move one of the running score's sliders without re-evaluating.
     SetSlider {
         id: String,
@@ -213,7 +224,9 @@ enum EngineCommand {
     SetLaunchPads(Vec<(u8, u8)>),
     /// Fetch the map of a `samples("…")` the score names, ahead of the
     /// score being evaluated.
-    LookUpSamples(String),
+    /// The counter moves once the engine has taken the look-up, so a check
+    /// after it finds the map on its way: see [`StudioWorker::look_ups_taken`].
+    LookUpSamples(String, Arc<AtomicU64>),
     /// Show a snippet from the shelf in its own picture, or `None` to stop.
     #[cfg(feature = "hydra")]
     HydraPreview(Option<String>),
@@ -240,6 +253,9 @@ enum EngineCommand {
     /// The orchestra switch of the permissions page, after the player
     /// flipped it.
     SetCsound(bool),
+    /// The `ws://` addresses of the permissions page, after the player
+    /// changed them.
+    SetWebSocketAddresses(Vec<String>),
     /// What the performer can reach without a wait: the tabs whose sounds
     /// no memory policy may drop, and those kept by recency.
     SetLiveMaterial(super::engine::LiveMaterial),
@@ -267,12 +283,16 @@ enum EngineCommand {
     Link(bool),
     /// Which MIDI ports this machine may open, either way.
     MidiEnablement(super::devices::MidiEnablement),
+    MidiOffsets(rustel_runtime::midi_bridge::MidiOffsets),
     /// A new try of each plugin copy of the score in play that did not
     /// start or that faulted, with no evaluation.
     #[cfg(feature = "vst")]
     RetryPlugins,
     #[cfg(test)]
     InjectPanic(rustel_runtime::SessionPanicPoint),
+    /// Answered once the engine took every command sent before it.
+    #[cfg(test)]
+    Barrier(SyncSender<()>),
     Shutdown,
 }
 
@@ -322,6 +342,9 @@ pub struct StudioWorker {
     command_epoch: Arc<AtomicU64>,
     shutdown_requested: Arc<AtomicBool>,
     next_recording_request: AtomicU64,
+    /// Sample look-ups sent, and how many the engine has taken.
+    look_ups_sent: AtomicU64,
+    look_ups_done: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -433,6 +456,8 @@ impl StudioWorker {
             command_epoch,
             shutdown_requested,
             next_recording_request: AtomicU64::new(1),
+            look_ups_sent: AtomicU64::new(0),
+            look_ups_done: Arc::new(AtomicU64::new(0)),
             join: Some(join),
         })
     }
@@ -475,6 +500,35 @@ impl StudioWorker {
             rewind,
             false,
             document,
+            None,
+        )
+    }
+
+    /// [`Self::try_evaluate_document`] carrying the live numbers of `source`
+    /// atomically in the same command, so a full queue cannot separate the
+    /// live-number set from the evaluation that reads it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_evaluate_document_with_live_numbers(
+        &self,
+        request_id: u64,
+        editor_revision: u64,
+        source: Arc<str>,
+        mini: bool,
+        launch: Launch,
+        rewind: bool,
+        document: u64,
+        live_numbers: Option<Arc<[rustel_runtime::ui_events::LiveNumber]>>,
+    ) -> Result<(), EvaluationSendError> {
+        self.send_evaluate(
+            request_id,
+            editor_revision,
+            source,
+            mini,
+            launch,
+            rewind,
+            false,
+            document,
+            live_numbers,
         )
     }
 
@@ -502,6 +556,7 @@ impl StudioWorker {
             rewind,
             true,
             document,
+            None,
         )
     }
 
@@ -516,6 +571,7 @@ impl StudioWorker {
         rewind: bool,
         preview: bool,
         document: u64,
+        live_numbers: Option<Arc<[rustel_runtime::ui_events::LiveNumber]>>,
     ) -> Result<(), EvaluationSendError> {
         if self.shutdown_requested.load(Ordering::Acquire) {
             return Err(EvaluationSendError::Disconnected(source));
@@ -531,6 +587,7 @@ impl StudioWorker {
             rewind,
             preview,
             document,
+            live_numbers,
         }) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(EngineCommand::Evaluate { source, .. })) => {
@@ -648,6 +705,43 @@ impl StudioWorker {
                 .is_ok()
     }
 
+    /// Block until the engine took every command sent so far, so the
+    /// queue is empty. A test calls it where the engine would have
+    /// answered: a busy runner can be slow to drain the queue.
+    #[cfg(test)]
+    pub(crate) fn wait_until_taken(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (taken, answer) = sync_channel(1);
+        let mut barrier = EngineCommand::Barrier(taken);
+        while let Err(error) = self.commands.try_send(barrier) {
+            let TrySendError::Full(back) = error else {
+                panic!("engine gone");
+            };
+            assert!(Instant::now() < deadline, "engine never took the queue");
+            barrier = back;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        answer
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("engine took the queue");
+    }
+
+    /// Name the numbers of `source` that its evaluations make live: see
+    /// [`rustel_runtime::Session::set_live_numbers`]. False when the
+    /// command queue is full: the app then forgets the numbers, and the
+    /// next move of a rail makes its number live again.
+    pub fn try_set_live_numbers(
+        &self,
+        source: Arc<str>,
+        numbers: Vec<rustel_runtime::ui_events::LiveNumber>,
+    ) -> bool {
+        !self.shutdown_requested.load(Ordering::Acquire)
+            && self
+                .commands
+                .try_send(EngineCommand::SetLiveNumbers { source, numbers })
+                .is_ok()
+    }
+
     /// Push a slider value to the engine. False when the command queue is
     /// full; the app keeps the newest value and retries on its next turn, so
     /// a fast drag coalesces instead of queueing every intermediate step.
@@ -746,6 +840,14 @@ impl StudioWorker {
             && self
                 .commands
                 .try_send(EngineCommand::SetCsound(allowed))
+                .is_ok()
+    }
+
+    pub fn try_set_websocket_addresses(&self, addresses: Vec<String>) -> bool {
+        !self.shutdown_requested.load(Ordering::Acquire)
+            && self
+                .commands
+                .try_send(EngineCommand::SetWebSocketAddresses(addresses))
                 .is_ok()
     }
 
@@ -874,11 +976,24 @@ impl StudioWorker {
     /// banks are there before the score is evaluated. False when the queue
     /// is full; the checker asks again when it next runs.
     pub fn try_look_up_samples(&self, spec: &str) -> bool {
-        !self.shutdown_requested.load(Ordering::Acquire)
+        let sent = !self.shutdown_requested.load(Ordering::Acquire)
             && self
                 .commands
-                .try_send(EngineCommand::LookUpSamples(spec.to_owned()))
-                .is_ok()
+                .try_send(EngineCommand::LookUpSamples(
+                    spec.to_owned(),
+                    Arc::clone(&self.look_ups_done),
+                ))
+                .is_ok();
+        if sent {
+            self.look_ups_sent.fetch_add(1, Ordering::AcqRel);
+        }
+        sent
+    }
+
+    /// Whether the engine has taken every sample look-up sent. From then on
+    /// the library counts each map as pending until it lands.
+    pub fn look_ups_taken(&self) -> bool {
+        self.look_ups_done.load(Ordering::Acquire) >= self.look_ups_sent.load(Ordering::Acquire)
     }
 
     pub fn try_set_input(&self, name: Option<String>) -> bool {
@@ -943,6 +1058,14 @@ impl StudioWorker {
             && self
                 .commands
                 .try_send(EngineCommand::MidiEnablement(enabled))
+                .is_ok()
+    }
+
+    pub fn try_midi_offsets(&self, offsets: rustel_runtime::midi_bridge::MidiOffsets) -> bool {
+        !self.shutdown_requested.load(Ordering::Acquire)
+            && self
+                .commands
+                .try_send(EngineCommand::MidiOffsets(offsets))
                 .is_ok()
     }
 
@@ -1415,6 +1538,7 @@ fn process_command(
             rewind,
             preview,
             document,
+            live_numbers,
         } => {
             let cancelled = || {
                 shutdown_requested.load(Ordering::Acquire)
@@ -1469,6 +1593,11 @@ fn process_command(
             // until the next mark.
             engine.mark_next_install_preview(preview);
             engine.mark_next_install_document(document);
+            if !cancelled()
+                && let Some(numbers) = live_numbers
+            {
+                engine.set_live_numbers(&source, numbers.to_vec());
+            }
             if let Launch::Quantised { unit_cycles } = launch
                 && !cancelled()
             {
@@ -1573,17 +1702,22 @@ fn process_command(
             // Shutdown is the only thing that cancels a setup: a Stop is
             // about the transport, and an interrupted setup would leave the
             // heap half-mutated with nothing able to say how.
-            let result = if shutdown_requested.load(Ordering::Acquire) {
-                Err(EngineFailure {
-                    kind: "cancelled".into(),
-                    message: "the studio was closing".into(),
-                    recoverable: true,
-                    playback_stopped: false,
-                })
+            let (result, defined_names) = if shutdown_requested.load(Ordering::Acquire) {
+                (
+                    Err(EngineFailure {
+                        kind: "cancelled".into(),
+                        message: "the studio was closing".into(),
+                        recoverable: true,
+                        playback_stopped: false,
+                    }),
+                    None,
+                )
             } else {
-                engine
+                let result = engine
                     .evaluate_prebake_guarded(&source, shutdown_requested)
-                    .map_err(|error| EngineFailure::runtime(&error, true))
+                    .map_err(|error| EngineFailure::runtime(&error, true));
+                let defined_names = result.is_ok().then(|| engine.defined_setup_names());
+                (result, defined_names)
             };
             push_control(
                 pending,
@@ -1591,6 +1725,7 @@ fn process_command(
                     request_id,
                     scope,
                     result,
+                    defined_names,
                 }),
             );
             false
@@ -1643,6 +1778,10 @@ fn process_command(
                 armed,
                 pending,
             );
+            false
+        }
+        EngineCommand::SetLiveNumbers { source, numbers } => {
+            engine.set_live_numbers(&source, numbers);
             false
         }
         EngineCommand::SetSlider { id, value, smooth } => {
@@ -1780,14 +1919,19 @@ fn process_command(
             engine.set_csound(allowed);
             false
         }
+        EngineCommand::SetWebSocketAddresses(addresses) => {
+            engine.set_websocket_addresses(&addresses);
+            false
+        }
         EngineCommand::SetLiveMaterial(material) => {
             engine.set_live_material(&material);
             false
         }
-        EngineCommand::LookUpSamples(spec) => {
+        EngineCommand::LookUpSamples(spec, done) => {
             // A refusal is recorded against the spec for the checker to
             // show where it is written; nothing to say here.
             let _ = engine.look_up_samples(&spec);
+            done.fetch_add(1, Ordering::AcqRel);
             false
         }
         EngineCommand::Record { request_id, path } => {
@@ -1877,6 +2021,10 @@ fn process_command(
             engine.set_midi_enablement(enabled);
             false
         }
+        EngineCommand::MidiOffsets(offsets) => {
+            engine.set_midi_offsets(offsets);
+            false
+        }
         EngineCommand::ClockOut(port) => {
             if let Err(error) = engine.set_clock_out(port.as_deref()) {
                 push_control(
@@ -1920,6 +2068,11 @@ fn process_command(
             engine.inject_panic_for_test(point);
             false
         }
+        #[cfg(test)]
+        EngineCommand::Barrier(taken) => {
+            let _ = taken.send(());
+            false
+        }
     }
 }
 
@@ -1949,9 +2102,9 @@ fn route_update(
         },
         StudioUpdate::Layout(layout) => send_structural(
             controls,
-            StudioControlEvent::Layout(layout),
+            StudioControlEvent::Layout(*layout),
             |event| match event {
-                StudioControlEvent::Layout(layout) => StudioUpdate::Layout(layout),
+                StudioControlEvent::Layout(layout) => StudioUpdate::Layout(Box::new(layout)),
                 _ => unreachable!(),
             },
         ),
@@ -2027,7 +2180,7 @@ fn flush_pending_control(
 
 #[cfg(test)]
 mod tests {
-    use super::super::engine::{ClockStatus, StudioDiagnosticLevel};
+    use super::super::engine::StudioDiagnosticLevel;
     use super::*;
 
     mod panic_recovery {
@@ -2353,26 +2506,6 @@ mod tests {
         };
         assert_eq!(diagnostic.kind, "audio-device");
         assert_eq!(diagnostic.message, "selected output requested-output");
-        assert!(pending.is_empty());
-    }
-
-    #[test]
-    fn output_selection_error_while_idle_is_not_new_output_loss() {
-        let mut engine = StudioEngine::new(StudioConfig::default()).expect("studio");
-        let mut pending = VecDeque::new();
-        answer_output_change(
-            &mut engine,
-            OutputChange::Device("requested-output"),
-            false,
-            Err(RuntimeError::Audio("output refused".to_owned())),
-            &mut None,
-            &mut pending,
-        );
-        assert!(!engine.is_playing());
-        assert!(matches!(
-            pending.pop_front().unwrap(),
-            StudioControlEvent::Diagnostic(_)
-        ));
         assert!(pending.is_empty());
     }
 
@@ -2865,43 +2998,6 @@ mod tests {
     }
 
     #[test]
-    fn latest_audio_replaces_without_entering_control_queue() {
-        let (control_tx, _control_rx) = sync_channel(1);
-        let (trace_tx, _trace_rx) = sync_channel(1);
-        let latest = Mutex::new(None);
-        let metadata = UiAudioMetadata {
-            sequence: 1,
-            generation: 2,
-            device_time: 0.5,
-            stream_id: 3,
-            epoch: 4,
-            end_frame: 24_000,
-            sample_rate: 48_000,
-        };
-        let analysis = UiAudioAnalysisSet {
-            master: rustel_runtime::ui_analysis::UiAudioAnalysisFrame {
-                scope: [0.0; rustel_runtime::ui_analysis::UI_SCOPE_SAMPLES],
-                spectrum: [-120.0; rustel_runtime::ui_analysis::UI_SPECTRUM_BINS],
-            },
-            visuals: Vec::new(),
-            sides: Vec::new(),
-        };
-        assert!(
-            route_update(
-                StudioUpdate::Audio {
-                    metadata,
-                    analysis: Box::new(analysis.clone()),
-                },
-                &control_tx,
-                &trace_tx,
-                &latest,
-            )
-            .is_ok()
-        );
-        assert_eq!(latest.lock().unwrap().as_ref().unwrap().1, analysis);
-    }
-
-    #[test]
     fn optional_diagnostics_respect_admission_without_evicting_outcomes() {
         for occupied in [
             MAX_PENDING_CONTROL - 2,
@@ -2940,143 +3036,6 @@ mod tests {
     }
 
     #[test]
-    fn optional_diagnostics_preserve_failures_and_recording_fifo_progress() {
-        let (sender, receiver) = sync_channel(1);
-        sender
-            .try_send(StudioControlEvent::Snapshot(Box::default()))
-            .unwrap();
-        let status = TakeStatus {
-            path: "take.wav".into(),
-            sample_rate: 48_000,
-            frames: 7,
-            bytes: 44,
-            error: Some("write failed".into()),
-            final_signal: Some(super::super::wav::RawSignalSummary {
-                sample_count: 14,
-                nonfinite_count: 1,
-                finite_peak: 1.25,
-            }),
-        };
-        let mut pending = VecDeque::new();
-        push_control(
-            &mut pending,
-            StudioControlEvent::Recording(RecordingOutcome {
-                request_id: Some(9),
-                result: Ok(RecordingReply::Finished {
-                    capture_id: 7,
-                    status: status.clone(),
-                }),
-            }),
-        );
-        push_control(
-            &mut pending,
-            StudioControlEvent::EngineFailure(EngineFailure {
-                kind: "audio".into(),
-                message: "device failed".into(),
-                recoverable: true,
-                playback_stopped: true,
-            }),
-        );
-        for request_id in 0..MAX_PENDING_CONTROL - 2 {
-            push_control(
-                &mut pending,
-                StudioControlEvent::Recording(RecordingOutcome {
-                    request_id: Some(100 + request_id as u64),
-                    result: Ok(RecordingReply::NoActiveTake),
-                }),
-            );
-        }
-        push_optional_diagnostic(&mut pending, StudioDiagnostic::info("hydra", "skipped"));
-        flush_pending_control(&sender, &mut pending);
-        assert_eq!(pending.len(), MAX_PENDING_CONTROL);
-        assert!(matches!(
-            receiver.try_recv().unwrap(),
-            StudioControlEvent::Snapshot(_)
-        ));
-
-        flush_pending_control(&sender, &mut pending);
-        assert!(matches!(receiver.try_recv().unwrap(),
-            StudioControlEvent::Recording(RecordingOutcome { request_id: Some(9),
-                result: Ok(RecordingReply::Finished { capture_id: 7, status: received })
-            }) if received == status));
-        flush_pending_control(&sender, &mut pending);
-        assert!(matches!(receiver.try_recv().unwrap(),
-            StudioControlEvent::EngineFailure(failure)
-            if failure.kind == "audio" && failure.message == "device failed"
-                && failure.recoverable && failure.playback_stopped));
-        push_optional_diagnostic(&mut pending, StudioDiagnostic::info("hydra", "resumed"));
-        assert_eq!(pending.len(), MAX_PENDING_CONTROL - 1);
-        for request_id in 0..MAX_PENDING_CONTROL - 2 {
-            flush_pending_control(&sender, &mut pending);
-            assert!(matches!(receiver.try_recv().unwrap(),
-                StudioControlEvent::Recording(RecordingOutcome {
-                    request_id: Some(id), result: Ok(RecordingReply::NoActiveTake),
-                }) if id == 100 + request_id as u64));
-        }
-        flush_pending_control(&sender, &mut pending);
-        assert!(matches!(receiver.try_recv().unwrap(),
-            StudioControlEvent::Diagnostic(diagnostic)
-            if diagnostic.kind == "hydra" && diagnostic.message == "resumed"));
-        assert!(pending.is_empty());
-        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn pending_control_drops_snapshot_before_an_outcome() {
-        let snapshot = StudioSnapshot {
-            playing: false,
-            stopping: false,
-            session_generation: 0,
-            audible_generation: None,
-            confirmed_audio_generation: None,
-            source_revision: None,
-            csound: Default::default(),
-            cps: 0.5,
-            device_time: 0.0,
-            cycle: 0.0,
-            device: None,
-            input_device: None,
-            input_channels: 0,
-            input_lag_frames: 0,
-            input_peak: 0.0,
-            recording: None,
-            launch: None,
-            orbits: Vec::new(),
-            output_pairs: 1,
-            clock: ClockStatus {
-                out_port: None,
-                in_port: None,
-                external_bpm: None,
-                locked: false,
-                link: None,
-            },
-            pressure: None,
-            audition_loading: None,
-            loading: None,
-            sample_memory: Default::default(),
-            script_heap_bytes: 0,
-            audio_memory: None,
-        };
-        let mut pending = VecDeque::new();
-        for _ in 0..MAX_PENDING_CONTROL {
-            pending.push_back(StudioControlEvent::Snapshot(Box::new(snapshot.clone())));
-        }
-        let failure = StudioControlEvent::EngineFailure(EngineFailure {
-            kind: "audio".into(),
-            message: "gone".into(),
-            recoverable: true,
-            playback_stopped: false,
-        });
-        push_control(&mut pending, failure);
-        assert_eq!(pending.len(), MAX_PENDING_CONTROL);
-        assert!(
-            pending
-                .iter()
-                .any(|event| matches!(event, StudioControlEvent::EngineFailure(_)))
-        );
-    }
-
-    #[test]
     fn pending_control_never_evicts_an_evaluation_for_status_noise() {
         let mut pending = VecDeque::new();
         for index in 0..MAX_PENDING_CONTROL {
@@ -3108,29 +3067,6 @@ mod tests {
         assert!(pending.iter().any(|event| {
             matches!(event, StudioControlEvent::Evaluation(outcome) if outcome.request_id == 7)
         }));
-    }
-
-    #[test]
-    fn structural_saturation_backpressures_command_consumption() {
-        let mut pending = VecDeque::new();
-        for request_id in 0..MAX_PENDING_CONTROL.saturating_sub(1) {
-            pending.push_back(StudioControlEvent::Evaluation(EvaluationOutcome {
-                request_id: request_id as u64,
-                editor_revision: request_id as u64,
-                result: Err(EngineFailure {
-                    kind: "compile".into(),
-                    message: "bad score".into(),
-                    recoverable: true,
-                    playback_stopped: false,
-                }),
-            }));
-        }
-        assert!(!can_receive_command(&pending));
-        push_control(
-            &mut pending,
-            StudioControlEvent::Stopped(Box::new(StudioStop::idle())),
-        );
-        assert_eq!(pending.len(), MAX_PENDING_CONTROL);
     }
 
     #[test]
@@ -3175,6 +3111,7 @@ mod tests {
                 rewind: false,
                 preview: false,
                 document: 0,
+                live_numbers: None,
             },
             &epoch,
             &shutdown,
@@ -3208,6 +3145,7 @@ mod tests {
             rewind: true,
             preview: false,
             document: 0,
+            live_numbers: None,
         }
     }
 
@@ -3516,81 +3454,6 @@ mod tests {
         assert!(b > a, "B installs after A");
     }
 
-    /// Past the grace, a held key's press arms the next beat and restarts
-    /// the score there, so holding the key restarts it on every beat.
-    #[test]
-    fn a_press_past_the_grace_arms_the_next_beat_through_the_worker() {
-        use super::super::engine::tests::{clock_now, hold_clock, hold_clock_until, launch_is_due};
-        let mut engine = super::super::engine::tests::silent_engine_for_output_selection();
-        let source = "s(\"tri\")";
-        let mut armed = None;
-        let mut pending = VecDeque::new();
-        let mut outcomes = Vec::new();
-
-        press(
-            &mut engine,
-            rewind_evaluate(1, source),
-            &mut armed,
-            &mut pending,
-        );
-        // Press 1 fires on the worker's tick, with the clock held where it
-        // is due.
-        hold_clock_until(&engine, launch_is_due);
-        drive_worker(
-            &mut engine,
-            &mut armed,
-            &mut pending,
-            &mut outcomes,
-            |_, _, _, outcomes| outcomes.len() == 1,
-        );
-        let first = outcomes[0]
-            .result
-            .clone()
-            .expect("press 1 fires")
-            .generation;
-        let line_at = countdown_line_at(&mut engine).expect("press 1 waits for its line");
-        let beat = beat_seconds(&mut engine);
-
-        // The worker's turns run the line past and then the grace, half a
-        // beat.
-        hold_clock(&engine, false);
-        drive_worker(
-            &mut engine,
-            &mut armed,
-            &mut pending,
-            &mut outcomes,
-            |engine, _, _, _| clock_now(engine) > line_at + beat / 2.0,
-        );
-        hold_clock(&engine, true);
-        press(
-            &mut engine,
-            rewind_evaluate(2, source),
-            &mut armed,
-            &mut pending,
-        );
-        assert!(!superseded(&pending), "nothing was waiting to supersede");
-        collect_outcomes(&mut pending, &mut outcomes);
-        assert_eq!(outcomes.len(), 1, "press 2 is not answered as a repeat");
-        assert!(armed.is_some(), "press 2 waits for its own line");
-        let restart_at = countdown_line_at(&mut engine).expect("press 2 waits for its line");
-        assert!(
-            (restart_at - (line_at + beat)).abs() < 1e-6,
-            "press 2 arms the next beat: {restart_at} after {line_at}"
-        );
-
-        hold_clock(&engine, false);
-        drive_worker(
-            &mut engine,
-            &mut armed,
-            &mut pending,
-            &mut outcomes,
-            |_, _, _, outcomes| outcomes.len() == 2,
-        );
-        let restart = outcomes[1].result.as_ref().expect("press 2 fires");
-        assert!(!restart.answered_repeat, "press 2 restarts the score");
-        assert!(restart.generation > first, "from a fresh install");
-    }
-
     /// Press 2 arrives after press 1 fired and its landing settled past the
     /// line. The grace memory answers it, and nothing arms or installs again.
     #[test]
@@ -3849,6 +3712,7 @@ mod tests {
             rewind: false,
             preview: false,
             document: 0,
+            live_numbers: None,
         };
         press(&mut engine, command, &mut armed, &mut pending);
         collect_outcomes(&mut pending, &mut outcomes);

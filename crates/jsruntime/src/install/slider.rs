@@ -3,8 +3,7 @@
 use super::*;
 use rquickjs::{
     IntoJs,
-    class::{JsCell, JsClass, Readable},
-    function::{Args, Params, Rest},
+    function::{Args, Rest},
     object::{Accessor, Property},
 };
 use rustel_core::reference::{ReferenceEntry, ReferenceParam};
@@ -72,7 +71,7 @@ pub(crate) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
             ReferenceParam {
                 name: "id",
                 r#type: "string",
-                description: "the slider ID; calls sharing an ID share one value.",
+                description: "the slider ID, in single quotes: a double-quoted string is a mini pattern; calls sharing an ID share one value.",
             },
             ReferenceParam {
                 name: "value",
@@ -80,7 +79,7 @@ pub(crate) const REFERENCE_ENTRIES: &[ReferenceEntry] = &[
                 description: "the value assigned to this ID; later calls replace it.",
             },
         ],
-        examples: &["$: s(\"bd*4\").gain(sliderWithID(\"mix\", 0.5))"],
+        examples: &["$: s(\"bd*4\").gain(sliderWithID('mix', 0.5))"],
         tags: &["rustel", "control"],
         no_autocomplete: false,
         deprecated: false,
@@ -95,29 +94,14 @@ struct NativeSliderCell<'js> {
     id: String,
 }
 
-impl<'js> JsClass<'js> for NativeSliderCell<'js> {
-    const NAME: &'static str = "NativeSliderCell";
-    const KIND: rquickjs::class::ClassKind = rquickjs::class::ClassKind::Callable;
-    type Mutable = Readable;
-
-    fn prototype(ctx: &Ctx<'js>) -> rquickjs::Result<Option<rquickjs::Object<'js>>> {
-        Ok(Some(Function::prototype(ctx.clone())))
-    }
-
-    fn constructor(
-        _ctx: &Ctx<'js>,
-    ) -> rquickjs::Result<Option<rquickjs::function::Constructor<'js>>> {
-        Ok(None)
-    }
-
-    fn call<'a>(
-        this: &JsCell<'js, Self>,
-        _params: Params<'a, 'js>,
-    ) -> rquickjs::Result<rquickjs::Value<'js>> {
+impl_callable_js_class!(
+    NativeSliderCell<'js>,
+    "NativeSliderCell",
+    |this, _params| {
         let state = this.borrow();
         state.values.get(state.id.as_str())
     }
-}
+);
 
 fn argument<'js>(
     ctx: &Ctx<'js>,

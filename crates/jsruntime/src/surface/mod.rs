@@ -18,13 +18,6 @@ where
     f
 }
 
-pub(super) fn hr_value<F>(f: F) -> F
-where
-    F: for<'js> Fn(Ctx<'js>, rquickjs::Value<'js>) -> NativeResult<'js>,
-{
-    f
-}
-
 pub(super) fn hr_this_rest<F>(f: F) -> F
 where
     F: for<'js> Fn(
@@ -127,7 +120,16 @@ pub(crate) fn sequence_patterns(mut patterns: Vec<Pattern>) -> Pattern {
 /// and orchestra routes, scale arrays, and indexed transformers. A callback
 /// is never compiled against them.
 pub(crate) const SPECIAL_REGISTERED_METHODS: &[&str] = &[
-    "midi", "serial", "osc", "csound", "xen", "echoWith", "echowith", "stutWith", "stutwith",
+    "midi",
+    "serial",
+    "osc",
+    "superdirt",
+    "csound",
+    "xen",
+    "echoWith",
+    "echowith",
+    "stutWith",
+    "stutwith",
 ];
 
 /// Whether a registered method with `expected` inputs takes its `given`
@@ -178,15 +180,63 @@ pub(crate) fn control_arguments<T>(
     }
 }
 
-/// What a control method builds from its reified arguments.
+/// What a control method builds from its reified arguments. The receiver
+/// moves in, so a receiver that no other handle holds takes a constant
+/// control where it is.
 pub(crate) fn apply_control_method(
     spec: &rustel_core::controls::ControlSpec,
-    receiver: &Pattern,
+    receiver: Pattern,
     arguments: ControlArguments<Pattern>,
 ) -> Pattern {
     match arguments {
-        ControlArguments::Positional(parts) => spec.apply_positional(receiver, &parts),
-        ControlArguments::Single(value) => spec.apply(receiver, value),
+        ControlArguments::Positional(parts) => spec.apply_positional(&receiver, &parts),
+        ControlArguments::Single(value) => spec.apply_to(receiver, value),
+    }
+}
+
+/// The distortion shortcuts such as `diode`, each named for its algorithm.
+pub(crate) const DISTORTIONS: [&str; 8] = [
+    "soft",
+    "hard",
+    "cubic",
+    "diode",
+    "asym",
+    "fold",
+    "sinefold",
+    "chebyshev",
+];
+
+/// What `receiver.diode(amount, volume)` builds, for any algorithm of
+/// [`DISTORTIONS`]: `distort` with the algorithm after the amount (or an
+/// `amount:volume` pair), then `volume`, when given, as `distortvol` on each
+/// event, so a signal there is sampled per event.
+pub(crate) fn distort_with_algorithm(
+    receiver: Pattern,
+    amount: Pattern,
+    volume: Option<Pattern>,
+    algorithm: &'static str,
+) -> Pattern {
+    let amount = amount.fmap(
+        move |value| match rustel_core::materialize_js_value(value) {
+            Value::List(values) => {
+                let mut out = values.to_vec();
+                out.push(Value::Str(algorithm.into()));
+                Value::list(out)
+            }
+            value => Value::list(vec![value, Value::F64(1.0), Value::Str(algorithm.into())]),
+        },
+    );
+    let controls = control_registry();
+    let distorted = controls
+        .get("distort")
+        .expect("distort control")
+        .apply(&receiver, Some(amount));
+    match volume {
+        Some(volume) => controls
+            .get("distortvol")
+            .expect("distortvol control")
+            .apply(&distorted, Some(volume)),
+        None => distorted,
     }
 }
 
@@ -236,183 +286,32 @@ pub(super) fn compose_call<'js>(
     derive_wrapper(ctx, pattern, &sidecars)
 }
 
-/// Install the direct `_set` composer before the public `set` getter.
+/// Install one direct raw composer (`_set`, `_keep`, `_keepif`, `_eqt`, `_net`,
+/// `_and`, `_or`) before its public getter.
 ///
-/// Unlike registered raw combinators, this method closes over the composer
-/// operation and maps the strict receiver directly.  Keeping the factory in
-/// JavaScript preserves the anonymous, length-one, constructible function and
-/// the lexical arrow callback exposed to a replaced `fmap`.
-pub(super) fn install_raw_set<'js>(
+/// Each composer gets its own JavaScript IIFE so ECMAScript identity,
+/// truthiness, and reflection shape (`function (value) { return this.fmap(...); }`)
+/// stay inside a dedicated lexical closure without routing through native
+/// value coercion.
+pub(super) fn install_raw_composer<'js>(
     ctx: &Ctx<'js>,
     proto: &rquickjs::Object<'js>,
+    name: &str,
+    op_expr: &str,
 ) -> Result<(), String> {
-    let raw_set: rquickjs::Function = ctx
-        .eval(
-            r#"(function () {
-                 "use strict";
-                 const op = (a, b) => b;
-                 return function (value) {
-                   return this.fmap((x) => op(x, value));
-                 };
-               })()"#,
-        )
+    let source = format!(
+        "(function () {{\n\
+           \"use strict\";\n\
+           const op = {op_expr};\n\
+           return function (value) {{\n\
+             return this.fmap((x) => op(x, value));\n\
+           }};\n\
+         }})()"
+    );
+    let func: rquickjs::Function = ctx
+        .eval(source)
         .map_err(|error| describe_js_error(ctx, error))?;
-    proto
-        .set("_set", raw_set)
-        .map_err(|error| error.to_string())
-}
-
-/// Install the direct `_keep` composer before the public `keep` getter.
-///
-/// This intentionally remains a separate factory from `_set`: each composer
-/// keeps its own lexical operation while exposing the same strict,
-/// anonymous, length-one mapping function on the prototype.
-pub(super) fn install_raw_keep<'js>(
-    ctx: &Ctx<'js>,
-    proto: &rquickjs::Object<'js>,
-) -> Result<(), String> {
-    let raw_keep: rquickjs::Function = ctx
-        .eval(
-            r#"(function () {
-                 "use strict";
-                 const op = (a) => a;
-                 return function (value) {
-                   return this.fmap((x) => op(x, value));
-                 };
-               })()"#,
-        )
-        .map_err(|error| describe_js_error(ctx, error))?;
-    proto
-        .set("_keep", raw_keep)
-        .map_err(|error| error.to_string())
-}
-
-/// Install the direct `_keepif` composer before the public `keepif`
-/// getter.
-///
-/// Its lexical operation is deliberately kept separate from `_set` and
-/// `_keep`: JavaScript ToBoolean selects the exact mapper input or one
-/// `undefined` value without turning that hap into silence.
-pub(super) fn install_raw_keepif<'js>(
-    ctx: &Ctx<'js>,
-    proto: &rquickjs::Object<'js>,
-) -> Result<(), String> {
-    let raw_keepif: rquickjs::Function = ctx
-        .eval(
-            r#"(function () {
-                 "use strict";
-                 const op = (a, b) => (b ? a : undefined);
-                 return function (value) {
-                   return this.fmap((x) => op(x, value));
-                 };
-               })()"#,
-        )
-        .map_err(|error| describe_js_error(ctx, error))?;
-    proto
-        .set("_keepif", raw_keepif)
-        .map_err(|error| error.to_string())
-}
-
-/// Install the direct strict-equality `_eqt` composer before the
-/// public `eqt` getter.
-///
-/// The comparison must execute inside the lexical JavaScript mapper.  Routing
-/// it through the native public composer would structurally compare or
-/// materialise values that must compare by exact JavaScript identity.
-pub(super) fn install_raw_eqt<'js>(
-    ctx: &Ctx<'js>,
-    proto: &rquickjs::Object<'js>,
-) -> Result<(), String> {
-    let raw_eqt: rquickjs::Function = ctx
-        .eval(
-            r#"(function () {
-                 "use strict";
-                 const op = (a, b) => a === b;
-                 return function (value) {
-                   return this.fmap((x) => op(x, value));
-                 };
-               })()"#,
-        )
-        .map_err(|error| describe_js_error(ctx, error))?;
-    proto
-        .set("_eqt", raw_eqt)
-        .map_err(|error| error.to_string())
-}
-
-/// Install the direct strict-inequality `_net` composer before the
-/// public `net` getter.
-///
-/// Keep this as a separate JavaScript factory: the lexical `!==` comparison
-/// must observe exact JavaScript identity without native materialisation or a
-/// shared callback changing the raw function's closure and reflection shape.
-pub(super) fn install_raw_net<'js>(
-    ctx: &Ctx<'js>,
-    proto: &rquickjs::Object<'js>,
-) -> Result<(), String> {
-    let raw_net: rquickjs::Function = ctx
-        .eval(
-            r#"(function () {
-                 "use strict";
-                 const op = (a, b) => a !== b;
-                 return function (value) {
-                   return this.fmap((x) => op(x, value));
-                 };
-               })()"#,
-        )
-        .map_err(|error| describe_js_error(ctx, error))?;
-    proto
-        .set("_net", raw_net)
-        .map_err(|error| error.to_string())
-}
-
-/// Install the direct logical-AND `_and` composer before the public
-/// `and` getter.
-///
-/// Keep this operation in its own JavaScript factory so ECMAScript truthiness
-/// and exact operand selection happen inside the fresh lexical mapper before
-/// bridge materialisation, without routing through native public coercion.
-pub(super) fn install_raw_and<'js>(
-    ctx: &Ctx<'js>,
-    proto: &rquickjs::Object<'js>,
-) -> Result<(), String> {
-    let raw_and: rquickjs::Function = ctx
-        .eval(
-            r#"(function () {
-                 "use strict";
-                 const op = (a, b) => a && b;
-                 return function (value) {
-                   return this.fmap((x) => op(x, value));
-                 };
-               })()"#,
-        )
-        .map_err(|error| describe_js_error(ctx, error))?;
-    proto
-        .set("_and", raw_and)
-        .map_err(|error| error.to_string())
-}
-
-/// Install the direct logical-OR `_or` composer before the public
-/// `or` getter.
-///
-/// Keep operand selection inside its own JavaScript mapper so truthiness is
-/// applied before bridge materialisation, without routing selection through
-/// the native public composer.
-pub(super) fn install_raw_or<'js>(
-    ctx: &Ctx<'js>,
-    proto: &rquickjs::Object<'js>,
-) -> Result<(), String> {
-    let raw_or: rquickjs::Function = ctx
-        .eval(
-            r#"(function () {
-                 "use strict";
-                 const op = (a, b) => a || b;
-                 return function (value) {
-                   return this.fmap((x) => op(x, value));
-                 };
-               })()"#,
-        )
-        .map_err(|error| describe_js_error(ctx, error))?;
-    proto.set("_or", raw_or).map_err(|error| error.to_string())
+    proto.set(name, func).map_err(|error| error.to_string())
 }
 
 /// Install one composer as a prototype **getter** returning a callable object.
@@ -428,16 +327,41 @@ pub(super) fn install_raw_or<'js>(
 /// alignment methods, and it must close over `pat`. QuickJS cannot express
 /// "callable object with properties" from Rust directly, so the callable is
 /// built in JS from a Rust-provided table - the bodies are still native.
-pub(super) fn install_composer<'js>(
-    ctx: &Ctx<'js>,
-    proto: &rquickjs::Object<'js>,
-    op: rustel_core::compose::ComposeOp,
-    alignments: rquickjs::Object<'js>,
-    default_apply: rquickjs::Function<'js>,
-) -> Result<(), String> {
-    let make: rquickjs::Function = ctx
-        .eval(
-            r#"(function (alignments, defaultApply) {
+/// The JavaScript helpers that every combinator and composer install uses.
+///
+/// Each is the same source for every install, so one realm compiles each
+/// once. A helper closes over nothing and is never exposed: every call still
+/// makes fresh functions, so what a score sees does not change.
+pub(super) struct InstallHelpers<'js> {
+    /// Makes the curried free function of a combinator.
+    curry: rquickjs::Function<'js>,
+    /// Makes the getter of a composer.
+    composer: rquickjs::Function<'js>,
+    /// Defines a configurable getter property.
+    define_getter: rquickjs::Function<'js>,
+}
+
+impl<'js> InstallHelpers<'js> {
+    pub(super) fn compile(ctx: &Ctx<'js>) -> Result<Self, String> {
+        let compile = |source: &str| -> Result<rquickjs::Function<'js>, String> {
+            ctx.eval(source).map_err(|e: rquickjs::Error| e.to_string())
+        };
+        Ok(Self {
+            curry: compile(
+                r#"(function (raw, arity, name) {
+                 const make = (collected) => {
+                   const f = (...more) => {
+                     const args = collected.concat(more);
+                     return args.length >= arity ? raw(...args) : make(args);
+                   };
+                   f.__rustel_combinator = { name, args: collected };
+                   return f;
+                 };
+                 return make([]);
+               })"#,
+            )?,
+            composer: compile(
+                r#"(function (alignments, defaultApply) {
                  return function () {
                    const pat = this;
                    const wrapper = (...other) => defaultApply.apply(pat, other);
@@ -447,19 +371,30 @@ pub(super) fn install_composer<'js>(
                    return wrapper;
                  };
                })"#,
-        )
-        .map_err(|e| e.to_string())?;
-    let getter: rquickjs::Function = make
-        .call((alignments, default_apply))
-        .map_err(|e: rquickjs::Error| e.to_string())?;
-    let define: rquickjs::Function = ctx
-        .eval(
-            r#"(function (target, name, getter) {
+            )?,
+            define_getter: compile(
+                r#"(function (target, name, getter) {
                  Object.defineProperty(target, name, { get: getter, configurable: true });
                })"#,
-        )
-        .map_err(|e| e.to_string())?;
-    define
+            )?,
+        })
+    }
+}
+
+pub(super) fn install_composer<'js>(
+    ctx: &Ctx<'js>,
+    helpers: &InstallHelpers<'js>,
+    proto: &rquickjs::Object<'js>,
+    op: rustel_core::compose::ComposeOp,
+    alignments: rquickjs::Object<'js>,
+    default_apply: rquickjs::Function<'js>,
+) -> Result<(), String> {
+    let getter: rquickjs::Function = helpers
+        .composer
+        .call((alignments, default_apply))
+        .map_err(|e: rquickjs::Error| e.to_string())?;
+    helpers
+        .define_getter
         .call::<_, ()>((proto.clone(), op.name(), getter.clone()))
         .map_err(|e: rquickjs::Error| e.to_string())?;
     record_builtin_method(
@@ -475,21 +410,22 @@ pub(super) fn install_composer<'js>(
 /// function, exactly as `register()` does.
 pub(super) fn install_combinator<'js>(
     ctx: &Ctx<'js>,
+    helpers: &InstallHelpers<'js>,
     proto: &rquickjs::Object<'js>,
     globals: &rquickjs::Object<'js>,
     name: &str,
-    registration: rustel_core::register::Registration,
+    registration: &'static rustel_core::register::Registration,
 ) -> Result<(), String> {
     let arity = registration.arity;
     let indexed_transformer = matches!(name, "echoWith" | "echowith" | "stutWith" | "stutwith");
     let method_name: std::sync::Arc<str> = std::sync::Arc::from(name);
-    let method_registration = registration.clone();
     let compilable = !SPECIAL_REGISTERED_METHODS.contains(&name)
         && matches!(
             registration.func,
             rustel_core::register::CombinatorFn::Native(_)
+                | rustel_core::register::CombinatorFn::NativeTransformer(_)
         );
-    let builtin = compilable.then(|| BuiltinMethod::Registered(Box::new(registration.clone())));
+    let builtin = compilable.then_some(BuiltinMethod::Registered(registration));
     let method_indexed_transformer = indexed_transformer;
     let method = Function::new(
         ctx.clone(),
@@ -504,14 +440,21 @@ pub(super) fn install_combinator<'js>(
             // Dropping the extra arguments would make
             // `.scale('C:major', 'C:minor')` play only the first and would
             // hide typos.
-            let expected = method_registration.arity.saturating_sub(1);
+            let expected = registration.arity.saturating_sub(1);
             let midi = method_name.as_ref() == "midi";
             let serial = method_name.as_ref() == "serial";
             // A bare `.osc()` means the default port, as its entry promises
             // ("with no argument the port is 57120"): nothing said is an
             // answer here, not a sequence of nothing.
             let bare_osc = method_name.as_ref() == "osc" && args.0.is_empty();
+            let superdirt = method_name.as_ref() == "superdirt";
             let bare_csound = method_name.as_ref() == "csound" && args.0.is_empty();
+            if superdirt && args.0.len() > 2 {
+                return Err(throw_type_error(
+                    &ctx,
+                    ".superdirt() accepts at most oscPort and busPort",
+                ));
+            }
             if midi && args.0.len() > 2 {
                 return Err(throw_type_error(
                     &ctx,
@@ -563,7 +506,7 @@ pub(super) fn install_combinator<'js>(
             reject_unexpected_registered_functions(
                 &ctx,
                 method_name.as_ref(),
-                method_registration.takes_function(),
+                registration.takes_function(),
                 &args.0,
             )?;
             if method_name.as_ref() == "xen"
@@ -575,7 +518,8 @@ pub(super) fn install_combinator<'js>(
                 publish_owner_cells(&sidecars)?;
                 return derive_wrapper(ctx, pattern, &sidecars);
             }
-            let (arg_pats, arg_sidecars) = if midi || serial || bare_osc || bare_csound {
+            let (arg_pats, arg_sidecars) = if midi || serial || bare_osc || superdirt || bare_csound
+            {
                 // Bare routes stay argument-free so the native body
                 // selects its default. Sequencing zero arguments creates silence,
                 // then silently filter it out.
@@ -612,7 +556,7 @@ pub(super) fn install_combinator<'js>(
             // The body may apply a transformer EAGERLY and hand it this
             // receiver; the callback can keep what it is given.
             publish_owner_cells(&sidecars)?;
-            let pattern = method_registration.call(&arg_pats, receiver);
+            let pattern = registration.call(&arg_pats, receiver);
             rethrow_eager_callback_exception(&ctx)?;
             derive_wrapper(ctx, pattern, &sidecars)
         }),
@@ -665,26 +609,18 @@ pub(super) fn install_combinator<'js>(
     globals
         .set(raw_name.as_str(), free)
         .map_err(|e| e.to_string())?;
-    let curry: rquickjs::Function = ctx
-        .eval(
-            r#"(function (raw, arity, name) {
-                 const make = (collected) => {
-                   const f = (...more) => {
-                     const args = collected.concat(more);
-                     return args.length >= arity ? raw(...args) : make(args);
-                   };
-                   f.__rustel_combinator = { name, args: collected };
-                   return f;
-                 };
-                 return make([]);
-               })"#,
-        )
-        .map_err(|e| e.to_string())?;
     let raw: rquickjs::Value = globals.get(raw_name.as_str()).map_err(|e| e.to_string())?;
-    let curried: rquickjs::Value = curry
+    let curried: rquickjs::Value = helpers
+        .curry
         .call((raw, arity, name))
         .map_err(|e: rquickjs::Error| e.to_string())?;
-    globals.set(name, curried).map_err(|e| e.to_string())?;
+    globals
+        .set(name, curried.clone())
+        .map_err(|e| e.to_string())?;
+    if compilable && !matches!(name, "vst" | "vsti") {
+        record_builtin_global(ctx, name, curried, BuiltinGlobal::Combinator(registration))
+            .map_err(|error| error.to_string())?;
+    }
     globals
         .remove(raw_name.as_str())
         .map_err(|e| e.to_string())?;
@@ -694,7 +630,7 @@ pub(super) fn install_combinator<'js>(
 mod array_guard;
 mod builtin_methods;
 pub(crate) mod effects;
-mod patterns;
+pub(crate) mod patterns;
 mod setup;
 
 pub(crate) use array_guard::*;
@@ -702,3 +638,26 @@ pub(crate) use builtin_methods::*;
 pub(crate) use effects::*;
 pub(crate) use patterns::*;
 pub(crate) use setup::*;
+
+/// Whether the native tier knows `name` as a method of a pattern. A call
+/// it knows can still go to the script engine for its arguments.
+pub fn native_method(name: &str) -> bool {
+    ListedNames.method(name).is_some()
+}
+
+/// Whether the native tier knows `name` as a global function or value.
+pub fn native_global(name: &str) -> bool {
+    ListedNames.global(name).is_some()
+}
+
+/// Whether the native tier can take `node`. A call is native when the
+/// score binds its name or the native tier lists it.
+pub fn outline_node_is_native(node: &rustel_transpiler::OutlineNode) -> bool {
+    match &node.form {
+        rustel_transpiler::OutlineForm::Read => true,
+        rustel_transpiler::OutlineForm::Script => false,
+        rustel_transpiler::OutlineForm::Call { bound: true, .. } => true,
+        rustel_transpiler::OutlineForm::Call { name, .. } => native_global(name),
+        rustel_transpiler::OutlineForm::Method { name } => native_method(name),
+    }
+}

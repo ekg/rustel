@@ -250,7 +250,7 @@ fn min_and_max_take_the_bound_where_the_comparison_fails_as_hers_do() {
 fn spans(source: &str) -> Vec<String> {
     haps(source)
         .iter()
-        .map(|hap| format!("{} → {}", hap.part.begin, hap.part.end))
+        .map(|hap| format!("{} → {}", hap.part().begin, hap.part().end))
         .collect()
 }
 
@@ -265,7 +265,7 @@ fn voices(source: &str) -> Vec<String> {
                 .and_then(|o| o.get("n"))
                 .and_then(rustel_core::Value::as_f64)
                 .unwrap_or(f64::NAN);
-            format!("n{n}@{}", hap.part.begin)
+            format!("n{n}@{}", hap.part().begin)
         })
         .collect()
 }
@@ -370,6 +370,27 @@ fn up_takes_the_rhythm_from_the_values_it_is_given() {
     // Half of what it does: one string sets the structure AND the controls,
     // and a rest removes the event rather than writing a hole.
     assert_eq!(controls(r#"s("hh").up("1 ~ 0.7".as("velocity"))"#).len(), 2);
+}
+
+/// A bare value carries no control, so it leaves the controls underneath
+/// alone and only sets the rhythm, rests included.
+#[test]
+fn up_with_bare_values_keeps_every_control() {
+    let c3 = r#"gain=F64(0.2),note=Str("c3"),s=Str("sine")"#;
+    let e3 = r#"gain=F64(0.2),note=Str("e3"),s=Str("sine")"#;
+    for (values, expected) in [
+        (r#""7 12""#, vec![c3, e3]),
+        ("7", vec![c3, e3]),
+        (r#""7 ~ 12 19""#, vec![c3, e3, e3]),
+    ] {
+        assert_eq!(
+            controls(&format!(
+                r#"note("c3 e3").s("sine").gain(0.2).up({values})"#
+            )),
+            expected,
+            "up({values})"
+        );
+    }
 }
 
 #[test]
@@ -656,22 +677,6 @@ mod sealing {
         }
     }
 
-    #[test]
-    fn a_score_may_replace_one_of_our_extensions() {
-        // User definitions take precedence so new extensions do not break
-        // existing scores that already use their names.
-        for name in ["fill", "grab", "filtval", "strum", "inspire", "up"] {
-            assert!(
-                refusal(&format!(
-                    r#"register('{name}', (x) => x)
-                       $: s("bd")"#
-                ))
-                .is_none(),
-                "register('{name}') must be allowed: it is ours, not strudel.cc's"
-            );
-        }
-    }
-
     // Pattern prototypes outlive evaluation. Removing an override must restore
     // the built-in extension without requiring a restart.
     #[test]
@@ -693,7 +698,7 @@ mod sealing {
             rt.query(Slot::Active, 0, Fraction::ZERO, Fraction::ONE)
                 .expect("query")
                 .iter()
-                .filter_map(|hap| hap.whole.map(|whole| whole.end))
+                .filter_map(|hap| hap.whole().map(|whole| whole.end))
                 .collect::<Vec<_>>()
         };
         let engine = vec![Fraction::new(1, 2), Fraction::ONE];

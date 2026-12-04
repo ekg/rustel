@@ -17,6 +17,24 @@ pub(super) const ACTIVITY_LIGHT_MILLIS: u64 = 250;
 /// strobed at the frame rate.
 pub(super) const INPUT_LIGHT_PEAK: f32 = 0.02;
 
+fn midi_offset_step_key(code: KeyCode) -> Option<i32> {
+    match code {
+        KeyCode::Char('-') => Some(-1),
+        KeyCode::Char('+' | '=') => Some(1),
+        KeyCode::Char('_' | '[' | '{') => Some(-5),
+        KeyCode::Char(']' | '}') => Some(5),
+        _ => None,
+    }
+}
+
+fn midi_offset_word(ms: i32) -> &'static str {
+    match ms.cmp(&0) {
+        std::cmp::Ordering::Less => "earlier",
+        std::cmp::Ordering::Greater => "later",
+        std::cmp::Ordering::Equal => "aligned",
+    }
+}
+
 impl App {
     /// How many rows the device panel lists on a tab.
     ///
@@ -25,7 +43,7 @@ impl App {
     /// row is - including in a pinned frame, where those rows are empty.
     pub(super) fn panel_row_count(&self, kind: DeviceKind) -> usize {
         if kind == DeviceKind::Midi {
-            self.midi_rows().len() + super::super::devices::MIDI_CLOCK_ROWS
+            self.midi_rows().len() + super::super::devices::MIDI_EXTRA_ROWS
         } else {
             self.devices.inventory().row_count(kind)
         }
@@ -52,22 +70,68 @@ impl App {
             return;
         }
         let inventory = self.devices.inventory();
-        if let Some(enabled) = self.midi_enabled.as_mut() {
-            enabled.refresh_present(inventory);
+        let prefs = &self.prefs;
+        let enabled = self.midi_enabled.get_or_insert_with(|| {
+            use super::super::devices::MidiEnablement;
+            let outputs = prefs.midi_out_enabled.as_deref();
+            let inputs = prefs.midi_in_enabled.as_deref();
+            let kept_outputs = outputs.zip(prefs.midi_out_off.as_deref());
+            let kept_inputs = inputs.zip(prefs.midi_in_off.as_deref());
+            match (kept_outputs, kept_inputs) {
+                (Some(outputs), Some(inputs)) => MidiEnablement::restore(outputs, inputs),
+                _ => MidiEnablement::from_prefs(outputs, inputs, inventory),
+            }
+        });
+        let moved = enabled.refresh_present(inventory);
+        self.keep_midi_enablement();
+        self.follow_moved_ports(&moved);
+    }
+
+    /// Write the gate to the preferences when it differs from them.
+    fn keep_midi_enablement(&mut self) {
+        let Some(enabled) = self.midi_enabled.as_ref() else {
             return;
+        };
+        let prefs = &mut self.prefs;
+        let mut changed = false;
+        for (kept, names) in [
+            (
+                &mut prefs.midi_out_enabled,
+                enabled.kept(MidiDirection::Out),
+            ),
+            (&mut prefs.midi_in_enabled, enabled.kept(MidiDirection::In)),
+            (
+                &mut prefs.midi_out_off,
+                enabled.kept_off(MidiDirection::Out),
+            ),
+            (&mut prefs.midi_in_off, enabled.kept_off(MidiDirection::In)),
+        ] {
+            changed |= kept.as_ref() != Some(&names);
+            *kept = Some(names);
         }
-        let enabled = super::super::devices::MidiEnablement::from_prefs(
-            self.prefs.midi_out_enabled.as_deref(),
-            self.prefs.midi_in_enabled.as_deref(),
-            inventory,
-        );
-        if self.prefs.midi_out_enabled.is_none() || self.prefs.midi_in_enabled.is_none() {
-            use super::super::devices::MidiDirection;
-            self.prefs.midi_out_enabled = Some(enabled.kept(MidiDirection::Out));
-            self.prefs.midi_in_enabled = Some(enabled.kept(MidiDirection::In));
+        if changed {
             self.save_prefs_soon();
         }
-        self.midi_enabled = Some(enabled);
+    }
+
+    /// Keep the offsets and the clocks on the ports that moved.
+    fn follow_moved_ports(&mut self, moved: &super::super::devices::MovedPorts) {
+        let settings = &mut self.ui_settings;
+        for (old, new) in &moved.outputs {
+            settings.midi_offsets.rename_port(old, new);
+        }
+        for (clock, moves) in [
+            (&mut settings.clock_out, &moved.outputs),
+            (&mut settings.clock_in, &moved.inputs),
+        ] {
+            if let Some((_, new)) = moves.iter().find(|(old, _)| clock.as_ref() == Some(old)) {
+                *clock = Some(new.clone());
+            }
+        }
+        if !moved.outputs.is_empty() || !moved.inputs.is_empty() {
+            self.prefs.set_ui_settings(&self.ui_settings);
+            self.save_prefs_soon();
+        }
     }
 
     /// Tell the engine, when what it was last told is out of date.
@@ -81,6 +145,13 @@ impl App {
         let enabled = enabled.clone();
         if self.worker.try_midi_enablement(enabled.clone()) {
             self.applied_midi_enabled = Some(enabled);
+        }
+    }
+
+    pub(super) fn push_midi_offsets(&mut self) {
+        let offsets = self.ui_settings.midi_offsets.clamped();
+        if self.applied_midi_offsets != offsets && self.worker.try_midi_offsets(offsets.clone()) {
+            self.applied_midi_offsets = offsets;
         }
     }
 
@@ -337,13 +408,26 @@ impl App {
                     Some(_) => self.panel = Some(*panel),
                     None => {
                         self.panel = Some(*panel);
-                        self.copy_midi_port_name(&device.name);
+                        if let Some((_, delta)) = geometry.midi_offset_at(x, y) {
+                            self.edit_port_midi_offset(device, Some(delta), false);
+                        } else {
+                            self.copy_midi_port_name(&device.name);
+                        }
                     }
                 }
             }
             MidiPanelRow::ClockIn | MidiPanelRow::ClockOut => {
                 self.panel = Some(*panel);
                 self.step_clock_port(row, true);
+            }
+            MidiPanelRow::Offset => {
+                self.panel = Some(*panel);
+                self.set_global_midi_offset(
+                    self.ui_settings
+                        .midi_offsets
+                        .global_ms
+                        .saturating_add(geometry.midi_global_offset_step_at(x)),
+                );
             }
         }
     }
@@ -473,22 +557,28 @@ impl App {
     }
 
     /// Returns true when the picker consumed the key.
+    #[cfg(test)]
     pub(super) fn handle_panel_key(
         &mut self,
         code: KeyCode,
         primary: bool,
+    ) -> Result<bool, RuntimeError> {
+        self.handle_panel_key_with_modifiers(code, primary, false)
+    }
+
+    pub(super) fn handle_panel_key_with_modifiers(
+        &mut self,
+        code: KeyCode,
+        primary: bool,
+        shift: bool,
     ) -> Result<bool, RuntimeError> {
         let Some(mut panel) = self.panel else {
             return Ok(false);
         };
         self.devices.refresh_gamepads();
         let len = self.panel_row_count(panel.kind);
-        // The MIDI tab keeps Left and Right for itself: they pick which of a
-        // row's two boxes Space toggles, or step a clock port. Tab still
-        // switches tabs, so nothing is lost - a panel whose arrows moved you
-        // off the tab while you were choosing a column would be a trap.
         if panel.kind == DeviceKind::Midi
-            && let Some(keep_open) = self.handle_midi_tab_key(&mut panel, code, primary)
+            && let Some(keep_open) = self.handle_midi_tab_key(&mut panel, code, primary, shift)
         {
             self.panel = keep_open.then_some(panel);
             if !keep_open {
@@ -558,21 +648,16 @@ impl App {
         Ok(true)
     }
 
-    /// A key on the MIDI tab, or `None` for one that belongs to the panel.
-    /// `Some` says whether the panel stays open afterwards.
-    ///
-    /// On a port row, Left and Right choose the column, Space ticks the box
-    /// in it, and Enter copies the port name for a score: a port name has
-    /// to be typed exactly, and this is the easiest place to get it. On a
-    /// clock row, Left and Right step the port, as do Space and Enter.
     fn handle_midi_tab_key(
         &mut self,
         panel: &mut DevicePanel,
         code: KeyCode,
         primary: bool,
+        shift: bool,
     ) -> Option<bool> {
         let rows = self.midi_rows();
         let row = MidiPanelRow::at(panel.selected, rows.len())?;
+        let arrow = if shift { 5 } else { 1 };
         match (code, row) {
             (KeyCode::Left, MidiPanelRow::Port(_)) => panel.midi_column = MidiDirection::In,
             (KeyCode::Right, MidiPanelRow::Port(_)) => panel.midi_column = MidiDirection::Out,
@@ -580,13 +665,22 @@ impl App {
                 let device = rows.get(index)?;
                 self.toggle_midi_port(&device.name, panel.midi_column);
             }
-            // Copies and closes, as the MIDI tabs always did: a name is
-            // fetched to be pasted, and Enter is the press that says "that
-            // one, I'm done". A click copies and leaves the list up.
             (KeyCode::Enter, MidiPanelRow::Port(index)) if !primary => {
                 let name = rows.get(index)?.name.clone();
                 self.copy_midi_port_name(&name);
                 return Some(false);
+            }
+            (_, MidiPanelRow::Port(index)) if !primary => {
+                let device = rows.get(index)?;
+                if let Some(delta) = midi_offset_step_key(code) {
+                    self.edit_port_midi_offset(device, Some(delta), false);
+                } else if matches!(code, KeyCode::Char('0')) {
+                    self.edit_port_midi_offset(device, None, true);
+                } else if matches!(code, KeyCode::Backspace | KeyCode::Delete) {
+                    self.edit_port_midi_offset(device, None, false);
+                } else {
+                    return None;
+                }
             }
             (KeyCode::Left, MidiPanelRow::ClockIn | MidiPanelRow::ClockOut) => {
                 self.step_clock_port(row, false);
@@ -595,26 +689,50 @@ impl App {
                 KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter,
                 MidiPanelRow::ClockIn | MidiPanelRow::ClockOut,
             ) if !primary => self.step_clock_port(row, true),
+            (KeyCode::Left, MidiPanelRow::Offset) if !primary => {
+                self.set_global_midi_offset(
+                    self.ui_settings
+                        .midi_offsets
+                        .global_ms
+                        .saturating_sub(arrow),
+                );
+            }
+            (KeyCode::Right, MidiPanelRow::Offset) if !primary => {
+                self.set_global_midi_offset(
+                    self.ui_settings
+                        .midi_offsets
+                        .global_ms
+                        .saturating_add(arrow),
+                );
+            }
+            (KeyCode::Char('0') | KeyCode::Backspace | KeyCode::Delete, MidiPanelRow::Offset)
+                if !primary =>
+            {
+                self.set_global_midi_offset(0);
+            }
+            (_, MidiPanelRow::Offset) if !primary => {
+                let delta = midi_offset_step_key(code)?;
+                self.set_global_midi_offset(
+                    self.ui_settings
+                        .midi_offsets
+                        .global_ms
+                        .saturating_add(delta),
+                );
+            }
             _ => return None,
         }
         Some(true)
     }
 
-    /// The MIDI tab's rows as they should be drawn: merged, with boxes.
-    ///
-    /// Before the first device scan there is no gate to read the boxes from,
-    /// so every box reads unticked - which is also what they are about to be
-    /// shown as while the probe is still out, rather than a guess.
     pub(super) fn midi_rows(&self) -> Vec<super::super::devices::MidiRow> {
-        // A pinned frame lists no host ports, as its footer counts none: the
-        // runner's own MIDI hardware must not leak into what a test sees.
-        // The clock rows are still listed, with nothing to choose between.
         if self.pinned_frame_inputs() {
             return Vec::new();
         }
         let empty = super::super::devices::MidiEnablement::default();
         let enabled = self.midi_enabled.as_ref().unwrap_or(&empty);
-        self.devices.inventory().midi_rows(enabled)
+        self.devices
+            .inventory()
+            .midi_rows(enabled, &self.ui_settings.midi_offsets)
     }
 
     /// Tick or untick one direction of one device, and keep it.
@@ -629,8 +747,7 @@ impl App {
             return;
         };
         let on = enabled.toggle(direction, name);
-        self.prefs.midi_out_enabled = Some(enabled.kept(MidiDirection::Out));
-        self.prefs.midi_in_enabled = Some(enabled.kept(MidiDirection::In));
+        self.keep_midi_enablement();
         let clock = match direction {
             MidiDirection::Out => &mut self.ui_settings.clock_out,
             MidiDirection::In => &mut self.ui_settings.clock_in,
@@ -681,6 +798,74 @@ impl App {
             (None, true) => format!("clock {way} - tick a port's {way} box to offer it here"),
             (None, false) => format!("clock {way} off"),
         };
+    }
+
+    fn set_global_midi_offset(&mut self, ms: i32) {
+        let ms = rustel_runtime::midi_bridge::clamp_midi_offset_ms(ms);
+        self.ui_settings.midi_offsets.global_ms = ms;
+        self.persist_midi_offsets();
+        let label = super::super::devices::format_midi_offset_ms(ms);
+        self.status = format!(
+            "MIDI offset → {label} ({}; - sends earlier, + delays)",
+            midi_offset_word(ms)
+        );
+    }
+
+    fn edit_port_midi_offset(
+        &mut self,
+        device: &super::super::devices::MidiRow,
+        delta: Option<i32>,
+        zero: bool,
+    ) {
+        if !device.has_out {
+            self.status = format!("{} has no MIDI output port to offset", device.name);
+            return;
+        }
+        let global = self.ui_settings.midi_offsets.global_ms;
+        let global_label = super::super::devices::format_midi_offset_ms(global);
+        if let Some(delta) = delta {
+            let base = self
+                .ui_settings
+                .midi_offsets
+                .per_port_ms
+                .get(&device.name)
+                .copied()
+                .unwrap_or(global);
+            let next =
+                rustel_runtime::midi_bridge::clamp_midi_offset_ms(base.saturating_add(delta));
+            self.ui_settings
+                .midi_offsets
+                .per_port_ms
+                .insert(device.name.clone(), next);
+            let label = super::super::devices::format_midi_offset_ms(next);
+            self.status = format!(
+                "{} - MIDI offset → {label} ({}; overrides global {global_label}; Del resets)",
+                device.name,
+                midi_offset_word(next)
+            );
+        } else if zero && global != 0 {
+            self.ui_settings
+                .midi_offsets
+                .per_port_ms
+                .insert(device.name.clone(), 0);
+            self.status = format!(
+                "{} - MIDI offset → 0 ms (aligned; overrides global {global_label}; Del resets)",
+                device.name
+            );
+        } else {
+            self.ui_settings
+                .midi_offsets
+                .per_port_ms
+                .remove(&device.name);
+            self.status = format!("{} - MIDI offset → global ({global_label})", device.name);
+        }
+        self.persist_midi_offsets();
+    }
+
+    fn persist_midi_offsets(&mut self) {
+        self.prefs.set_ui_settings(&self.ui_settings);
+        self.save_prefs_soon();
+        self.push_midi_offsets();
     }
 
     /// Put a MIDI port name on the clipboard, for a score to use.
@@ -1090,6 +1275,114 @@ mod tests {
             app.activate_device(DeviceKind::AudioInput, 0, true);
             assert!(!app.input_chosen());
             assert!(app.status.contains("audio in off"), "{}", app.status);
+        }
+
+        #[test]
+        fn a_port_at_a_new_address_keeps_its_tick_clock_and_offset() {
+            use crate::devices::{DeviceEntry, DeviceInventory};
+
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, _scene) = plain_app(directory.path(), "$: s(\"bd\")\n");
+            let (old, new, equal) = ("Synth:M 20:0", "Synth:M 28:0", "Synth:M 24:0");
+            let scan = |app: &mut App, ports: &[&str]| {
+                let port = |name: &&str| DeviceEntry {
+                    name: (*name).to_owned(),
+                    id: String::new(),
+                    detail: String::new(),
+                    is_default: false,
+                };
+                app.devices.install_for_tests(DeviceInventory {
+                    midi_outputs: ports.iter().map(port).collect(),
+                    ..DeviceInventory::default()
+                });
+                app.sync_midi_enablement();
+            };
+            app.prefs.midi_out_enabled = Some(vec![old.to_owned()]);
+            app.prefs.midi_in_enabled = Some(Vec::new());
+            scan(&mut app, &[old, equal]);
+            assert_eq!(app.prefs.midi_out_off, Some(vec![equal.to_owned()]));
+            app.ui_settings.clock_out = Some(old.to_owned());
+            let offsets = &mut app.ui_settings.midi_offsets.per_port_ms;
+            offsets.insert(old.to_owned(), -7);
+
+            // Switching the equal device off leaves this one's clock alone.
+            app.toggle_midi_port(equal, MidiDirection::Out);
+            app.toggle_midi_port(equal, MidiDirection::Out);
+            assert_eq!(app.ui_settings.clock_out.as_deref(), Some(old));
+
+            scan(&mut app, &[equal]);
+            assert_eq!(app.ui_settings.clock_out.as_deref(), Some(old));
+            assert_eq!(app.prefs.midi_out_enabled, Some(vec![old.to_owned()]));
+
+            scan(&mut app, &[equal, new]);
+            assert_eq!(app.prefs.midi_out_enabled, Some(vec![new.to_owned()]));
+            assert_eq!(app.prefs.clock_out.as_deref(), Some(new));
+            assert_eq!(app.ui_settings.midi_offsets.effective_ms(new), -7);
+            assert_eq!(app.ui_settings.midi_offsets.effective_ms(equal), 0);
+        }
+
+        #[test]
+        fn midi_offsets_step_override_reset_and_sync_to_engine() {
+            use crate::devices::{DeviceEntry, DeviceInventory, MidiEnablement};
+
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, _scene) = plain_app(directory.path(), "$: s(\"bd\")\n");
+            let port = |name: &str| DeviceEntry {
+                name: name.to_owned(),
+                id: String::new(),
+                detail: String::new(),
+                is_default: false,
+            };
+            let inventory = DeviceInventory {
+                midi_outputs: vec![port("Synth")],
+                midi_inputs: vec![port("Keys")],
+                ..DeviceInventory::default()
+            };
+            app.devices.install_for_tests(inventory.clone());
+            app.midi_enabled = Some(MidiEnablement::from_prefs(None, None, &inventory));
+            app.panel = Some(crate::devices::DevicePanel {
+                kind: DeviceKind::Midi,
+                ..crate::devices::DevicePanel::default()
+            });
+            // Rows: 0 = Synth (out), 1 = Keys (in only), 2 = clock in, 3 = clock out, 4 = offset.
+            let press = |app: &mut App, selected: usize, code: KeyCode, shift: bool| {
+                let mut panel = app.panel.expect("open");
+                panel.selected = selected;
+                app.panel = Some(panel);
+                app.handle_panel_key_with_modifiers(code, false, shift)
+                    .expect("handled");
+            };
+
+            press(&mut app, 4, KeyCode::Left, false);
+            press(&mut app, 4, KeyCode::Left, true);
+            assert_eq!(app.ui_settings.midi_offsets.global_ms, -6);
+            assert_eq!(app.prefs.midi_offset_ms, Some(-6));
+            assert!(app.status.contains("earlier"), "{}", app.status);
+
+            press(&mut app, 0, KeyCode::Char('-'), false);
+            assert_eq!(
+                app.ui_settings.midi_offsets.per_port_ms.get("Synth"),
+                Some(&-7)
+            );
+            press(&mut app, 0, KeyCode::Char('0'), false);
+            assert_eq!(
+                app.ui_settings.midi_offsets.per_port_ms.get("Synth"),
+                Some(&0)
+            );
+            press(&mut app, 0, KeyCode::Delete, false);
+            assert_eq!(app.ui_settings.midi_offsets.per_port_ms.get("Synth"), None);
+
+            press(&mut app, 1, KeyCode::Char('-'), false);
+            assert_eq!(app.ui_settings.midi_offsets.per_port_ms.get("Keys"), None);
+
+            for _ in 0..400 {
+                app.pump_turn();
+                if app.applied_midi_offsets == app.ui_settings.midi_offsets {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.applied_midi_offsets, app.ui_settings.midi_offsets);
         }
     }
 }

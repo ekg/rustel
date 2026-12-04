@@ -65,13 +65,13 @@ const BJORK: crate::reference::ReferenceEntry = crate::reference::ReferenceEntry
     name: "bjork",
     synonyms: &[],
     summary: "a Euclidean rhythm, spelled as one [pulses, steps, rotation] value",
-    description: "Björklund's algorithm spread as evenly as possible: bjork(\"[3 8]\") keeps 3 of 8 steps. The third slot rotates the rhythm, and a missing steps falls back to pulses, a missing rotation to 0. Steps beyond the engine's ceiling refuse the query rather than rendering. The same rhythm as euclid(pulses, steps, rotation), spelled as a single mini-notation atom.",
+    description: "Björklund's algorithm spread as evenly as possible: bjork([3, 8]) or bjork(\"3:8\") keeps 3 of 8 steps. A mini sequence such as \"[3 8]\" is two values, one after the other, not one rhythm. The third slot rotates the rhythm, and a missing steps falls back to pulses, a missing rotation to 0. Steps beyond the engine's ceiling refuse the query rather than rendering. The same rhythm as euclid(pulses, steps, rotation), spelled as a single value.",
     params: &[crate::reference::ReferenceParam {
         name: "value",
         r#type: "string | Pattern",
-        description: "\"[pulses, steps?, rotation?]\"; steps defaults to pulses, rotation to 0",
+        description: "[pulses, steps?, rotation?] or \"pulses:steps:rotation\"; steps defaults to pulses, rotation to 0",
     }],
-    examples: &["s(\"bd*8\").bjork(\"[3 8 1]\")"],
+    examples: &["s(\"bd*8\").bjork([3, 8, 1])"],
     tags: &["rhythm", "euclid"],
     no_autocomplete: false,
     deprecated: false,
@@ -82,7 +82,7 @@ const EUCLID_LEGATO: crate::reference::ReferenceEntry = crate::reference::Refere
     name: "euclidLegato",
     synonyms: &[],
     summary: "Similar to `euclid`, but each pulse is held until the next pulse, so there will be no gaps.",
-    description: "Holds each pulse until the next pulse. Negative pulses select the gaps before extending them. Negative steps use ordinary pulses with gaps. Extra pulses extend the rhythm across more cycles.",
+    description: "Holds each pulse until the next pulse. It takes no rotation, as on strudel: euclidLegatoRot rotates. Negative pulses select the gaps before extending them. Negative steps use ordinary pulses with gaps. Extra pulses extend the rhythm across more cycles.",
     params: &[
         crate::reference::ReferenceParam {
             name: "pulses",
@@ -93,16 +93,6 @@ const EUCLID_LEGATO: crate::reference::ReferenceEntry = crate::reference::Refere
             name: "steps",
             r#type: "number",
             description: "the number of steps to fill",
-        },
-        crate::reference::ReferenceParam {
-            name: "rotation",
-            r#type: "",
-            description: "offset in steps",
-        },
-        crate::reference::ReferenceParam {
-            name: "pat",
-            r#type: "",
-            description: "",
         },
     ],
     examples: &["note(\"c3\").euclidLegato(3,8)"],

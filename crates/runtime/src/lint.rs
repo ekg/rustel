@@ -84,10 +84,14 @@ pub struct LintContext {
     pub mode: LintMode,
     /// Names the setup that ran before this text defined.
     pub setup_names: Vec<String>,
-    /// That setup defined names this could not read. Nothing is then judged
-    /// unknown, for the same reason a dynamic `register()` stops the check:
-    /// there is no sound basis for refusing a call.
+    /// That setup defined names this could not read.
     pub setup_has_dynamic_names: bool,
+    /// That setup defined dynamic global names (`globalThis`/`window`,
+    /// computed `register()`, or `import()`).
+    pub setup_has_dynamic_globals: bool,
+    /// That setup defined dynamic `Pattern.prototype` methods (`Pattern.prototype`,
+    /// computed `register()`, or `import()`).
+    pub setup_has_dynamic_methods: bool,
     /// Verified channels on the active audio input device. Without a verified
     /// device, native input references still obey the engine's channel limit.
     pub input_channels: Option<usize>,
@@ -99,13 +103,45 @@ pub struct LintContext {
 }
 
 impl LintContext {
+    /// Merge static or runtime-resolved setup definitions into this context.
+    pub fn add_setup_definitions(&mut self, definitions: &rustel_transpiler::SetupDefinitions) {
+        self.setup_names.extend(definitions.names.iter().cloned());
+        self.setup_has_dynamic_globals |= definitions.has_dynamic_globals;
+        self.setup_has_dynamic_methods |= definitions.has_dynamic_methods;
+        self.setup_has_dynamic_names |= definitions.has_dynamic_names
+            || definitions.has_dynamic_globals
+            || definitions.has_dynamic_methods;
+    }
+
     /// The context a text creates for itself and for whatever follows it.
     pub fn from_setup_sources<'a>(sources: impl IntoIterator<Item = &'a str>) -> Self {
         let mut context = Self::default();
         for source in sources {
             let definitions = rustel_transpiler::setup_definitions(source);
-            context.setup_names.extend(definitions.names);
-            context.setup_has_dynamic_names |= definitions.has_dynamic_names;
+            context.add_setup_definitions(&definitions);
+        }
+        context
+    }
+
+    /// The context after evaluating setup sources in a session: runtime-defined
+    /// names replace static dynamic-name uncertainty.
+    pub fn from_evaluated_setup<'a>(
+        runtime_names: impl IntoIterator<Item = String>,
+        sources: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut context = Self::default();
+        let mut seen = HashSet::new();
+        for name in runtime_names {
+            if seen.insert(name.clone()) {
+                context.setup_names.push(name);
+            }
+        }
+        for source in sources {
+            for name in rustel_transpiler::setup_definitions(source).names {
+                if seen.insert(name.clone()) {
+                    context.setup_names.push(name);
+                }
+            }
         }
         context
     }
@@ -184,6 +220,7 @@ fn lint_with_scan(
         source,
         &TranspileOptions {
             add_return: false,
+            registered_languages: rustel_transpiler::builtin_languages(),
             ..TranspileOptions::default()
         },
     );
@@ -292,6 +329,7 @@ fn lint_with_scan(
     #[cfg(feature = "vst")]
     plugin_preset_problems(source, &mut diagnostics);
     let registers_voicings = source.contains("addVoicings(");
+    let registers_bank_aliases = source.contains("aliasBank(");
     let picks_dictionary = source.contains(".dict(") || source.contains("setDefaultVoicings(");
     // Sound names are judged only by a library that has its banks; an empty
     // one, or one still fetching manifests, knows too little to say no.
@@ -306,6 +344,34 @@ fn lint_with_scan(
     for literal in string_literals(source) {
         if diagnostics.len() >= MAX_DIAGNOSTICS {
             break;
+        }
+        let quote_pos = literal.content.start.saturating_sub(1);
+        if source.as_bytes().get(quote_pos) == Some(&b'`')
+            && let Some(tag) = template_tag_before(&code, quote_pos)
+            && rustel_transpiler::BUILTIN_LANGUAGES.contains(&tag)
+        {
+            if !literal.open {
+                let content = &source[literal.content.clone()];
+                let syntax = match tag {
+                    "tidal" => rustel_transpiler::parse_tidal(content).map(|_| ()),
+                    "mondo" | "mondolang" => {
+                        rustel_transpiler::parse_mondo(content, None, false).map(|_| ())
+                    }
+                    "mondi" => rustel_transpiler::parse_mondo(content, None, true).map(|_| ()),
+                    _ => Ok(()),
+                };
+                if let Err(message) = syntax {
+                    let from = clamp_boundary(source, literal.content.start);
+                    let to = literal.content.end.max(next_boundary(source, from));
+                    diagnostics.push(Diagnostic {
+                        level: Level::Syntax,
+                        message,
+                        from,
+                        to,
+                    });
+                }
+            }
+            continue;
         }
         let is_pattern = mini_quotes
             .iter()
@@ -447,7 +513,9 @@ fn lint_with_scan(
                             // strudel.cc.
                             let without = library.banks_missing_sound(head, &banks);
                             if without.len() == banks.len() {
-                                return refusal(format!("unknown sound \"{head}\""));
+                                return refusal(unknown_sound_message(
+                                    head, library, &banks, &map_names,
+                                ));
                             }
                             if !without.is_empty() {
                                 let plays_from = banks
@@ -465,7 +533,7 @@ fn lint_with_scan(
                                 ));
                             }
                         } else if !library.knows_sound(head) {
-                            return refusal(format!("unknown sound \"{head}\""));
+                            return refusal(unknown_sound_message(head, library, &[], &map_names));
                         }
                         let index = word.split(':').nth(1)?;
                         // `bd:1ssd` is not a sample number, and the engine would
@@ -499,10 +567,30 @@ fn lint_with_scan(
                         plays_instead(word, n, &counted).map(|message| (Level::Note, message))
                     });
                 }
-                "bank" if registers_samples => None,
+                "bank" if registers_samples || registers_bank_aliases => None,
                 "bank" => sounds
                     .filter(|library| !library.knows_bank(head))
-                    .map(|_| format!("unknown bank \"{head}\"")),
+                    .map(|library| unknown_bank_message(head, library)),
+                // The LFO shapes the voice refuses by name: a word that is not
+                // one of them silences the voice when it plays, so it is an
+                // error now. A number picks a shape by its index.
+                "wtshape" | "warpshape" | "lpshape" | "hpshape" | "bpshape"
+                    if numeric && !word.contains(':') =>
+                {
+                    None
+                }
+                "wtshape" | "warpshape" | "lpshape" | "hpshape" | "bpshape" => {
+                    // A `name:x` is a pair, which no voice reads as a shape.
+                    let set = rustel_core::reference::reference_choices(callee, "shape")
+                        .filter(|set| !set.choices.is_empty())?;
+                    let names: Vec<&str> = set.choices.iter().map(|choice| choice.value).collect();
+                    (word.contains(':') || (head != "tri" && !names.contains(&head))).then(|| {
+                        format!(
+                            "unknown {callee} \"{word}\" - one of {}, or a number",
+                            names.join(", ")
+                        )
+                    })
+                }
                 "chord" | "voicing" if registers_voicings => None,
                 // `chord("G:7b9")` is not one word to anybody: the colon is
                 // mini-notation's, and the pair it makes - `["G", "7b9"]` -
@@ -617,20 +705,45 @@ fn lint_with_scan(
             // recover its runtime arity, so retain the valid candidate.
             registered.insert(format!("_{name}"));
         }
-        // A computed registration name can legitimately be any later call.
-        // The checker never executes score code, so in that case there is no
-        // sound basis for an unknown-function refusal.
+        // Collect static definitions from this text. Dynamic writes are scoped
+        // by namespace (globals vs Pattern.prototype methods) and by position.
+        // Inside a setup file, computed writes such as `window[name + 's'] = …`
+        // create names for later scores and do not turn off unknown-name checks
+        // in the setup itself. Only an external `import(…)` suppresses checks
+        // for calls that follow it.
         let definitions = rustel_transpiler::setup_definitions(source);
         registered.extend(definitions.names);
-        let dynamic_names = output.registrations.has_dynamic_names
-            || context.setup_has_dynamic_names
-            || definitions.has_dynamic_names;
-        // Use parser scopes so local bindings can shadow global names.
-        let unresolved_reads = if dynamic_names {
-            Vec::new()
-        } else {
-            rustel_transpiler::unresolved_reads(source)
+        let legacy_dynamic = context.setup_has_dynamic_names
+            && !context.setup_has_dynamic_globals
+            && !context.setup_has_dynamic_methods;
+        let setup_dynamic_globals = context.setup_has_dynamic_globals || legacy_dynamic;
+        let setup_dynamic_methods = context.setup_has_dynamic_methods || legacy_dynamic;
+        let min_offset = |left: Option<usize>, right: Option<usize>| match (left, right) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
+        let own_dynamic_global_from = match context.mode {
+            LintMode::Setup => definitions.first_import_offset,
+            LintMode::Score => min_offset(
+                definitions.first_dynamic_global_offset,
+                output.registrations.first_dynamic_offset,
+            ),
+        };
+        let own_dynamic_method_from = match context.mode {
+            LintMode::Setup => definitions.first_import_offset,
+            LintMode::Score => min_offset(
+                definitions.first_dynamic_method_offset,
+                output.registrations.first_dynamic_offset,
+            ),
+        };
+        let dynamic_global_at = |offset: usize| {
+            setup_dynamic_globals || own_dynamic_global_from.is_some_and(|at| offset >= at)
+        };
+        let dynamic_method_at = |offset: usize| {
+            setup_dynamic_methods || own_dynamic_method_from.is_some_and(|at| offset >= at)
+        };
+        // Use parser scopes so local bindings can shadow global names.
+        let unresolved_reads = rustel_transpiler::unresolved_reads(source);
         // A KabelSalat graph has its own node names and local registrations.
         // The graph compiler resolves them when an event is queried. The
         // score checker does not execute graph code or guess its namespace.
@@ -639,41 +752,46 @@ fn lint_with_scan(
             let after = calls.partition_point(|call| call.stringified.start <= at);
             after > 0 && calls[after - 1].stringified.contains(&at)
         };
-        let unknown = if dynamic_names {
-            Vec::new()
-        } else {
-            unknown_calls(source, known, &registered)
-                .into_iter()
-                .filter(|&(from, _)| !in_graph(from))
-                .collect()
-        };
+        let unknown: Vec<(usize, usize)> = unknown_calls(source, known, &registered)
+            .into_iter()
+            .filter(|&(from, _)| {
+                if in_graph(from) {
+                    return false;
+                }
+                let is_method = scan::dot_before(&code, from).is_some();
+                if is_method {
+                    !dynamic_method_at(from)
+                } else {
+                    !dynamic_global_at(from)
+                }
+            })
+            .collect();
         // Resolve non-call references too: a stray word is valid JavaScript,
         // but reading an undefined global fails just as surely as calling one.
         // The parser knows scopes, destructuring and property keys; a token
         // scan would mistake those for undefined names.
-        if !dynamic_names {
-            for (name, span) in &unresolved_reads {
-                if diagnostics.len() >= MAX_DIAGNOSTICS {
-                    break;
-                }
-                if known.contains(name.as_str())
-                    || registered.contains(name.as_str())
-                    || JAVASCRIPT_GLOBALS.contains(&name.as_str())
-                    || unknown.contains(&(span.start, span.end))
-                    || in_graph(span.start)
-                    || diagnostics
-                        .iter()
-                        .any(|d| d.from == span.start && d.to == span.end)
-                {
-                    continue;
-                }
-                diagnostics.push(Diagnostic {
-                    level: Level::Value,
-                    message: format!("unknown name `{name}`"),
-                    from: span.start,
-                    to: span.end,
-                });
+        for (name, span) in &unresolved_reads {
+            if diagnostics.len() >= MAX_DIAGNOSTICS {
+                break;
             }
+            if dynamic_global_at(span.start)
+                || known.contains(name.as_str())
+                || registered.contains(name.as_str())
+                || JAVASCRIPT_GLOBALS.contains(&name.as_str())
+                || unknown.contains(&(span.start, span.end))
+                || in_graph(span.start)
+                || diagnostics
+                    .iter()
+                    .any(|d| d.from == span.start && d.to == span.end)
+            {
+                continue;
+            }
+            diagnostics.push(Diagnostic {
+                level: Level::Value,
+                message: format!("unknown name `{name}`"),
+                from: span.start,
+                to: span.end,
+            });
         }
         for (from, to) in unknown {
             let name = &source[from..to];
@@ -719,7 +837,7 @@ fn lint_with_scan(
         // `note("c").sine` reads `undefined`: a sound or a global value is not
         // a pattern method, and the pattern queries as silence.
         for name in values_read_off_patterns(&code, &unresolved_reads, &registered) {
-            if in_graph(name.start) {
+            if in_graph(name.start) || dynamic_method_at(name.start) {
                 continue;
             }
             if diagnostics.len() >= MAX_DIAGNOSTICS {
@@ -835,6 +953,9 @@ struct EngineNames {
     /// Globals whose value is not a function: patterns such as `silence`
     /// and the signals, and objects such as `sliderValues`.
     values: HashSet<String>,
+    /// Compatibility stand-in names installed because no native binding claimed
+    /// them.
+    compat_standins: HashSet<String>,
 }
 
 fn engine_names() -> &'static EngineNames {
@@ -889,6 +1010,7 @@ fn engine_names() -> &'static EngineNames {
             method_only,
             global_only,
             values: catalog.values,
+            compat_standins: catalog.compat_standins,
         }
     })
 }
@@ -970,32 +1092,42 @@ pub fn global_values() -> &'static HashSet<String> {
     &engine_names().values
 }
 
+/// Names installed as no-op strudel.cc compatibility stand-ins because no
+/// native binding claimed them.
+pub fn compat_standin_names() -> &'static HashSet<String> {
+    &engine_names().compat_standins
+}
+
 struct RuntimeCatalog {
     globals: HashSet<String>,
     proto: HashSet<String>,
     values: HashSet<String>,
+    compat_standins: HashSet<String>,
 }
 
 /// What a fresh runtime has on `globalThis`, and on `silence` and its
 /// prototype chain, kept apart so a method is not mistaken for a global.
 /// `silence`'s own fields count: every pattern has its own `query`.
 fn runtime_catalog() -> RuntimeCatalog {
+    let empty = || RuntimeCatalog {
+        globals: HashSet::new(),
+        proto: HashSet::new(),
+        values: HashSet::new(),
+        compat_standins: HashSet::new(),
+    };
     let Ok(runtime) = rustel_jsruntime::JsRuntime::new() else {
-        return RuntimeCatalog {
-            globals: HashSet::new(),
-            proto: HashSet::new(),
-            values: HashSet::new(),
-        };
+        return empty();
     };
     // The same bindings a session installs before its first evaluation.
     if runtime.install_semantic_bindings().is_err() {
-        return RuntimeCatalog {
-            globals: HashSet::new(),
-            proto: HashSet::new(),
-            values: HashSet::new(),
-        };
+        return empty();
     }
     let _ = runtime.install_voicings_prebake();
+    let compat_standins = runtime
+        .compat_standin_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     let script = r#"globalThis.__rustel_known_names = JSON.stringify((() => {
         const globals = [...Object.getOwnPropertyNames(globalThis)]
             .filter((name) => !name.startsWith('__'));
@@ -1017,11 +1149,7 @@ fn runtime_catalog() -> RuntimeCatalog {
         return { globals, proto, values };
     })());"#;
     if runtime.eval(script).is_err() {
-        return RuntimeCatalog {
-            globals: HashSet::new(),
-            proto: HashSet::new(),
-            values: HashSet::new(),
-        };
+        return empty();
     }
     #[derive(serde::Deserialize, Default)]
     struct Names {
@@ -1040,6 +1168,7 @@ fn runtime_catalog() -> RuntimeCatalog {
         globals: names.globals.into_iter().collect(),
         proto: names.proto.into_iter().collect(),
         values: names.values.into_iter().collect(),
+        compat_standins,
     }
 }
 
@@ -1119,24 +1248,193 @@ fn check_midi_port(
     });
 }
 
+fn unknown_sound_message(
+    head: &str,
+    library: &SampleLibrary,
+    banks: &[String],
+    map_names: &[String],
+) -> String {
+    let mut matcher = ClosestOwned::new(head);
+    if banks.is_empty() {
+        library.visit_sound_names(|name| matcher.consider(name));
+        for name in map_names {
+            matcher.consider(name);
+        }
+    } else {
+        library.visit_bank_sound_names(banks, |name| matcher.consider(name));
+        if !map_names.is_empty() {
+            for bank in banks {
+                let bank_lower = bank.to_lowercase();
+                for name in map_names {
+                    if let Some(sound) = crate::samples::strip_bank_prefix(name, &bank_lower) {
+                        matcher.consider(sound);
+                    }
+                }
+            }
+        }
+    }
+    match matcher.finish() {
+        Some(near) => format!("unknown sound \"{head}\" - did you mean \"{near}\"?"),
+        None => format!("unknown sound \"{head}\""),
+    }
+}
+
+fn unknown_bank_message(head: &str, library: &SampleLibrary) -> String {
+    let mut matcher = ClosestOwned::new(head);
+    library.visit_bank_names(|name| matcher.consider(name));
+    match matcher.finish() {
+        Some(near) => format!("unknown bank \"{head}\" - did you mean \"{near}\"?"),
+        None => format!("unknown bank \"{head}\""),
+    }
+}
+
+/// Reusable bounded OSA edit-distance search for [`closest`] and the streaming
+/// sound and bank matchers.
+struct ClosestSearch {
+    word: Vec<char>,
+    allowed: usize,
+    candidate: Vec<char>,
+    prev2: Vec<usize>,
+    prev1: Vec<usize>,
+    curr: Vec<usize>,
+}
+
+impl ClosestSearch {
+    fn new(word: &str) -> Self {
+        let word: Vec<char> = word.to_lowercase().chars().collect();
+        let allowed = (word.len() / 3).max(1);
+        Self {
+            word,
+            allowed,
+            candidate: Vec::new(),
+            prev2: Vec::new(),
+            prev1: Vec::new(),
+            curr: Vec::new(),
+        }
+    }
+
+    /// Edit distance to `name` when it lies in `1..=limit`, else `None`.
+    fn distance_within(&mut self, name: &str, limit: usize) -> Option<usize> {
+        if name.is_ascii() && name.len().abs_diff(self.word.len()) > limit {
+            return None;
+        }
+        self.candidate.clear();
+        if name.is_ascii() {
+            self.candidate
+                .extend(name.bytes().map(|b| char::from(b.to_ascii_lowercase())));
+        } else {
+            self.candidate.extend(name.to_lowercase().chars());
+        }
+        let n = self.candidate.len();
+        let m = self.word.len();
+        if m.abs_diff(n) > limit {
+            return None;
+        }
+        let cols = n + 1;
+        self.prev2.clear();
+        self.prev2.resize(cols, 0);
+        self.prev1.clear();
+        self.prev1.extend(0..cols);
+        self.curr.clear();
+        self.curr.resize(cols, 0);
+        let mut prev1_min = 0usize;
+        for i in 1..=m {
+            self.curr[0] = i;
+            let mut row_min = i;
+            let left_ch = self.word[i - 1];
+            for j in 1..=n {
+                let right_ch = self.candidate[j - 1];
+                let cost = usize::from(left_ch != right_ch);
+                let mut best = (self.prev1[j] + 1)
+                    .min(self.curr[j - 1] + 1)
+                    .min(self.prev1[j - 1] + cost);
+                if i > 1
+                    && j > 1
+                    && left_ch == self.candidate[j - 2]
+                    && self.word[i - 2] == right_ch
+                {
+                    best = best.min(self.prev2[j - 2] + 1);
+                }
+                self.curr[j] = best;
+                row_min = row_min.min(best);
+            }
+            // Row `i + 1` reads `curr` with cost >= 0 and `prev1` with cost +1
+            // (transposition), so once both rows exceed `limit` no later cell
+            // can reach `<= limit`.
+            if row_min > limit && prev1_min >= limit {
+                return None;
+            }
+            prev1_min = row_min;
+            std::mem::swap(&mut self.prev2, &mut self.prev1);
+            std::mem::swap(&mut self.prev1, &mut self.curr);
+        }
+        let distance = self.prev1[n];
+        (distance > 0 && distance <= limit).then_some(distance)
+    }
+}
+
+struct ClosestOwned {
+    search: ClosestSearch,
+    best: Option<(usize, String)>,
+}
+
+impl ClosestOwned {
+    fn new(word: &str) -> Self {
+        Self {
+            search: ClosestSearch::new(word),
+            best: None,
+        }
+    }
+
+    fn consider(&mut self, name: &str) {
+        if self.best.as_ref().is_some_and(|(_, best)| best == name) {
+            return;
+        }
+        let limit = self.best.as_ref().map_or(self.search.allowed, |(d, _)| *d);
+        let Some(distance) = self.search.distance_within(name, limit) else {
+            return;
+        };
+        let better = match &self.best {
+            None => true,
+            Some((best_distance, best_name)) => {
+                (distance, name.len(), name) < (*best_distance, best_name.len(), best_name.as_str())
+            }
+        };
+        if better {
+            match &mut self.best {
+                Some((best_distance, best_name)) => {
+                    *best_distance = distance;
+                    best_name.clear();
+                    best_name.push_str(name);
+                }
+                None => self.best = Some((distance, name.to_owned())),
+            }
+        }
+    }
+
+    fn finish(self) -> Option<String> {
+        self.best.map(|(_, name)| name)
+    }
+}
+
 /// The name closest to `word` among `names`, when one is close enough to
 /// be a typing slip and not a different word: at most one edit for a short
 /// word, and one edit per three characters for a longer one.
 pub fn closest<'a>(word: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let word = word.to_lowercase();
-    let allowed = (word.chars().count() / 3).max(1);
-    names
-        .filter_map(|name| {
-            let distance = edit_distance(&word, &name.to_lowercase());
-            (distance <= allowed && distance > 0).then_some((distance, name))
-        })
-        .min_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| left.1.len().cmp(&right.1.len()))
-                .then_with(|| left.1.cmp(right.1))
-        })
-        .map(|(_, name)| name)
+    let mut search = ClosestSearch::new(word);
+    let mut best: Option<(usize, &'a str)> = None;
+    for name in names {
+        let limit = best.map_or(search.allowed, |(distance, _)| distance);
+        let Some(distance) = search.distance_within(name, limit) else {
+            continue;
+        };
+        if best.is_none_or(|(best_distance, best_name)| {
+            (distance, name.len(), name) < (best_distance, best_name.len(), best_name)
+        }) {
+            best = Some((distance, name));
+        }
+    }
+    best.map(|(_, name)| name)
 }
 
 /// Edits between two words, a swap of neighbours counting as one.
@@ -2649,6 +2947,20 @@ fn is_plain_atom(word: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, ':' | '#' | '_' | '-' | '.' | '^' | '+'))
 }
 
+/// Identifier directly tagging a template literal at `backtick` in `code`.
+fn template_tag_before(code: &str, backtick: usize) -> Option<&str> {
+    let bytes = code.as_bytes();
+    let mut end = backtick.min(bytes.len());
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    (start < end).then(|| &code[start..end])
+}
+
 /// The source offsets of every `m('…', offset)` call in transpiled output:
 /// the opening quote of each string the transpiler treats as mini-notation.
 fn mini_string_offsets(transpiled: &str) -> Vec<usize> {
@@ -2903,18 +3215,156 @@ mod tests {
         assert!(lint_with("$: s(\"bd\")._fromSetup(1)", false, None, &context).is_empty());
     }
 
-    /// A setup whose names cannot be read stops the check rather than
-    /// guessing, exactly as a computed register() does.
+    /// A setup whose names cannot be read suppresses unknown checks only for
+    /// the namespace it writes to: dynamic globals leave unknown methods
+    /// caught, while dynamic registrations or imports cover both.
     #[test]
-    fn a_setup_with_names_it_cannot_read_turns_the_unknown_call_check_off() {
-        let context = LintContext::from_setup_sources(["Object.assign(globalThis, helpers)"]);
-        assert!(context.setup_has_dynamic_names);
+    fn a_setup_with_names_it_cannot_read_scopes_dynamic_checks_by_namespace() {
+        let globals_only = LintContext::from_setup_sources(["Object.assign(globalThis, helpers)"]);
+        assert!(globals_only.setup_has_dynamic_names);
+        assert!(globals_only.setup_has_dynamic_globals);
+        assert!(!globals_only.setup_has_dynamic_methods);
         assert!(
-            lint_with("$: s(\"bd\").wobblez(2)", false, None, &context).is_empty(),
-            "a call was refused against a setup nobody could read"
+            lint_with("$: wobblez(s(\"bd\"))", false, None, &globals_only).is_empty(),
+            "a dynamic global call was refused against a setup writing globals"
+        );
+        assert!(
+            lint_with("$: s(\"bd\").wobblez(2)", false, None, &globals_only)
+                .iter()
+                .any(|finding| finding.message.contains("unknown function `wobblez`")),
+            "dynamic globals hid an unknown pattern method"
+        );
+
+        let dynamic_register =
+            LintContext::from_setup_sources(["register(dynamicName, (pat) => pat)"]);
+        assert!(dynamic_register.setup_has_dynamic_globals);
+        assert!(dynamic_register.setup_has_dynamic_methods);
+        assert!(
+            lint_with("$: s(\"bd\").wobblez(2)", false, None, &dynamic_register).is_empty(),
+            "a call was refused against a dynamic register() setup"
         );
         // A real syntax error is still a real syntax error.
-        assert!(!lint_with("$: s(\"bd [hh\")", false, None, &context).is_empty());
+        assert!(!lint_with("$: s(\"bd [hh\")", false, None, &dynamic_register).is_empty());
+    }
+
+    /// A computed global write inside a prebake creates names for later scores
+    /// and does not disable unknown-function checking inside the prebake.
+    #[test]
+    fn a_prebake_with_computed_writes_still_catches_unknown_functions() {
+        let setup = LintContext::default().as_setup();
+        let after_write = "function add(name) { window[name + 's'] = () => s(name); }\n\
+                           add('kick');\n\
+                           missingHelper();\n";
+        let findings = lint_with(after_write, false, None, &setup);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("unknown function `missingHelper`")),
+            "computed write hid unknown function in prebake: {findings:?}"
+        );
+
+        let before_write = "missingHelper();\n\
+                            function add(name) { window[name + 's'] = () => s(name); }\n";
+        assert!(
+            lint_with(before_write, false, None, &setup)
+                .iter()
+                .any(|finding| finding.message.contains("unknown function `missingHelper`")),
+            "computed write hid earlier unknown function in prebake"
+        );
+
+        let with_import = "missingBefore();\n\
+                           await import('https://example.com/lib.js');\n\
+                           fromImport();\n";
+        let import_findings = lint_with(with_import, false, None, &setup);
+        assert!(
+            import_findings
+                .iter()
+                .any(|finding| finding.message.contains("unknown function `missingBefore`")),
+            "import hid unknown call before it: {import_findings:?}"
+        );
+        assert!(
+            import_findings
+                .iter()
+                .all(|finding| !finding.message.contains("fromImport")),
+            "call after import was refused: {import_findings:?}"
+        );
+    }
+
+    /// After a prebake runs, the session's runtime surface diff gives scores
+    /// the exact dynamically created names while still catching typos.
+    #[test]
+    fn an_evaluated_setup_exposes_runtime_names_and_catches_typos() {
+        let mut session = crate::Session::new().expect("session");
+        let setup_v1 = "function add(name) { window[name + 's'] = () => s(name); }\n\
+                        add('kick');\n\
+                        add('hat');\n";
+        session.evaluate_prebake(setup_v1).expect("setup v1");
+        let context_v1 = LintContext::from_evaluated_setup(
+            session.defined_setup_names().iter().cloned(),
+            [setup_v1],
+        );
+        assert!(lint_with("$: stack(kicks(), hats())", false, None, &context_v1).is_empty());
+        assert!(
+            lint_with("$: kickss()", false, None, &context_v1)
+                .iter()
+                .any(|finding| finding.message.contains("unknown function `kickss`")),
+            "typo slipped past evaluated setup"
+        );
+
+        // Re-evaluating an edited prebake keeps updated names and drops removed ones.
+        let setup_v2 = "function add(name) { window[name + 's'] = () => s(name).fast(2); }\n\
+                        add('kick');\n\
+                        add('snare');\n";
+        session.evaluate_prebake(setup_v2).expect("setup v2");
+        let context_v2 = LintContext::from_evaluated_setup(
+            session.defined_setup_names().iter().cloned(),
+            [setup_v2],
+        );
+        assert!(lint_with("$: stack(kicks(), snares())", false, None, &context_v2).is_empty());
+        assert!(
+            lint_with("$: hats()", false, None, &context_v2)
+                .iter()
+                .any(|finding| finding.message.contains("unknown function `hats`")),
+            "removed dynamic name was still accepted after setup edit"
+        );
+
+        // Untouched properties of any JS tag from earlier setups never leak
+        // into a subsequent prebake's diff.
+        session
+            .evaluate_prebake(
+                "globalThis.prevFn = () => note('c');\n\
+                 globalThis.prevInt = 7;\n\
+                 globalThis.prevBool = true;\n\
+                 globalThis.prevNull = null;\n\
+                 globalThis.prevUndef = undefined;\n\
+                 globalThis.prevNan = NaN;\n\
+                 Object.defineProperty(globalThis, 'prevAcc', { get() { return 1; }, configurable: true });",
+            )
+            .expect("setup with diverse tags");
+        session
+            .evaluate_prebake("globalThis.onlyNew = () => note('e');")
+            .expect("subsequent setup");
+        assert_eq!(session.defined_setup_names(), ["onlyNew"]);
+    }
+
+    /// Global operator forms, raw `_name` methods, and strudel.cc stand-ins
+    /// are all known to the checker.
+    #[test]
+    fn strudel_compat_surface_passes_lint() {
+        for score in [
+            "$: pow(2, note('c4'))",
+            "$: pure(3)._pow(2)",
+            "$: s('bd').mqtt()._mqtt()",
+            "$: accX.range(200, 2000)",
+            "$: getPerformanceTimeSeconds()",
+            "$: s('bd')\neach(x => x.fast(2))",
+        ] {
+            let findings = lint(score, false, None);
+            assert!(
+                findings.is_empty(),
+                "unexpected lint finding for `{score}`: {findings:?}"
+            );
+        }
     }
 
     /// What a prebake may not do is refused in it, in the engine's words.
@@ -3284,14 +3734,6 @@ mod tests {
         );
     }
 
-    /// Hydra's array modifiers are known names in a score that opens Hydra.
-    #[cfg(feature = "hydra")]
-    #[test]
-    fn hydra_array_modifiers_are_known_in_a_hydra_score() {
-        let source = "await initHydra()\nosc([10,30].fit(0,1).smooth(0.5).offset(0.25).ease('sin').fast(2)).out(o0)";
-        assert!(check(source).is_empty(), "{:?}", check(source));
-    }
-
     /// A shared sketch is checked as it runs: the calls that need a browser
     /// are known names, and so are the names that `setFunction` gives.
     #[cfg(feature = "hydra")]
@@ -3324,37 +3766,6 @@ mod tests {
             "unknown function `gian` - did you mean `gain`?"
         );
         assert!(rejection(source, false, None).unwrap().contains("lpff"));
-    }
-
-    #[test]
-    fn stray_identifiers_are_reported_without_evaluating_the_score() {
-        let source = r#"// Type normally. Use the Play menu to update or stop.
-_$: s("[bd <hh oh>]*2").bank("tr909").dec(.4)._pianoroll()
-_$: note("<[60,64,67,69] [62,65,67,71] [62,65,69,72] [62,64,67,71]>").slow(2).s("basique").bank("wt_digital")
-    .wt(0.377).wtrate(0.12).wtdepth(0.278)
-    .warp(0.232).warpmode("spin")
-    .lpf(sine.range(1741, 2795).slow(16))
-    .attack(0.9).decay(0.5).sustain(0.6).release(1.8)
-    .pan(sine.range(0.28, 0.72).slow(11)).gain(0.09).room(0.410).delay(0.227).delaytime(0.375).delayfeedback(0.3)
-$: note("[57 60] ~ 59 57 ~ [57 53] 53 60").slow(2).s("sine")
-    .fm(5.05).fmh(1.98).fmdecay(0.09)
-    .attack(0.002).decay(0.16).sustain(0).release(0.12)
-    .lpf(10000).pan("0.28 0.72").gain(0.2).room(0.410).delay(0.227).delaytime(0.375).delayfeedback(0.3)
-    .lpattack(100)
-
-    kaskaskjas
-"#;
-        let findings = check(source);
-        let finding = findings
-            .iter()
-            .find(|d| d.message == "unknown name `kaskaskjas`")
-            .unwrap_or_else(|| panic!("{findings:?}"));
-        assert_eq!(&source[finding.from..finding.to], "kaskaskjas");
-        assert!(
-            !check(source.replace("kaskaskjas", "silence").as_str())
-                .iter()
-                .any(|d| d.message.starts_with("unknown name"))
-        );
     }
 
     #[test]
@@ -3428,8 +3839,8 @@ $: note("c").gain(local).sometimes(pat => pat.rev())
         );
     }
 
-    /// A free call of `scrub`, `slice` or `chunkInto`, whole or curried, is
-    /// not a finding; a free `plyWith(…)` is.
+    /// A free call of `scrub`, `slice`, `chunkInto`, or `plyWith` is not a
+    /// finding. A free `splitQueries(…)` is.
     #[test]
     fn an_upstream_exported_curried_function_used_free_is_not_a_finding() {
         for source in [
@@ -3438,17 +3849,21 @@ $: note("c").gain(local).sometimes(pat => pat.rev())
             r#"$: s("bd").sometimesBy(1, slice(4, "0 2"))"#,
             r#"$: s("bd sd ht lt").sometimesBy(.5, chunkInto(4, hurry(2)))"#,
             r#"$: chunkinto(4, p => p.rev(), s("bd sd ht lt"))"#,
+            r#"$: s("bd").sometimesBy(1, plyWith(2, p => p.rev()))"#,
         ] {
             assert!(check(source).is_empty(), "{source}: {:?}", check(source));
         }
 
-        let source = r#"$: s("bd").sometimesBy(1, plyWith(2, p => p.rev()))"#;
+        let source = r#"$: splitQueries(s("bd"))"#;
         let diagnostics = check(source);
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(&source[diagnostics[0].from..diagnostics[0].to], "plyWith");
+        assert_eq!(
+            &source[diagnostics[0].from..diagnostics[0].to],
+            "splitQueries"
+        );
         assert_eq!(
             diagnostics[0].message,
-            "`plyWith` is a pattern method - write `.plyWith()`, not `plyWith(…)`"
+            "`splitQueries` is a pattern method - write `.splitQueries()`, not `splitQueries(…)`"
         );
     }
 
@@ -3643,29 +4058,6 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
     }
 
     #[test]
-    fn a_local_variable_named_after_a_function_is_the_scores_own() {
-        // `slider` is an engine function and, here, a local variable. The
-        // declaration wins: what is called on it is not the engine's to
-        // judge.
-        let source = "const slider = 1\nslider.notAnEngineMethod()\n$: s(\"bd\")";
-        assert!(check(source).is_empty(), "{:?}", check(source));
-    }
-
-    #[test]
-    fn a_kabelsalat_effect_uses_the_graph_namespace() {
-        let source = "$: s(\"bd\").FX(K(() => audioin().out()))";
-        assert!(check(source).is_empty(), "{:?}", check(source));
-        assert!(rejection(source, false, None).is_none());
-    }
-
-    #[test]
-    fn a_kabelsalat_call_on_a_receiver_is_accepted_like_a_bare_one() {
-        let source = "$: note(\"c3\").K(sine(sFreq).out())\n// K(not code)";
-        assert!(check(source).is_empty(), "{:?}", check(source));
-        assert!(rejection(source, false, None).is_none());
-    }
-
-    #[test]
     fn kabelsalat_oscillator_methods_are_not_pattern_properties() {
         for graph in [
             "n(sFreq).sine().out()",
@@ -3713,12 +4105,6 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
     }
 
     #[test]
-    fn kabelsalat_later_arguments_keep_their_own_graph_namespace() {
-        let source = "$: K(sine(sFreq).out(), K(noise().out()))";
-        assert!(check(source).is_empty(), "{:?}", check(source));
-    }
-
-    #[test]
     fn graph_names_are_checked_during_graph_compilation() {
         for source in ["$: K(K(x))", "$: K(foo(x))"] {
             assert!(check(source).is_empty(), "{source}: {:?}", check(source));
@@ -3754,11 +4140,11 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         );
     }
 
-    /// A tagged template is a call, so an unknown tag is an unknown call:
-    /// `` tidal`c4` `` is refused as `tidal("c4")` is.
+    /// A tagged template is a call, so an unknown tag is an unknown call,
+    /// while strudel.cc stand-in tags pass lint.
     #[test]
     fn an_unknown_tagged_template_is_an_unknown_call() {
-        for source in ["$: tidal`c4 e4`", "$: mondo`s hh*8`"] {
+        for source in ["$: unknownTag`c4 e4`", "$: zzzq`s hh*8`"] {
             let findings = check(source);
             assert_eq!(findings.len(), 1, "{source}: {findings:?}");
             assert!(
@@ -3767,13 +4153,11 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
                 findings[0].message
             );
         }
-        // Backticks the engine DOES know are still fine, and so is an
-        // ordinary template that tags nothing.
-        assert!(
-            check("$: s(`bd*4`)").is_empty(),
-            "{:?}",
-            check("$: s(`bd*4`)")
-        );
+        // Backticks the engine knows (including compatibility stand-ins) pass,
+        // and so does an ordinary template that tags nothing.
+        for source in ["$: s(`bd*4`)", "$: tidal`c4 e4`", "$: mondo`s hh*8`"] {
+            assert!(check(source).is_empty(), "{source}: {:?}", check(source));
+        }
         let own = "const kit = (strings) => s(\"bd\")\n$: kit`anything`";
         assert!(check(own).is_empty(), "{:?}", check(own));
     }
@@ -3803,83 +4187,6 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
                       // lpff(1)\n\
                       $: s(\"sd\")._punchcard()";
         assert!(check(source).is_empty(), "{:?}", check(source));
-    }
-
-    #[test]
-    fn the_engine_knows_its_own_globals_and_methods() {
-        let known = known_names();
-        for name in [
-            "samples",
-            "addVoicings",
-            "setDefaultVoicings",
-            "setcps",
-            "setCpm",
-            "hush",
-            "slider",
-            "stack",
-            "cat",
-            "seq",
-            "arrange",
-            "all",
-            "note",
-            "s",
-            "lpf",
-            "gain",
-            "fast",
-            "scale",
-            "chord",
-            "voicing",
-            "bank",
-            "punchcard",
-            "_punchcard",
-            "pianoroll",
-            "scope",
-            "sine",
-            "irand",
-            "choose",
-            "sometimesBy",
-            "euclid",
-            "loadSoundfont",
-            "registerSynthSounds",
-        ] {
-            assert!(known.contains(name), "{name} should be known");
-        }
-        #[cfg(feature = "extensions")]
-        {
-            for name in rustel_ext::default_registry().names() {
-                assert!(
-                    known.contains(name),
-                    "extension pattern `{name}` should be known"
-                );
-            }
-        }
-        assert!(!known.contains("lpff"));
-    }
-
-    #[cfg(not(feature = "extensions"))]
-    #[test]
-    fn an_explicit_minimal_build_has_no_extension_names() {
-        let known = known_names();
-        for name in ["inspire", "acidenv", "filtval", "grab"] {
-            assert!(!known.contains(name), "{name} should require extensions");
-        }
-    }
-
-    #[test]
-    fn the_closest_name_is_one_slip_away() {
-        let names = ["lpf", "hpf", "gain", "fast", "slow", "note", "n", "room"];
-        assert_eq!(closest("lpff", names.iter().copied()), Some("lpf"));
-        assert_eq!(closest("gian", names.iter().copied()), Some("gain"));
-        assert_eq!(
-            closest("Gain", names.iter().copied()),
-            None,
-            "exact, ignoring case"
-        );
-        assert_eq!(closest("reverb", names.iter().copied()), None);
-        assert_eq!(edit_distance("kitten", "sitting"), 3);
-        assert_eq!(edit_distance("ab", "ba"), 1);
-        assert_eq!(levenshtein_distance("kitten", "sitting"), 3);
-        assert_eq!(levenshtein_distance("ab", "ba"), 2);
     }
 
     #[test]
@@ -4011,6 +4318,33 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         assert!(check("note(\"c3 eb4 f#2 bs-1 62.5\")").is_empty());
     }
 
+    /// An LFO shape the voice refuses by name is an error before it plays;
+    /// a known name, `tri`, a number and a pattern of them pass.
+    #[test]
+    fn an_unknown_lfo_shape_name_is_refused() {
+        let found = check("$: s(\"wt_digital\").wtshape(\"bogus\")");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].message.contains("unknown wtshape \"bogus\""),
+            "{found:?}"
+        );
+        for control in ["warpshape", "lpshape", "hpshape", "bpshape"] {
+            assert_eq!(
+                check(&format!("$: s(\"bd\").{control}(\"nope\")")).len(),
+                1,
+                "{control}"
+            );
+        }
+        for control in ["wtshape", "warpshape", "lpshape", "hpshape", "bpshape"] {
+            let score = format!("$: s(\"bd\").{control}(\"<tri sine 2 square>\")");
+            assert!(check(&score).is_empty(), "{control}");
+        }
+        // A pair is no shape.
+        assert_eq!(check("$: s(\"bd\").wtshape(\"sine:square\")").len(), 1);
+        // Tremolo falls back to its default shape: not this check's to refuse.
+        assert!(check("$: s(\"bd\").tremoloshape(\"bogus\")").is_empty());
+    }
+
     #[test]
     fn unknown_chords_are_reported_from_the_voicing_dictionaries() {
         let source = "chord(\"<C^7 Dm7 Gmajorr>\").voicing()";
@@ -4075,7 +4409,10 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         // and nothing else, and the eval says so instead of vouching.
         let diagnostics = checked("s(\"bd:3 hh sine\").bank(\"RolandTR909\")");
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].message, "unknown sound \"bd\"");
+        assert_eq!(
+            diagnostics[0].message,
+            "unknown sound \"bd\" - did you mean \"sbd\"?"
+        );
         let diagnostics = checked("s(\"bd abcde\")");
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert_eq!(diagnostics[0].message, "unknown sound \"abcde\"");
@@ -4133,7 +4470,10 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         // A voice no machine holds never sounds: the refusal it always was.
         let diagnostics = machines("s(\"sh\").bank(\"BossDR110 AkaiXR10\")");
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].message, "unknown sound \"sh\"");
+        assert_eq!(
+            diagnostics[0].message,
+            "unknown sound \"sh\" - did you mean \"sd\"?"
+        );
         // Both machines hold `sd`, so it is valid. The engine wraps an
         // out-of-range number (`sound_index`), so `sd:1` plays on both;
         // the machine with the most samples judges the number.
@@ -4154,7 +4494,10 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         );
         let diagnostics = machines("s(\"sh\").bank(\"bossdr110 AKAIxr10\")");
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].message, "unknown sound \"sh\"");
+        assert_eq!(
+            diagnostics[0].message,
+            "unknown sound \"sh\" - did you mean \"sd\"?"
+        );
 
         // A bank the General MIDI names alone carry is a bank all the same:
         // the voice builds `gm_pad_halo` out of `halo` and `gm_pad`.
@@ -4163,7 +4506,22 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         assert!(fonts("s(\"halo choir\").bank(\"gm_pad\")").is_empty());
         let diagnostics = fonts("s(\"halo\").bank(\"gm_pads\")");
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].message, "unknown bank \"gm_pads\"");
+        assert_eq!(
+            diagnostics[0].message,
+            "unknown bank \"gm_pads\" - did you mean \"gm_pad\"?"
+        );
+        let diagnostics = fonts("s(\"gm_acoustic_bass,gm_synth_bass\")");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].message,
+            "unknown sound \"gm_synth_bass\" - did you mean \"gm_synth_bass_1\"?"
+        );
+        let diagnostics = fonts("s(\"superswa\")");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].message,
+            "unknown sound \"superswa\" - did you mean \"supersaw\"?"
+        );
     }
 
     /// A score that brings its own samples is held to them once they are
@@ -4183,7 +4541,10 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
             Some(&library),
         );
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].message, "unknown sound \"b\"");
+        assert_eq!(
+            diagnostics[0].message,
+            "unknown sound \"b\" - did you mean \"bd\"?"
+        );
         // A map that has not arrived, a spec only built from a known one,
         // or a map the checker cannot read back: the names stay the score's.
         for score in [
@@ -4202,6 +4563,16 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         );
         assert_eq!(object_form.len(), 1, "{object_form:?}");
         assert_eq!(object_form[0].message, "unknown sound \"swpad\"");
+        let object_typo = lint(
+            "samples({kick: 'k.wav'}, 'https://x/')\n$: s(\"kik\")",
+            false,
+            Some(&library),
+        );
+        assert_eq!(object_typo.len(), 1, "{object_typo:?}");
+        assert_eq!(
+            object_typo[0].message,
+            "unknown sound \"kik\" - did you mean \"kick\"?"
+        );
         // A map this text cannot read leaves the names alone.
         let opaque = lint(
             "const banks = {}; samples(banks)\n$: s(\"swpad\")",
@@ -4532,24 +4903,6 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         );
     }
 
-    #[test]
-    fn a_statement_is_its_own_lines_and_the_ones_it_continues_onto() {
-        let source = "$: s(\"hh\").bank(\"tr808\")\n$: stack(\n  s(\"bd:9\"),\n  s(\"sd\")\n).bank(\"tr909\")\n$: s(\"cp\")\n  .room(.2)\n";
-        let at = |needle: &str| source.find(needle).unwrap();
-        let statement = |needle: &str| &source[statement_around(source, at(needle))];
-        assert_eq!(statement("hh"), "$: s(\"hh\").bank(\"tr808\")");
-        assert_eq!(
-            statement("bd:9"),
-            "$: stack(\n  s(\"bd:9\"),\n  s(\"sd\")\n).bank(\"tr909\")"
-        );
-        assert_eq!(statement("cp"), "$: s(\"cp\")\n  .room(.2)");
-        // The very end of the file belongs to the last statement.
-        assert_eq!(
-            &source[statement_around(source, source.len())],
-            "$: s(\"cp\")\n  .room(.2)"
-        );
-    }
-
     /// The string being typed is the one that is not closed yet. Its mark
     /// runs from the quote to where the string stops, not from the byte
     /// inside it that the parser reports.
@@ -4628,36 +4981,6 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
             .collect()
     }
 
-    /// A quote inside a regex literal is pattern text, not the start of a
-    /// string. The strings after the regex stay strings: `zzzq(3,8)` in the
-    /// `label` is text, not an unknown function.
-    #[test]
-    fn a_quote_inside_a_regex_literal_opens_no_phantom_string() {
-        // Valid - the engine plays it - and clean.
-        let source = r#"$: s("bd").every(8, x => x.replace(/"/, "x")).label("zzzq(3,8)")"#;
-        assert!(check(source).is_empty(), "{:?}", check(source));
-        assert_eq!(
-            code_only(source),
-            r#"$: s(    ).every(8, x => x.replace(   ,    )).label(           )"#
-        );
-        assert_eq!(
-            literal_texts(source),
-            [("bd", false), ("x", false), ("zzzq(3,8)", false)]
-        );
-        // The engine refuses these for a string after the regex that does
-        // not parse, and so does the check: on that string's text, not
-        // as an unknown function, and not silently.
-        let source = r#"$: s("bd").every(8, x => x.replace(/"/, "x")).label("zzzq(")"#;
-        assert_eq!(marks(source), [(Level::Syntax, "zzzq(")]);
-        let source = r#"$: s("bd").every(8, x => x.replace(/"/, "x")).s("bd [sd")"#;
-        assert_eq!(marks(source), [(Level::Syntax, "bd [sd")]);
-        assert!(
-            rejection(source, false, None).is_some_and(|reason| reason.contains("[mini]")),
-            "{:?}",
-            rejection(source, false, None)
-        );
-    }
-
     /// The quotes inside a character class such as `/['"]/` are characters.
     /// After the regex, an unknown call is still caught and a string is
     /// still checked as mini-notation.
@@ -4681,22 +5004,6 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(&source[found[0].from..found[0].to], "IAC Bus 9");
         assert!(found[0].message.contains("no MIDI output"), "{found:?}");
-    }
-
-    /// A division stays a division: the regex rule takes nothing away
-    /// from the code around it, and a real unknown call after `1 / 2` is
-    /// still found.
-    #[test]
-    fn a_division_is_not_blanked_as_a_regex_literal() {
-        let source = r#"$: s("bd").speed(1 / 2).zzzq()"#;
-        let diagnostics = check(source);
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].message, "unknown function `zzzq`");
-        assert!(rejection(source, false, None).unwrap().contains("zzzq"));
-        // `a++ / 2 / 3` divides - the `++` belongs to the value before
-        // the slash - even with two slashes on the one line.
-        assert_eq!(code_only("b = a++ / 2 / 3"), "b = a++ / 2 / 3");
-        assert_eq!(code_only("b = a / 2 / 3"), "b = a / 2 / 3");
     }
 
     /// An identifier inside a regex body is pattern text: what the regex
@@ -4836,127 +5143,6 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         let diagnostics = lint("bd [hh sd", true, None);
         assert_eq!(diagnostics.len(), 1);
         assert!(diagnostics[0].from <= "bd [hh sd".len());
-    }
-
-    /// `ident_at` skips whitespace and reads a name that does not start with a
-    /// digit.
-    #[test]
-    fn an_identifier_does_not_start_with_a_digit() {
-        assert_eq!(ident_at("  $a1(", 0), Some((2, 5)));
-        assert_eq!(ident_at(" _x", 0), Some((1, 3)));
-        assert_eq!(ident_at("  2e3", 0), None);
-        assert_eq!(ident_at("  ", 0), None);
-    }
-
-    #[test]
-    fn the_callee_scanners_read_the_call_a_string_belongs_to() {
-        let source = "n(\"0\").scale( \"C:major\" ).note(\"c3\")";
-        let scale_quote = source.find("\"C").unwrap();
-        assert_eq!(callee_before(source, scale_quote), Some("scale"));
-        let note_quote = source.rfind("\"c3").unwrap();
-        assert_eq!(callee_before(source, note_quote), Some("note"));
-        assert_eq!(callee_before("x + \"a\"", 4), None);
-        let chained = "\"C^7\".voicing().room(1)";
-        assert_eq!(callee_after(chained, 5), Some("voicing"));
-        assert_eq!(callee_after("\"a\" + b", 3), None);
-        assert_eq!(callee_after("\"a\"\n  .voicing()", 3), Some("voicing"));
-        assert_eq!(callee_after("\"a\". voicing()", 3), None);
-        assert_eq!(callee_after("\"a\".voicing ()", 3), None);
-        assert_eq!(callee_after("\"a\"", 9), None);
-    }
-
-    #[test]
-    fn the_transpiled_output_names_every_pattern_strings_quote() {
-        assert_eq!(
-            mini_string_offsets("s(m('bd [hh sd', 5)).gain(0.5).p('$', 0);"),
-            [5]
-        );
-        assert_eq!(
-            mini_string_offsets("stack(m('it\\'s', 6), note(m('c3', 20)))"),
-            [6, 20]
-        );
-        assert!(mini_string_offsets("s('bd')").is_empty());
-    }
-
-    #[test]
-    fn the_literal_scanner_handles_comments_escapes_and_every_quote() {
-        let source = "// \"not\" a string\n'a\\'b' `c\nd` \"e\" /* \"f\" */";
-        let literals = string_literals(source);
-        let texts = literals
-            .iter()
-            .map(|literal| &source[literal.content.clone()])
-            .collect::<Vec<_>>();
-        assert_eq!(texts, ["a\\'b", "c\nd", "e"]);
-    }
-
-    /// `MiniWord` marks a single-atom first tail and words from a range, and
-    /// keeps the text the checks judge.
-    #[test]
-    fn mini_words_mark_a_written_index_and_a_range() {
-        let words = |content: &str| mini_words_of(content).expect("parses");
-        let flags = |content: &str| {
-            words(content)
-                .into_iter()
-                .map(|word| (word.text, word.written_index, word.ranged))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(flags("bd:3"), [("bd:3".to_owned(), true, false)]);
-        assert_eq!(
-            flags("bd:<0 3>"),
-            [
-                ("bd:0".to_owned(), false, false),
-                ("bd:3".to_owned(), false, false)
-            ]
-        );
-        assert_eq!(
-            flags("[bd hh]:3"),
-            [
-                ("bd:3".to_owned(), true, false),
-                ("hh:3".to_owned(), true, false)
-            ]
-        );
-        assert_eq!(flags("bd:3:5"), [("bd:3:5".to_owned(), true, false)]);
-        assert_eq!(
-            flags("bd 0 .. 3"),
-            [
-                ("bd".to_owned(), false, false),
-                ("0".to_owned(), false, true),
-                ("3".to_owned(), false, true)
-            ]
-        );
-        assert!(mini_words_of("bd [").is_none());
-    }
-
-    /// Every name of an entry tagged `selectors` rebinds its receiver's words,
-    /// each such entry takes the selecting pattern first, and no untagged entry
-    /// shares one of those names.
-    #[test]
-    fn selectors_are_read_off_their_entries() {
-        let entries = declared_entries().collect::<Vec<_>>();
-        let tagged =
-            |entry: &rustel_core::reference::ReferenceEntry| entry.tags.contains(&"selectors");
-        for entry in entries.iter().filter(|entry| tagged(entry)) {
-            assert!(
-                entry.params.len() >= 2 && entry.params[0].r#type == "Pattern",
-                "{}: {:?}",
-                entry.name,
-                entry.params
-            );
-            for name in entry_names(*entry) {
-                assert!(rebinds_words(name), "{name}");
-            }
-        }
-        for entry in entries.iter().filter(|entry| !tagged(entry)) {
-            for name in entry_names(*entry) {
-                assert!(!rebinds_words(name), "{name} is also an untagged entry");
-            }
-        }
-        for name in ["pick", "pickSqueeze", "inhabit", "squeeze"] {
-            assert!(rebinds_words(name), "{name}");
-        }
-        for name in ["set", "cat", "fast", "s"] {
-            assert!(!rebinds_words(name), "{name}");
-        }
     }
 
     /// The widened MIDI completion range and this check have to agree

@@ -14,6 +14,19 @@ Press Ctrl+C to stop. With `--watch`, each saved change updates playback.
 If evaluation or the first scheduling window fails, the last valid score
 continues.
 
+A score of patterns, controls, functions, arrows and lanes is native: rustel
+builds it with no script engine. A form that only JavaScript has, such as a
+loop or an index, moves the score to the script engine, which costs more
+time and memory. The start line and each update line then say so, with the
+line of the score that needs the engine:
+
+```text
+Updated song.strudel · script engine, line 12 needs it
+```
+
+With `--json`, the `live` start event and each `reload` event hold `engine`
+(`native` or `script`) and `script_line`.
+
 Add `--prebake setup.js` to load helpers before the score. Put shared functions
 on `globalThis`. A prebake cannot set tempo, select MIDI input, or open visuals.
 Studio has its own prebakes in Settings.
@@ -50,8 +63,9 @@ rustel export song.strudel -o take.wav --duration 30s \
 rustel export song.strudel --format midi -o take.mid
 ```
 
-The `--until-silence` command renders for about 30 seconds, then waits for
-audio to stay below **−60 dBFS for 2 seconds**. Silence detection starts only after audio
+The `--until-silence` command renders the length you give, 30 seconds in the
+example above and 8 cycles when no length is given, then waits for audio to
+stay below **−60 dBFS for 2 seconds**. The file ends where that silence began. Silence detection starts only after audio
 has reached the threshold. The extra time is limited to 60 seconds, including
 for a score that never reaches the threshold. These are the default floor
 and hold values.
@@ -76,8 +90,8 @@ Ctrl+C stops a WAV or MP3 export. A WAV export keeps a partial file once
 writing has started.
 
 `--stems` writes a `<name> stems` folder beside the file: the same bounce as
-`main.wav`, plus one stereo WAV per sounding orbit, named `1.wav` upward, in
-the export format.
+`main.wav`, plus one stereo WAV per sounding orbit, named by its orbit number
+(`1.wav` for the default orbit, `0.wav` for `o(0)`), in the export format.
 The stems are tapped after each orbit's delay, reverb, filter, duck and fader,
 before the master, so they sum back to an unmastered main and mastering stays
 in the DAW. Stems need a WAV format and refuse to overwrite an existing
@@ -117,16 +131,33 @@ calls `setMaxPolyphony`. Score-level `.limit()` still applies.
 
 ```sh
 rustel check song.strudel
+rustel check song.strudel --outline
 rustel query -e 'note("c e g").s("piano")' --begin 0 --end 2 --json
 rustel doc inspire
+rustel doc --all --json
+rustel lsp --stdio
 rustel validate song.strudel
 rustel bench song.strudel
 ```
 
 `check` checks syntax, mini-notation, names, and arguments without playback.
+It reports whether the score runs natively or needs the script engine, with the
+line that needs it. Pass `--outline` to print the statement and call tree with
+each node marked `native` or `script`. With `--json`, the final `check` object
+carries `status`, `engine`, `script_line`, and `outline` when `--outline` is
+set.
 `query` prints pattern events; JSON uses exact fractions. Query errors and
 refused sample imports return a failure status. A score must end on a pattern
 or collect patterns with `$:`. A definition-only `register(...)` is valid setup.
+`--prebake setup.js` runs a setup before the score in both, as for `play`, so
+a helper it defines is not reported as an unknown function.
+
+`doc --all` lists every reference entry and `doc --all --json` exports the full
+catalogue for editor tooling. `lsp --stdio` runs the built-in language server
+for completion, hover, and live diagnostics without starting audio. The
+[rustel-vscode](https://github.com/tzfm/rustel-vscode) extension uses it. See
+[Integrations](integrations.md) for LSP setup and live `--ui-events` telemetry
+and control commands.
 
 `validate`, `bench`, and `trace` provide validation, timing, and scheduling
 reports. Use their `--help` for options. `trace` gives no sound without
@@ -230,6 +261,10 @@ See [Csound](csound.md) for instruments, examples and exports.
 
 ```sh
 rustel play song.strudel --allow-local-samples ~/kits
+rustel samples list
+rustel samples list --pack Dirt-Samples --json
+rustel samples audition bd:2
+rustel samples audition --stdio
 rustel samples cache --list
 rustel samples cache piano
 rustel samples cache
@@ -242,6 +277,15 @@ A score loads samples only from an allowed source.
 a domain or an address, and `--strict-sample-origins` turns off the four
 built-in sources. See
 [Local samples](local-samples.md) and [Security](../SECURITY.md).
+
+`samples list` prints shipped or custom packs, sound names, variant counts, and
+cache status. Pass `--json` for a machine-readable catalogue, `--pack`,
+`--category`, or `--cached` to filter, and `--source` to inspect an external or
+local sample map. When a remote manifest fails or times out, cached packs still
+appear, `complete` is `false` in JSON, and warnings name the missing manifests.
+`samples audition` plays one sound or chord immediately, or
+starts a persistent `--stdio` worker for editor previews. See
+[Integrations](integrations.md#sample-catalogue) for schemas and wire commands.
 
 `samples cache` downloads the shipped packs for offline use. Repeat it to
 resume an interrupted download. `samples clear` removes all downloaded samples;
@@ -268,8 +312,11 @@ destructive commands then require `--force`.
 | 5 | Audio failure |
 | 128 + signal | Interrupted: 130 for Ctrl+C, 143 for SIGTERM |
 
-Recoverable MIDI or serial failures can leave playback running and return 0
-on normal completion. Argument errors use text diagnostics, even with `--json`.
+Recoverable MIDI, serial or audio input failures can leave playback running
+and return 0 on normal completion: an audio input that does not open is
+retried for the whole run. An export with a refused voice returns 0 too: the
+refusal is reported as `voice_refused` and the rest of the bounce plays.
+Use `check` to find such a score before it is exported. Argument errors use text diagnostics, even with `--json`.
 
 ## Configuration
 

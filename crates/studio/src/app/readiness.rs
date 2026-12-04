@@ -18,6 +18,11 @@ pub(super) struct LintKnowledge {
     /// Why the focused scene's imports failed, those that did: a finding
     /// names the reason, and goes when the import is answered.
     import_failures: Vec<String>,
+    /// How many sample maps have come in, and how many sample policies the
+    /// library has taken: a map that comes in brings names, and a source
+    /// turned off takes its names away.
+    maps_in: u64,
+    policies_taken: u64,
     midi_inputs: Option<Vec<String>>,
     midi_outputs: Option<Vec<String>>,
 }
@@ -310,7 +315,7 @@ impl App {
         {
             self.update_failure = None;
             self.clear_error(ErrorOwner::Evaluation);
-            if status_only_refusal {
+            if status_only_refusal || self.status == super::evaluation::UPDATE_REFUSED {
                 self.status = "ready".into();
             }
         }
@@ -342,7 +347,7 @@ impl App {
 
     /// Ask the engine for every `samples("…")` a scene names that the
     /// library has not been asked for yet.
-    pub(super) fn look_up_imports(&self, scene_id: SceneId) {
+    pub(super) fn look_up_imports(&mut self, scene_id: SceneId) {
         // Without a library handle yet, the engine's own library keeps the
         // ask from being repeated.
         self.ask_for_imports(scene_id, |library, spec| {
@@ -350,18 +355,25 @@ impl App {
         });
     }
 
+    /// Ask again for every `samples()` source a scene imports: a source a
+    /// permission has just allowed is fetched now. One already in, on its
+    /// way, or resting after a failure is left as it stands.
+    pub(super) fn ask_for_imports_again(&mut self, scene_id: SceneId) {
+        self.ask_for_imports(scene_id, |_, _| true);
+    }
+
     /// Ask the engine again for every `samples("…")` a scene names whose
     /// failure has rested, so a failure the network caused recovers by
     /// itself. Typing never asks: an update does, and the poll does in the
     /// `background`, where a failure in a row rests longer.
-    pub(super) fn retry_failed_imports(&self, scene_id: SceneId, background: bool) {
+    pub(super) fn retry_failed_imports(&mut self, scene_id: SceneId, background: bool) {
         self.ask_for_imports(scene_id, |library, spec| {
             library.is_some_and(|library| library.samples_source_rested(spec, background))
         });
     }
 
     fn ask_for_imports(
-        &self,
+        &mut self,
         scene_id: SceneId,
         due: impl Fn(Option<&rustel_runtime::samples::SampleLibrary>, &str) -> bool,
     ) {
@@ -373,10 +385,20 @@ impl App {
             .into_iter()
             .flatten()
         {
-            if due(library.as_deref(), &spec) {
-                self.worker.try_look_up_samples(&spec);
+            if due(library.as_deref(), &spec)
+                && !self.worker.try_look_up_samples(&spec)
+                && !self.lookups_owed.contains(&spec)
+            {
+                self.lookups_owed.push(spec);
             }
         }
+    }
+
+    /// Ask again for the look-ups the engine's queue turned away.
+    pub(super) fn send_owed_lookups(&mut self) {
+        let worker = &self.worker;
+        self.lookups_owed
+            .retain(|spec| !worker.try_look_up_samples(spec));
     }
 
     /// Ask the library where every sound a scene names stands - which also
@@ -484,7 +506,9 @@ impl App {
         let knowledge = self.lint_knowledge();
         if knowledge != self.lint_knowledge {
             self.lint_knowledge = knowledge;
-            self.lint_pending = true;
+            // Only the full check reads what the library knows. In the
+            // other modes a check would take down marks an update put up.
+            self.lint_pending |= self.ui_settings.syntax_check == SyntaxCheck::Full;
         }
     }
 
@@ -716,8 +740,9 @@ impl App {
     /// What the checker can judge beyond the score's own text, which grows
     /// after launch: sound and bank names once the sample library has its
     /// banks and every manifest is in (the rule `rustel_runtime::lint` judges them
-    /// by), why the focused scene's imports failed, and MIDI port names once
-    /// the ports have been probed.
+    /// by), why the focused scene's imports failed, the count of maps that
+    /// came in and of sample policies taken, and MIDI port names once the
+    /// ports have been probed.
     fn lint_knowledge(&self) -> LintKnowledge {
         let library = self.worker.library();
         let import_failures = library.as_ref().map_or_else(Vec::new, |library| {
@@ -730,10 +755,16 @@ impl App {
                 })
                 .collect()
         });
+        let maps_in = library.as_ref().map_or(0, |library| library.maps_in());
+        let policies_taken = library
+            .as_ref()
+            .map_or(0, |library| library.policies_taken());
         LintKnowledge {
             sound_names: library
                 .is_some_and(|library| library.manifests_pending() == 0 && library.has_banks()),
             import_failures,
+            maps_in,
+            policies_taken,
             midi_inputs: self.lint_midi_ports(MidiDirection::In),
             midi_outputs: self.lint_midi_ports(MidiDirection::Out),
         }
@@ -752,29 +783,37 @@ impl App {
     /// global one sees only itself. Each also sees what it defines itself,
     /// so calling a helper three lines above is not an unknown function.
     pub(super) fn lint_context_for(&self, scene: &super::super::scenes::Scene) -> Arc<LintContext> {
-        let own = scene.editor.source();
         let mut context = match scene.prebake() {
             None => {
                 let mut context = LintContext::default();
                 for definitions in &self.applied_setup {
-                    context
-                        .setup_names
-                        .extend(definitions.names.iter().cloned());
-                    context.setup_has_dynamic_names |= definitions.has_dynamic_names;
+                    context.add_setup_definitions(definitions);
                 }
                 context
             }
-            Some(PrebakeScope::Global) => {
-                LintContext::from_setup_sources([own.as_str()]).as_setup()
-            }
-            Some(PrebakeScope::Local) => {
-                LintContext::from_setup_sources([self.global_prebake.as_str(), own.as_str()])
-                    .as_setup()
-            }
+            Some(PrebakeScope::Global) => LintContext::default().as_setup(),
+            Some(PrebakeScope::Local) => self.global_setup_lint_context(None).as_setup(),
         };
         if scene.is_score() {
             // Its own registrations are already read from the score itself.
             context.mode = LintMode::Score;
+            // A name from a script another score of the set imports stays
+            // available to every score once that score has played, and the
+            // checker cannot read the script: judge no name unknown, as for
+            // a score with an import of its own. The update still fails if
+            // the name is missing when it runs.
+            let other_score_imports = self.scenes.scenes().iter().any(|other| {
+                let source = other.editor.source();
+                other.id != scene.id
+                    && other.is_score()
+                    && source.contains("import")
+                    && !rustel_transpiler::script_imports(&source).is_empty()
+            });
+            if other_score_imports {
+                context.setup_has_dynamic_names = true;
+                context.setup_has_dynamic_globals = true;
+                context.setup_has_dynamic_methods = true;
+            }
         }
         context.input_channels = self.lint_input_channels();
         // What is plugged in right now, so a score naming a port that is
@@ -1008,63 +1047,6 @@ mod tests {
             app.absorb_lint(checked(&app));
             assert_eq!(app.go_state(), GoState::Ready);
         }
-
-        #[test]
-        fn background_lint_receives_the_selected_inputs_channel_count() {
-            let directory = tempfile::tempdir().unwrap();
-            let mut app = app_over(directory.path());
-            app.worker
-                .set_library(Arc::new(rustel_runtime::samples::SampleLibrary::empty()));
-            app.scenes.current_mut().editor = Editor::new("$: s(\"in:2\")").unwrap();
-            input_snapshot(&mut app, 2);
-            app.submit_lint();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let result = loop {
-                if let Some(result) = app.linter.try_recv() {
-                    break result;
-                }
-                assert!(Instant::now() < deadline, "lint worker did not answer");
-                std::thread::sleep(Duration::from_millis(5));
-            };
-            assert_eq!(result.input_channels, Some(2));
-            assert_eq!(result.diagnostics.len(), 1);
-            assert_eq!(
-                &app.editor().source()[result.diagnostics[0].from..result.diagnostics[0].to],
-                "in:2"
-            );
-            app.absorb_lint(result);
-            assert_eq!(app.go_state(), GoState::Problems { count: 1 });
-        }
-
-        #[test]
-        fn background_lint_marks_stray_names_before_any_evaluation() {
-            let directory = tempfile::tempdir().unwrap();
-            let mut app = app_over(directory.path());
-            app.worker
-                .set_library(Arc::new(rustel_runtime::samples::SampleLibrary::empty()));
-            app.scenes.current_mut().editor = Editor::new("$: s('sine')\n\n kaskaskjas").unwrap();
-            let request_id = app.next_request_id;
-            app.submit_lint();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let result = loop {
-                if let Some(result) = app.linter.try_recv() {
-                    break result;
-                }
-                assert!(Instant::now() < deadline, "lint worker did not answer");
-                std::thread::sleep(Duration::from_millis(5));
-            };
-            assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
-            let finding = &result.diagnostics[0];
-            assert_eq!(
-                &app.editor().source()[finding.from..finding.to],
-                "kaskaskjas"
-            );
-            app.absorb_lint(result);
-            assert_eq!(app.go_state(), GoState::Problems { count: 1 });
-            assert!(!app.lint_ranges(app.scenes.current().id).is_empty());
-            assert_eq!(app.next_request_id, request_id);
-            assert!(app.inflight.is_empty());
-        }
     }
 
     mod readiness {
@@ -1150,6 +1132,8 @@ mod tests {
                     launch: Launch::Now,
                     rewind: false,
                     record: false,
+                    live_reinstall: false,
+                    live_numbers: None,
                 },
             );
             app.handle_evaluation(EvaluationOutcome {

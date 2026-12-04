@@ -33,7 +33,7 @@ sudo usermod -aG audio "$USER"
 
 ## MIDI output
 
-`.midi()` adds a MIDI route and keeps the local audio route:
+`.midi()` sends a pattern to MIDI in place of local audio, as on strudel.cc:
 
 ```javascript
 $: note("c3 e3 g3 b3").midi('IAC Bus 1')
@@ -43,7 +43,12 @@ $: note("c a f e").midiport("<0 1>").midi()
 
 Either quote style works for device names. `.midi()` defaults to output 0.
 A blank selector is refused. Per-event `midiport` overrides the `.midi()`
-selector. Port errors do not stop local audio.
+selector. A pattern with only `ccn` and `ccv` sends control changes and no
+sound. To hear a pattern and send it to MIDI too, stack the two:
+
+```javascript
+$: stack(note("c3 e3"), note("c3 e3").midi())
+```
 
 Supported controls include `midichan`, `velocity`, `ccn`, `ccv`, `progNum`,
 `midibend`, `miditouch`, `midicmd`, and CC messages from `midimap`.
@@ -114,10 +119,13 @@ An incoming Start does not start playback. A clock without a Start message
 sets tempo without setting song position. A clock silent for half a second
 is dropped.
 
-In Studio, press Ctrl+P and use Tab to select the `midi` tab. The `clock in`
-and `clock out` rows are below the port list. Left and Right step a clock row
-through `none` and the ports ticked for that direction. On a port row, Left
-and Right select the `in` or `out` box and Space ticks it.
+In Studio, press Ctrl+P and use Tab to select the `midi` tab. The `clock in`,
+`clock out`, and `offset` rows are below the port list. Left and Right step a
+clock row through `none` and the ports ticked for that direction. On a port
+row, Left and Right select the `in` or `out` box and Space ticks it. The
+`offset` row and per-port `offset` column adjust MIDI output latency in
+milliseconds (`-` sends earlier, `+` delays) for both `.midi()` onsets and MIDI
+Clock Out.
 
 Use `midi-monitor PORT --timing`
 to inspect traffic. To send transport messages from the score instead:
@@ -262,6 +270,28 @@ SuperDirt.start;
 Run the OSC score after SuperDirt finishes starting. Do not call
 `SuperDirt.start` inside your own server boot callback: it reboots the server.
 
+### Changing SuperDirt effects during a note
+
+Use `.sdbus(busid, control, value)` with `.superdirt()` to modulate a
+SuperDirt effect while a note is sounding:
+
+```javascript
+$: s("sawtooth")
+  .note("c2")
+  .slow(2)
+  .sdbus(0, "lpf", "300 1200 2400 600")
+  .superdirt()
+```
+
+`.sdbus()` assigns the named control to SuperCollider control bus `c<busid>`
+in `/dirt/play` and attaches the bus value pattern. `.superdirt()` sends
+`/dirt/play` only when a note starts (port 57120 by default) and sends
+`/c_set` updates to scsynth (port 57110 by default, or the optional second
+argument of `.superdirt(port, busPort)`) on note onset and whenever the bus
+value changes during the note. Both ports share the same host policy as
+`.osc()`: loopback is allowed by default and other IP literals require
+`--allow-osc-host`.
+
 ## Serial output
 
 ```javascript
@@ -285,6 +315,41 @@ reaches the port up to half a second after it reaches the audio.
 Use an enumerated USB-serial adapter. On Windows, a com0com pair works if
 its ports appear in the system list. Read the peer port at the same baud.
 Pseudo-terminal paths from `socat` are not accepted on Linux or macOS.
+
+## WebSocket input
+
+`websocket(url)` connects to a `ws://` WebSocket server and turns the latest
+JSON message into a continuous pattern:
+
+```javascript
+const sensor = websocket('ws://127.0.0.1:8080')
+$: s("sawtooth").note("c3 e3 g3").lpf(sensor.fmap(m => m.cutoff ?? 800))
+```
+
+Before the server sends valid JSON, the pattern reads `{}`. Malformed JSON
+leaves the previous value in place. When the server disconnects, rustel retries
+with an increasing delay.
+
+WebSocket connections are off by default. Allow each address on the command
+line with `--allow-websocket`:
+
+```sh
+rustel play song.strudel --allow-websocket ws://127.0.0.1:8080
+rustel studio song.strudel --allow-websocket ws://192.168.1.25:8080
+```
+
+Repeat `--allow-websocket` for multiple servers. Allowing an origin such as
+`ws://127.0.0.1:8080` also allows paths under it such as
+`ws://127.0.0.1:8080/sensor`.
+
+In Studio, a refused address appears on the Permissions page of Settings as a
+`socket` row turned off. Press Enter or Space on that row to connect right away
+and save the address. Press Space again to disconnect and reset the pattern
+back to `{}`.
+
+Only `ws://` is supported. Messages are capped at 64 KiB and 32 levels of
+nesting, and a session holds at most 8 active WebSocket connections. Offline
+bounces in Studio do not open WebSocket connections.
 
 ## Output latency
 
@@ -351,6 +416,9 @@ period cannot reduce latency. Larger requests add buffer space.
 
 `RUSTEL_LIVE_BUFFER_FRAMES` overrides automatic.
 `RUSTEL_MAX_LIVE_LATENCY_MS` sets the accepted latency ceiling, from 50-5000 ms.
+The default is 250 ms, or 2000 ms inside WSL. Live playback stops when the
+output buffers more than that, so a large `--buffer-frames`, 8192 or more
+with most devices, needs the ceiling raised.
 
 ## Finding what makes a machine slow
 
@@ -406,6 +474,8 @@ The default build and the release binaries include the `midi` and `serial`
 features. With these features, live scores can access the MIDI and serial
 ports visible to the user without a separate grant. Play only scores that you
 trust with those devices, or use a build without these features. Non-loopback
-OSC always needs `--allow-osc-host`.
+OSC and MQTT destinations always need `--allow-osc-host` or `--allow-mqtt-host`,
+and `websocket(url)` always needs `--allow-websocket` or a grant in Studio
+Settings.
 These routes do not provide general JavaScript device, socket, or filesystem
 access. See [SECURITY.md](../SECURITY.md).

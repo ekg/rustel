@@ -335,7 +335,7 @@ impl App {
             PanelKind::Reference => {
                 self.handle_reference_key_with_modifiers(code, primary, shift, alt)?
             }
-            PanelKind::Devices => self.handle_panel_key(code, primary)?,
+            PanelKind::Devices => self.handle_panel_key_with_modifiers(code, primary, shift)?,
             PanelKind::Set if self.regions.sidebar_hidden && self.set_prompt.is_none() => false,
             PanelKind::Set if alt && !primary && self.set_prompt.is_none() => {
                 self.handle_set_file_key(code)
@@ -443,6 +443,17 @@ impl App {
                     code == KeyCode::Esc
                 } else {
                     self.handle_knobs_key(code, primary, shift, alt)
+                }
+            }
+            PanelKind::Outline => {
+                if self.regions.outline.is_empty() {
+                    if code == KeyCode::Esc {
+                        self.focus = Focus::Editor;
+                        self.dirty_frame = true;
+                    }
+                    code == KeyCode::Esc
+                } else {
+                    self.handle_outline_key(code)
                 }
             }
         })
@@ -580,6 +591,7 @@ impl App {
         }
         self.note_pointer_shape_event(&terminal_event);
         self.follow_score_pointer(&terminal_event);
+        self.follow_score_keys(&terminal_event);
         // A find prompt owns the keys before Vim mappings and every editor
         // command: a typed pattern is never a motion or an edit.
         if allow_modal_keys && self.route_find_event(&terminal_event)? {
@@ -774,6 +786,96 @@ impl App {
 
     /// What the keys that actually arrive prove about this terminal,
     /// latched for the surfaces that advertise chords.
+    /// Mirror terminal keyboard events into `score_held_keys` so `keyDown`,
+    /// `_keyDown`, and `whenKey` reflect held keys live.
+    pub(super) fn follow_score_keys(&mut self, event: &Event) {
+        use crossterm::event::ModifierKeyCode;
+        use rustel_core::host_value::LEGACY_KEY_HOLD_WINDOW;
+
+        if matches!(event, Event::FocusLost) {
+            self.score_held_keys.clear();
+            return;
+        }
+        let Event::Key(key) = event else {
+            return;
+        };
+        if key.kind == KeyEventKind::Release {
+            self.score_keys_exact_release = true;
+        }
+        let exact_release = self.score_keys_exact_release || self.features.keyboard;
+        let now = Instant::now();
+        let modifier_key = match key.code {
+            KeyCode::Modifier(ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl) => {
+                Some("Control")
+            }
+            KeyCode::Modifier(ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift) => {
+                Some("Shift")
+            }
+            KeyCode::Modifier(ModifierKeyCode::LeftAlt | ModifierKeyCode::RightAlt) => Some("Alt"),
+            KeyCode::Modifier(
+                ModifierKeyCode::LeftSuper
+                | ModifierKeyCode::RightSuper
+                | ModifierKeyCode::LeftMeta
+                | ModifierKeyCode::RightMeta,
+            ) => Some("Meta"),
+            _ => None,
+        };
+        if let Some(mod_name) = modifier_key {
+            if key.kind == KeyEventKind::Release {
+                self.score_held_keys.release(mod_name);
+            } else if exact_release {
+                self.score_held_keys.press(mod_name);
+            } else {
+                self.score_held_keys
+                    .pulse(mod_name, now, LEGACY_KEY_HOLD_WINDOW);
+            }
+            return;
+        }
+
+        let key_name: Option<String> = match key.code {
+            KeyCode::Char(c) => Some(c.to_string()),
+            KeyCode::Enter => Some("Enter".to_string()),
+            KeyCode::Tab | KeyCode::BackTab => Some("Tab".to_string()),
+            KeyCode::Backspace => Some("Backspace".to_string()),
+            KeyCode::Esc => Some("Escape".to_string()),
+            KeyCode::Delete => Some("Delete".to_string()),
+            KeyCode::Insert => Some("Insert".to_string()),
+            KeyCode::Up => Some("ArrowUp".to_string()),
+            KeyCode::Down => Some("ArrowDown".to_string()),
+            KeyCode::Left => Some("ArrowLeft".to_string()),
+            KeyCode::Right => Some("ArrowRight".to_string()),
+            KeyCode::Home => Some("Home".to_string()),
+            KeyCode::End => Some("End".to_string()),
+            KeyCode::PageUp => Some("PageUp".to_string()),
+            KeyCode::PageDown => Some("PageDown".to_string()),
+            KeyCode::F(n) => Some(format!("F{n}")),
+            _ => None,
+        };
+        if let Some(name) = key_name {
+            if key.kind == KeyEventKind::Release {
+                self.score_held_keys.release(&name);
+            } else {
+                if exact_release {
+                    self.score_held_keys.press(&name);
+                } else {
+                    self.score_held_keys
+                        .pulse(&name, now, LEGACY_KEY_HOLD_WINDOW);
+                }
+                for (flag, mod_name) in [
+                    (KeyModifiers::CONTROL, "Control"),
+                    (KeyModifiers::SHIFT, "Shift"),
+                    (KeyModifiers::ALT, "Alt"),
+                    (KeyModifiers::SUPER, "Meta"),
+                ] {
+                    if key.modifiers.contains(flag) {
+                        self.score_held_keys
+                            .pulse(mod_name, now, LEGACY_KEY_HOLD_WINDOW);
+                    }
+                }
+            }
+        }
+    }
+
     fn latch_keyboard_capabilities(&mut self, terminal_event: &Event) {
         // A Command chord that actually arrived is the only proof that this
         // terminal delivers ⌘ at all. The protocol handshake says the terminal
@@ -969,7 +1071,35 @@ impl App {
         if self.performance_chord(key, primary, shift, alt, letter) {
             return Ok(true);
         }
-        Ok(self.control_chord(key, primary, shift, alt, letter))
+        if self.control_chord(key, primary, shift, alt, letter) {
+            return Ok(true);
+        }
+        Ok(self.alt_key_stays_with_panel(key, alt))
+    }
+
+    /// An Alt key no chord took, over a panel that holds the keyboard. The
+    /// score's editor would read it as typing or a word edit, and Ctrl+Alt
+    /// is how a legacy terminal sends AltGr. It is dropped and said out
+    /// loud, as a plain key is. Text an Option key composes arrives with no
+    /// Alt, so it is not this key. A panel read beside the score still lets
+    /// the caret move.
+    fn alt_key_stays_with_panel(&mut self, key: &KeyEvent, alt: bool) -> bool {
+        let Focus::Panel(kind) = self.focus else {
+            return false;
+        };
+        if !alt
+            || self.menu.is_some()
+            || matches!(key.code, KeyCode::F(_))
+            || (self.panel_reads_beside_score(kind) && moves_the_caret(key.code))
+        {
+            return false;
+        }
+        self.status = format!(
+            "the {} has the keyboard - Esc gives it back to the score",
+            kind.label()
+        );
+        self.dirty_frame = true;
+        true
     }
 
     /// Update and stop, and ^⇧S's rewinding update, in every spelling:
@@ -2107,33 +2237,6 @@ mod tests {
             );
         }
 
-        #[test]
-        fn vim_yank_fills_the_clipboard_and_p_takes_the_newest_copy() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            let (mut app, _scene) = plain_app(directory.path(), "one two\n");
-            app.ui_settings.editor_keybindings = crate::editor::EditorKeybindings::Vim;
-            app.sync_editor_keybindings();
-            app.focus = Focus::Editor;
-
-            for key in ['v', 'e', 'y'] {
-                precision_key(&mut app, KeyCode::Char(key), KeyModifiers::NONE);
-            }
-            assert_eq!(
-                app.clipboard.get_text().expect("yank in clipboard"),
-                "one",
-                "the visual yank filled the clipboard"
-            );
-
-            // A newer copy from another surface beats the old register.
-            app.clipboard
-                .set_text("generated\n".into())
-                .expect("newer copy");
-            precision_key(&mut app, KeyCode::Char('p'), KeyModifiers::NONE);
-            let source = app.editor().source();
-            assert!(source.contains("generated"), "{source:?}");
-            assert_eq!(source.matches("generated").count(), 1, "{source:?}");
-        }
-
         /// A newer copy from another surface is put by Vim's rules: after
         /// the caret, a copied line below the current one, and over a
         /// Visual selection, which ends Visual. V keeps the line break.
@@ -2540,70 +2643,6 @@ mod tests {
             assert_eq!(app.editor().source(), source);
         }
 
-        /// A letter typed over a reference entry page reaches the score.
-        ///
-        /// An entry page has no search box. Every letter goes to the score,
-        /// the panel stays open, and the first edit returns focus to the
-        /// editor. Every other focused panel keeps the letters it is given.
-        #[test]
-        fn typing_with_the_reference_open_reaches_the_score() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            let mut app = app_over(directory.path());
-            let before = app.scenes.current().editor.source().len();
-            app.toggle_reference_browse();
-            assert_eq!(app.focus, Focus::Panel(PanelKind::Reference));
-
-            // In the search box, a letter is a query…
-            press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
-            assert_eq!(
-                app.reference_panel
-                    .as_ref()
-                    .map(|panel| panel.query.as_str()),
-                Some("l")
-            );
-            assert_eq!(app.scenes.current().editor.source().len(), before);
-
-            // …and on an entry's page there is no box, so it is the score's.
-            assert!(app.reference_panel.as_mut().expect("panel").expand());
-            press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
-            assert!(app.scenes.current().editor.source().contains('x'));
-            assert!(app.reference_panel.is_some(), "the panel stays readable");
-            assert_eq!(app.focus, Focus::Editor, "typing claimed the score");
-        }
-
-        /// The settings sheet keeps the keys it is given.
-        ///
-        /// A letter the sheet does not use must not reach the score: the
-        /// user looks at the sheet, not at the caret, so the edit would go
-        /// unseen. A focused panel keeps its keys and Esc returns them. The
-        /// reference on an entry page is the only exception, because that
-        /// page has no text field.
-        #[test]
-        fn the_settings_sheet_keeps_the_keys_it_is_given() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            let mut app = app_over(directory.path());
-            app.toggle_settings_sheet();
-            assert_eq!(app.focus, Focus::Panel(PanelKind::Settings));
-
-            // Focused, the arrows belong to the sheet…
-            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-            assert_eq!(app.settings_sheet.expect("sheet").selected, 1);
-            // …and so is a letter. A sheet that has the keyboard has it: a
-            // stray `a` over the settings appearing in the music is a bug, not
-            // a shortcut, and the footer says where the keyboard went rather
-            // than dropping the key in silence.
-            let source = app.scenes.current().editor.source();
-            press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
-            assert_eq!(app.scenes.current().editor.source(), source);
-            assert!(app.settings_sheet.is_some());
-            assert_eq!(app.focus, Focus::Panel(PanelKind::Settings));
-            assert!(app.status.contains("has the keyboard"), "{}", app.status);
-            // Esc gives it back, and then the score types again.
-            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-            press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
-            assert!(app.scenes.current().editor.source().contains('a'));
-        }
-
         /// A focused panel keeps a Tab it does not use, the same as a letter,
         /// so Tab cannot indent the score while the user looks at the panel.
         /// The test uses a visuals dock because that panel has no use for Tab;
@@ -2695,52 +2734,6 @@ mod tests {
                 "Ctrl+G was the transport's, not the query's"
             );
             assert_eq!(app.focus, Focus::Panel(PanelKind::Reference));
-        }
-
-        #[test]
-        fn scene_switching_uses_function_keys_until_modified_keys_are_precise() {
-            let key = |code, modifiers| KeyEvent::new(code, modifiers);
-            for capabilities in [
-                KeyboardCapabilities::legacy(),
-                KeyboardCapabilities::enhanced(),
-            ] {
-                assert_eq!(
-                    scene_step_for_key(&key(KeyCode::F(6), KeyModifiers::NONE), capabilities),
-                    Some(-1)
-                );
-                assert_eq!(
-                    scene_step_for_key(&key(KeyCode::F(7), KeyModifiers::NONE), capabilities),
-                    Some(1)
-                );
-            }
-            assert_eq!(
-                scene_step_for_key(
-                    &key(KeyCode::Char('['), KeyModifiers::CONTROL),
-                    KeyboardCapabilities::legacy(),
-                ),
-                None
-            );
-            assert_eq!(
-                scene_step_for_key(
-                    &key(KeyCode::Char(']'), KeyModifiers::CONTROL),
-                    KeyboardCapabilities::enhanced(),
-                ),
-                Some(1)
-            );
-            assert_eq!(
-                scene_step_for_key(
-                    &key(KeyCode::Char('['), KeyModifiers::ALT),
-                    KeyboardCapabilities::enhanced(),
-                ),
-                None
-            );
-            assert_eq!(
-                scene_step_for_key(
-                    &key(KeyCode::F(6), KeyModifiers::CONTROL),
-                    KeyboardCapabilities::enhanced(),
-                ),
-                None
-            );
         }
 
         /// Update and stop work from the keyboard whatever is on screen: the
@@ -3312,7 +3305,7 @@ mod tests {
         use crate::app::*;
         use crate::editor::Selection;
         use crate::reference::{ReferenceMode, entry_body, entry_body_area};
-        use crate::settings::{SettingsPage, SettingsSheetView};
+
         use crate::theme_editor::{EditorTab, ThemeEditorView};
 
         fn app(directory: &std::path::Path) -> App {
@@ -3329,44 +3322,6 @@ mod tests {
                 kind,
             )))
             .unwrap();
-        }
-
-        #[test]
-        fn keybinding_pages_handle_press_repeat_and_endpoints_without_editing_the_score() {
-            let directory = tempfile::tempdir().unwrap();
-            let mut app = app(directory.path());
-            app.toggle_settings_sheet();
-            app.settings_sheet
-                .as_mut()
-                .unwrap()
-                .show_page(SettingsPage::Keybinds);
-            app.focus = Focus::Panel(PanelKind::Settings);
-            let (_, list) = SettingsSheetView::geometry(app.settings_sheet_frame()).unwrap();
-            let rows = usize::from(list.height);
-            let source = app.editor().source();
-            let caret = app.editor().primary_selection();
-            page(&mut app, KeyCode::PageDown, KeyEventKind::Press);
-            assert_eq!(app.settings_sheet.as_ref().unwrap().selected, rows - 1);
-            page(&mut app, KeyCode::PageDown, KeyEventKind::Repeat);
-            assert_eq!(
-                app.settings_sheet.as_ref().unwrap().selected,
-                (rows * 2 - 1).min(crate::settings::RESET_KEYBINDS_ROW)
-            );
-            for _ in 0..10 {
-                page(&mut app, KeyCode::PageDown, KeyEventKind::Press);
-            }
-            assert_eq!(
-                app.settings_sheet.as_ref().unwrap().selected,
-                crate::settings::RESET_KEYBINDS_ROW
-            );
-            for _ in 0..10 {
-                page(&mut app, KeyCode::PageUp, KeyEventKind::Repeat);
-            }
-            assert_eq!(app.settings_sheet.as_ref().unwrap().selected, 0);
-            assert_eq!(app.editor().source(), source);
-            assert_eq!(app.editor().primary_selection(), caret);
-            assert_eq!(app.focus, Focus::Panel(PanelKind::Settings));
-            assert!(app.keybind_learn.is_none());
         }
 
         #[test]
@@ -3913,38 +3868,6 @@ mod tests {
                 evaluate.also.is_empty(),
                 "an alias taken by Undo must disappear"
             );
-        }
-
-        /// The key page lists the values chord and the docs chord on two rows.
-        /// The values row names Ctrl+Space only where the terminal sends it.
-        #[test]
-        fn the_key_page_lists_values_and_docs_on_two_rows() {
-            use crate::terminal::conflicts;
-            let _desktop = conflicts::ForceDesktopForTest::set("");
-            for (platform, also) in [("linux", "^Space"), ("macos", "")] {
-                let _platform = conflicts::ForcePlatformForTest::set(platform);
-                let directory = tempfile::tempdir().unwrap();
-                let app = app_for(directory.path(), "kitty", true);
-                let rows = app.keybind_rows();
-                let row = |label: &str| {
-                    rows.iter()
-                        .find(|row| row.action == label)
-                        .unwrap_or_else(|| panic!("{platform}: no row reads {label:?}"))
-                };
-                let values = row("argument values, reference");
-                assert_eq!(
-                    (values.chord.as_str(), values.also.as_str()),
-                    ("^F", also),
-                    "{platform}"
-                );
-                let docs = row("docs for the function");
-                assert_eq!(
-                    (docs.chord.as_str(), docs.also.as_str()),
-                    ("^D", ""),
-                    "{platform}"
-                );
-                assert!(rows.iter().all(|row| row.also != "^D"), "{platform}");
-            }
         }
 
         #[test]

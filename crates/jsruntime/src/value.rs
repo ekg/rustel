@@ -207,7 +207,7 @@ fn from_js_within_depth(
     } else if let Some(n) = v.as_number() {
         Value::F64(n)
     } else if let Some(s) = v.as_string() {
-        Value::Str(js_string_text(s)?)
+        Value::Str(js_string_text(s)?.into())
     } else if v.is_big_int() {
         // `Number(bigint)`: the exact decimal digits parse to the correctly
         // rounded f64, and magnitudes past f64 read as ±infinity.
@@ -228,7 +228,7 @@ fn from_js_within_depth(
                 items.push(from_js_within_depth(&item, remaining, depth + 1)?);
             }
         }
-        Value::List(items)
+        Value::list(items)
     } else if let Some(object) = v.as_object() {
         // Each property charges one element, so a child shared by several
         // keys cannot multiply the walk past the budget. Arrays reached
@@ -242,7 +242,7 @@ fn from_js_within_depth(
         }
         Value::object(entries)
     } else {
-        Value::Str(format!("{v:?}"))
+        Value::Str(format!("{v:?}").into())
     })
 }
 
@@ -363,11 +363,11 @@ pub(super) fn callback_hap<'js>(
 ) -> rquickjs::Result<rquickjs::Value<'js>> {
     let stack = host_stack(ctx)?;
     let factory: Function = stack.as_object().get(HAP_FACTORY)?;
-    let whole: rquickjs::Value = match hap.whole {
+    let whole: rquickjs::Value = match hap.whole() {
         Some(span) => span_seed(ctx, span)?.into_value(),
         None => rquickjs::Value::new_undefined(ctx.clone()),
     };
-    let part = span_seed(ctx, hap.part)?;
+    let part = span_seed(ctx, hap.part())?;
     let value = to_js(ctx, &hap.value)?;
     let context = hap_context_to_js(ctx, hap)?;
     factory.call((whole, part, value, context))

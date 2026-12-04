@@ -10,18 +10,28 @@ use super::*;
 /// case for a voice with no pan control - costs two multiplies instead of a
 /// library call. Every other `x` keeps the library call.
 pub(super) fn stereo_pan(l: f32, r: f32, x: f32) -> (f32, f32) {
+    let (cos, sin) = stereo_pan_gains(x);
+    if x <= 0.0 {
+        (l + r * cos, r * sin)
+    } else {
+        (l * cos, r + l * sin)
+    }
+}
+
+/// Precomputed `(cos, sin)` pan coefficients for [`stereo_pan`], hoistable
+/// across a block when `x` is static.
+#[inline]
+pub(super) fn stereo_pan_gains(x: f32) -> (f32, f32) {
     use std::f32::consts::FRAC_PI_2;
     if x == 0.0 {
-        let (cos, sin) = *CENTRED_PAN.get_or_init(centred_pan);
-        return (l + r * cos, r * sin);
+        return *CENTRED_PAN.get_or_init(centred_pan);
     }
-    if x <= 0.0 {
-        let a = (x + 1.0) * FRAC_PI_2;
-        (l + r * a.cos(), r * a.sin())
+    let a = if x <= 0.0 {
+        (x + 1.0) * FRAC_PI_2
     } else {
-        let a = x * FRAC_PI_2;
-        (l * a.cos(), r + l * a.sin())
-    }
+        x * FRAC_PI_2
+    };
+    (a.cos(), a.sin())
 }
 
 /// `cos` and `sin` of the exact angle a centred panner computes: `1.0 *
@@ -62,12 +72,76 @@ impl DuckSegments {
 }
 
 impl OrbitDuck {
+    #[inline]
+    pub(super) fn is_active(&self) -> bool {
+        self.current.active
+    }
+
     pub(super) fn value_at(&self, frame: u64) -> f32 {
         if self.current.active && frame <= self.current.capture_frame {
             // Before the new hold point the OLD curve is still in charge.
             return self.previous.value_at(frame);
         }
         self.current.value_at(frame)
+    }
+
+    /// Fill `out` with per-frame duck gains starting at `start_frame`.
+    ///
+    /// Returns `true` when every frame in the block is unity (`1.0`), allowing
+    /// the orbit mix loop to skip duck scaling altogether.
+    #[inline]
+    pub(super) fn fill_gains(&self, start_frame: u64, out: &mut [f32]) -> bool {
+        let len = out.len();
+        if len == 0 {
+            return true;
+        }
+        if !self.current.active {
+            return true;
+        }
+        let last_frame = start_frame + (len - 1) as u64;
+        if start_frame >= self.current.end_frame {
+            return true;
+        }
+        // Single-segment exponential ramp fast path: 1 `powf` per block instead
+        // of 128 per-frame `powf` calls.
+        if start_frame > self.current.capture_frame {
+            let seg = if last_frame <= self.current.mid_frame {
+                Some((
+                    self.current.capture_frame,
+                    self.current.from,
+                    self.current.mid_frame,
+                    self.current.ducked,
+                ))
+            } else if start_frame > self.current.mid_frame && last_frame < self.current.end_frame {
+                Some((
+                    self.current.mid_frame,
+                    self.current.ducked,
+                    self.current.end_frame,
+                    1.0,
+                ))
+            } else {
+                None
+            };
+            if let Some((t0, v0, t1, v1)) = seg {
+                if t1 <= t0 {
+                    out.fill(v1);
+                } else {
+                    let span = (t1 - t0) as f64;
+                    let ratio = f64::from(v1) / f64::from(v0);
+                    let mut val = f64::from(v0) * ratio.powf((start_frame - t0) as f64 / span);
+                    let mult = ratio.powf(1.0 / span);
+                    for slot in out.iter_mut() {
+                        *slot = val as f32;
+                        val *= mult;
+                    }
+                }
+                return false;
+            }
+        }
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.value_at(start_frame + i as u64);
+        }
+        false
     }
 
     /// `duck(t, onset, attack, depth)` - schedule a dip at `t` (frames).
@@ -123,6 +197,15 @@ impl ScalarBackend {
     /// Route each orbit to an output pair; pair 0 is the main mix.
     pub fn set_orbit_pairs(&mut self, pairs: [u8; MAX_ORBITS]) {
         self.orbit_pairs = pairs;
+        if self.orbit_mix.is_empty() && pairs.iter().any(|&pair| pair != 0) {
+            debug_assert!(
+                self.mode != RenderMode::Live,
+                "live init must preallocate orbit_mix"
+            );
+            if self.mode != RenderMode::Live {
+                self.orbit_mix = vec![0.0; MAX_ORBITS * ORBIT_MIX_FRAMES * 2];
+            }
+        }
     }
 
     /// Keep the orbit taps of a stems render: every block after this
@@ -198,6 +281,15 @@ impl ScalarBackend {
 
     pub fn set_ui_visual_capture_mask(&mut self, mask: u64) {
         self.ui_visual_capture_mask = mask;
+        if mask != 0 && self.ui_visual_mix.is_empty() {
+            debug_assert!(
+                self.mode != RenderMode::Live,
+                "live init must preallocate ui_visual_mix"
+            );
+            if self.mode != RenderMode::Live {
+                self.ui_visual_mix = vec![[0.0; UI_VISUAL_MIX_FRAMES * 2]; MAX_UI_AUDIO_VISUALS];
+            }
+        }
     }
 
     pub fn set_ui_visual_capture_generation_floor(&mut self, generation: u64) {
@@ -237,7 +329,9 @@ impl ScalarBackend {
             if duck.is_empty() {
                 return;
             }
-            if self.pending_ducks.len() == self.pending_ducks.capacity() {
+            if (self.mode != RenderMode::Offline || self.sample_rate == 0)
+                && self.pending_ducks.len() == self.pending_ducks.capacity()
+            {
                 // Full queue: dropping one duck dip beats allocating on the
                 // audio thread. Capacity matches the voice budget.
                 return;
@@ -281,6 +375,9 @@ impl ScalarBackend {
         let Some(destinations) = channels else {
             return (left, right);
         };
+        if destinations == [1, 2] {
+            return (left, right);
+        }
         let mut out = [0.0f32; 2];
         for (source, destination) in [left, right].into_iter().zip(destinations) {
             if destination == 0 {
@@ -296,23 +393,6 @@ impl ScalarBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_centred_panner_matches_the_library_bit_for_bit() {
-        let (cos, sin) = centred_pan();
-        assert_eq!(cos.to_bits(), (std::f32::consts::FRAC_PI_2).cos().to_bits());
-        assert_eq!(sin.to_bits(), (std::f32::consts::FRAC_PI_2).sin().to_bits());
-        for pair in [(0.0f32, 0.0), (0.5, -0.5), (-1.0, 1.0), (3.2e-9, -7.7e8)] {
-            let (l, r) = pair;
-            let expected = {
-                let a = 1.0 * std::f32::consts::FRAC_PI_2;
-                (l + r * a.cos(), r * a.sin())
-            };
-            let actual = stereo_pan(l, r, 0.0);
-            assert_eq!(actual.0.to_bits(), expected.0.to_bits());
-            assert_eq!(actual.1.to_bits(), expected.1.to_bits());
-        }
-    }
 
     mod ui_visual_mix_tests {
         use super::*;

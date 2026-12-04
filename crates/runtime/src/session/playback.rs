@@ -49,10 +49,16 @@ impl Session {
     fn play_window_guarded(
         &mut self,
         start_secs: f64,
-        duration_secs: f64,
+        mut duration_secs: f64,
         query_js_budget: Duration,
         reanchor: bool,
     ) -> Result<PlayReport, RuntimeError> {
+        // A bounce of cycles is given only a first guess at its length, which
+        // a fast tempo lane can bring under the cap.
+        let end_cycle = self.render_cycles.filter(|_| reanchor);
+        if end_cycle.is_some() && duration_secs.is_finite() {
+            duration_secs = duration_secs.min(MAX_DURATION_SECS);
+        }
         // Validate here as well as in the CLI: every caller needs a finite,
         // non-negative window so timeline collection terminates. Zero is valid.
         if !duration_secs.is_finite() {
@@ -91,7 +97,7 @@ impl Session {
             // `play()` is a new transport lifetime. A key placed before a
             // caller stopped the exposed Transport handle must not replay in
             // the new offline/render pass.
-            self.js.midi_input_bus().clear_keys();
+            self.js.clear_midi_keys();
         }
         self.transport.start();
         let generation = if reanchor {
@@ -112,6 +118,21 @@ impl Session {
         let cancellation = self.transport.stopped_flag();
         let horizon = self.config.horizon;
         let step = scheduler.refill_floor_seconds();
+        // A bounce of cycles ends where the scheduler's own tempo map puts
+        // the last cycle. Each fill learns the tempo changes up to its
+        // horizon, so the end is read again after every tick, and it is
+        // exact once the fills pass it: the loop runs a step past the end
+        // even when the horizon is shorter than a step.
+        let lead = if end_cycle.is_some() {
+            horizon.max(step)
+        } else {
+            horizon
+        };
+        let window_end = |scheduler: &Scheduler, fallback: f64| {
+            end_cycle.map_or(fallback, |cycle| {
+                (scheduler.time_at_cycle(cycle) - start_secs).clamp(0.0, MAX_DURATION_SECS)
+            })
+        };
 
         // The scheduler queries the graph on its own clock, outside
         // `JsRuntime::query`, so callback-bearing graphs need an explicit host
@@ -146,10 +167,17 @@ impl Session {
 
         let mut onsets = Vec::new();
         let mut overflowed = false;
+        let mut offline_hooks_invoked = 0usize;
+        let mut hook_logs: Vec<String> = Vec::new();
+        let mut hook_errors: Vec<String> = Vec::new();
         // Captured before the closure borrows the session's parts.
         let direct_diagnostic_logging = self.direct_diagnostic_logging;
         let collect = |onsets: &mut Vec<OnsetEventJson>,
                        overflowed: &mut bool,
+                       offline_hooks_invoked: &mut usize,
+                       hook_logs: &mut Vec<String>,
+                       hook_errors: &mut Vec<String>,
+                       duration_secs: f64,
                        events: Vec<rustel_scheduler::Event>| {
             for event in events {
                 // The whole timeline stays in memory until this call returns.
@@ -160,19 +188,51 @@ impl Session {
                     return;
                 }
                 if event.target_time <= start_secs + duration_secs + f64::EPSILON {
+                    let event_cps = event.cps.unwrap_or(self.config.cps);
+                    let suppress_local_audio = event
+                        .schedule_hooks
+                        .as_deref()
+                        .is_some_and(|hooks| hooks.iter().any(|h| h.dominant));
+                    if let (Some(hooks), Some(hap)) =
+                        (event.schedule_hooks.as_deref(), event.hook_hap.as_deref())
+                        && *offline_hooks_invoked < MAX_OFFLINE_SCHEDULE_HOOKS_PER_PLAY
+                    {
+                        let budget_left =
+                            MAX_OFFLINE_SCHEDULE_HOOKS_PER_PLAY - *offline_hooks_invoked;
+                        let slice = &hooks[..hooks.len().min(budget_left)];
+                        *offline_hooks_invoked += slice.len();
+                        let errors = js.invoke_schedule_hooks(
+                            slice,
+                            hap,
+                            event.target_time,
+                            event.target_time,
+                            event_cps,
+                            SCHEDULE_HOOK_BUDGET,
+                        );
+                        hook_errors.extend(errors);
+                        for line in js.take_logs() {
+                            if direct_diagnostic_logging {
+                                eprintln!("{}", serde_json::json!({ "log": { "message": line } }));
+                            } else {
+                                hook_logs.push(line);
+                            }
+                        }
+                    }
                     onsets.push(OnsetEventJson {
                         onset_id: event.onset_id,
                         generation: event.generation,
                         whole_begin: event.whole_begin.show(),
-                        duration_secs: event.duration.to_f64()
-                            / event.cps.unwrap_or(self.config.cps),
+                        duration_secs: event.duration.to_f64() / event_cps,
                         target_time: event.target_time,
                         live_controls: event.live_controls,
                         ui_visuals: event.ui_visuals,
                         cps: event.cps,
                         value: ValueJson::from_value(&event.value),
                         value_show: event.value.show(),
+                        non_finite_pitch: crate::hap_json::non_finite_pitch(&event.value),
                         log_line: event.log_line.as_deref().map(str::to_owned),
+                        suppress_local_audio,
+                        is_part_update: event.is_part_update,
                     });
                     // Print logs for accepted onsets so re-querying a span
                     // does not print twice. With direct logging off they are
@@ -194,7 +254,7 @@ impl Session {
         let mut callback_failure: Option<String> = None;
         let mut contained_throw: Option<String> = None;
         let mut iterations = 0u64;
-        while t <= start_secs + duration_secs + horizon {
+        while t <= start_secs + duration_secs + lead {
             iterations += 1;
             // The same report the live route makes: a query that threw is
             // silent by design, but never unexplained.
@@ -248,7 +308,16 @@ impl Session {
                 }
                 _ => {}
             }
-            collect(&mut onsets, &mut overflowed, scheduler.drain_due(&clock));
+            duration_secs = window_end(scheduler, duration_secs);
+            collect(
+                &mut onsets,
+                &mut overflowed,
+                &mut offline_hooks_invoked,
+                &mut hook_logs,
+                &mut hook_errors,
+                duration_secs,
+                scheduler.drain_due(&clock),
+            );
             if overflowed {
                 break;
             }
@@ -269,10 +338,25 @@ impl Session {
                     rustel_scheduler::TickStatus::Refused => {
                         refused = scheduler.refusal().cloned();
                     }
-                    _ => collect(&mut onsets, &mut overflowed, scheduler.drain_due(&clock)),
+                    _ => collect(
+                        &mut onsets,
+                        &mut overflowed,
+                        &mut offline_hooks_invoked,
+                        &mut hook_logs,
+                        &mut hook_errors,
+                        duration_secs,
+                        scheduler.drain_due(&clock),
+                    ),
                 }
             }
         }
+
+        // A bounce of cycles whose last cycle lies past the cap is refused, as
+        // a length in seconds over it is, rather than cut short.
+        let too_long = end_cycle
+            .is_some_and(|cycle| scheduler.time_at_cycle(cycle) - start_secs > MAX_DURATION_SECS)
+            && !stopped
+            && refused.is_none();
 
         // A throw raised by the last tick (the loop's final iteration or the
         // final drain) has no next-iteration take to pick it up, and a break
@@ -288,6 +372,13 @@ impl Session {
             contained_throw.get_or_insert(message);
         }
         if !direct_diagnostic_logging {
+            for line in hook_logs {
+                self.report_diagnostic(
+                    "log",
+                    line.clone(),
+                    serde_json::json!({ "log": { "message": line } }),
+                );
+            }
             for line in onsets.iter().filter_map(|onset| onset.log_line.as_deref()) {
                 self.report_diagnostic(
                     "log",
@@ -296,12 +387,25 @@ impl Session {
                 );
             }
         }
+        for message in hook_errors {
+            self.report_diagnostic(
+                "schedule-hook",
+                message.clone(),
+                serde_json::json!({ "schedule_hook": { "message": message } }),
+            );
+        }
 
         self.last_play_iterations = iterations;
         // Typed all the way through: the limit decides the outcome, not the
         // wording of its message.
         if let Some(refusal) = refused {
             return Err(refusal.into());
+        }
+        if too_long {
+            return Err(RuntimeError::ResourceLimit(format!(
+                "the cycles asked last more than {MAX_DURATION_SECS} seconds at the \
+                 tempo the score sets: ask for fewer cycles"
+            )));
         }
         if overflowed || queue_full {
             return Err(RuntimeError::ResourceLimit(format!(
@@ -352,13 +456,19 @@ impl Session {
         }
 
         Ok(PlayReport {
-            // Only a throw empties a window. A contained callback failure
+            // A throw empties a window. A contained callback failure
             // (a `filterValues`/`filterHaps` predicate that threw) fails
             // open: the hap it judged keeps playing and the bounce is
             // complete, so the diagnostic above reports it and the exit
             // status does not fail. A lane whose throw a stack contained
             // is missing from the bounce, so it does fail.
-            query_threw: thrown.or(contained_throw),
+            //
+            // A bounce whose every note a contained failure dropped is
+            // silence because of the error, not a bounce that fails open:
+            // it fails as a throw does, with the same message.
+            query_threw: thrown
+                .or(contained_throw)
+                .or_else(|| callback_failure.filter(|_| onsets.is_empty())),
             duration_secs,
             cps: self.config.cps,
             generation,
@@ -390,14 +500,18 @@ impl Session {
         let mut report = self.play(duration_secs)?;
         let device = rustel_audio::ScalarDevice::open_default()
             .map_err(|error| RuntimeError::Audio(error.to_string()))?;
-        let csound = self.csound.for_render();
+        let csound = self.csound().for_render();
         let (events, notices) =
             rustel_voice::with_diagnostic_policy(self.direct_diagnostic_logging, || {
                 if let Some(library) = &self.samples {
                     // The device, not the config, decides what rate this run
                     // decodes to.
                     library.set_render_rate(device.sample_rate());
-                    for onset in &report.onsets {
+                    for onset in report
+                        .onsets
+                        .iter()
+                        .filter(|onset| crate::render::plays_locally(onset))
+                    {
                         let _ = crate::render::scalar_event(
                             onset,
                             device.sample_rate(),
@@ -622,7 +736,7 @@ impl Session {
             // that fails, or one that never plays, leaves them.
             if *at < end_secs && self.generation() != generation_before {
                 held.retain(|onset| onset.target_time < *at);
-                let snapshot = self.csound.snapshot();
+                let snapshot = self.csound_snapshot();
                 if csound_saves.last().is_some_and(|(last, _)| last == at) {
                     csound_saves.pop();
                 }
@@ -658,12 +772,25 @@ impl Session {
                 .then_with(|| a.onset_id.cmp(&b.onset_id))
         });
         onsets.dedup_by_key(|onset| onset.onset_id);
-        let csound = self.csound.with_render_timeline(csound_saves);
+        self.ensure_default_samples_for_onsets(&onsets);
+        let csound = self.csound().with_render_timeline(csound_saves);
 
         // The mp3 door is the same render; only the container differs, so a
         // tape bounced either way is the same audio.
+        // The fader of the take, in frames, ahead of the limiter as live.
+        let fader_steps: Vec<(usize, f32)> = self
+            .export_fader
+            .iter()
+            .map(|(secs, db)| {
+                (
+                    (secs.max(0.0) * f64::from(self.config.sample_rate)).round() as usize,
+                    10f32.powf(db / 20.0),
+                )
+            })
+            .collect();
+        let fader = (!fader_steps.is_empty()).then_some(&fader_steps[..]);
         let (plugin_lines, voices_refused) = self.render_under_diagnostic_policy(|session| {
-            if mp3 {
+            if mp3 && session.export_limiter.is_none() && fader.is_none() {
                 crate::render::write_scalar_mp3_with_dispatch(
                     out_path,
                     session.config.sample_rate,
@@ -676,6 +803,37 @@ impl Session {
                     Some(&csound),
                     &session.render_stop(None),
                 )
+            } else if mp3 {
+                // The limiter runs on the rendered audio: stage it as WAV
+                // beside the target, then encode what it kept.
+                let staged = out_path.with_extension("rendering.wav");
+                let encoded = crate::render::write_scalar_wav_controlled_with_dispatch(
+                    &staged,
+                    session.config.sample_rate,
+                    end_secs,
+                    &onsets,
+                    session.config.cps,
+                    session.samples.as_deref(),
+                    print_progress,
+                    rustel_audio::RenderControl {
+                        limiter: session.export_limiter,
+                        fader,
+                        ..rustel_audio::RenderControl::default()
+                    },
+                    rustel_audio::WavSampleFormat::Pcm16,
+                    session.config.dsp_dispatch,
+                    session.max_polyphony(),
+                    Some(&csound),
+                    false,
+                    &session.render_stop(None),
+                )
+                .and_then(|(bytes, refused, lines)| {
+                    let pcm = crate::render::read_pcm16_stereo_wav(&staged)?;
+                    crate::render::encode_mp3(out_path, session.config.sample_rate, &pcm)?;
+                    Ok((bytes, refused, lines))
+                });
+                let _ = std::fs::remove_file(&staged);
+                encoded
             } else {
                 crate::render::write_scalar_wav_controlled_with_dispatch(
                     out_path,
@@ -690,7 +848,8 @@ impl Session {
                         cancelled: None,
                         finish: None,
                         stop_when_silent: None,
-                        limiter: None,
+                        limiter: session.export_limiter,
+                        fader,
                     },
                     rustel_audio::WavSampleFormat::Pcm16,
                     session.config.dsp_dispatch,
@@ -732,6 +891,7 @@ impl Session {
             onset_count: onsets.len(),
             voices_refused,
             plugin_lines,
+            unknown_chords: Vec::new(),
         })
     }
 
@@ -747,10 +907,27 @@ impl Session {
         self.render_tail_secs = secs.max(0.0);
     }
 
+    /// End a bounce at cycle `cycles` instead of at its length in seconds.
+    /// The length passed to the render is then only the first guess: the
+    /// render runs on until the cycle, at whatever tempo a `cps` lane sets
+    /// on the way. The setting lasts until the next render ends; `None`
+    /// clears it.
+    pub fn set_render_cycles(&mut self, cycles: Option<f64>) {
+        self.render_cycles = cycles
+            .filter(|cycles| cycles.is_finite() && *cycles > 0.0)
+            .and_then(Fraction::from_f64);
+    }
+
     /// Apply a master limiter to WAV/MP3 file exports. `None` bypasses it;
     /// score-level `.limit()` effects are independent of this setting.
     pub fn set_export_limiter(&mut self, limiter: Option<rustel_audio::RenderLimiter>) {
         self.export_limiter = limiter;
+    }
+
+    /// The master fader of a replayed take for [`Self::render_session`]:
+    /// `(seconds, dB)` steps, each from its time on. Empty is unity.
+    pub fn set_export_fader(&mut self, steps: Vec<(f64, f32)>) {
+        self.export_fader = steps;
     }
 
     /// Write a `<name> stems` folder beside each scalar WAV export:
@@ -812,6 +989,7 @@ impl Session {
     /// [`RuntimeError::Cancelled`], as it ends a bounce to a file.
     pub fn render_pcm(&mut self, duration_secs: f64) -> Result<Vec<f32>, RuntimeError> {
         let play = self.play(duration_secs)?;
+        self.ensure_default_samples_for_onsets(&play.onsets);
         self.render_under_diagnostic_policy(|session| {
             crate::render::render_scalar_pcm_with_refusals(
                 session.config.sample_rate,
@@ -821,7 +999,7 @@ impl Session {
                 session.samples.as_deref(),
                 session.config.dsp_dispatch,
                 session.max_polyphony(),
-                Some(&session.csound),
+                Some(session.csound()),
                 &session.render_stop(None),
             )
             .map(|(pcm, refused, _)| (pcm, refused))
@@ -836,6 +1014,32 @@ impl Session {
         crate::render::RenderStop {
             transport: Some(Arc::clone(&self.transport)),
             finish,
+        }
+    }
+
+    /// Start the default sample library when deferred on-demand loading is
+    /// armed and at least one onset needs host sample/IR/plugin resolution.
+    fn ensure_default_samples_for_onsets(&mut self, onsets: &[OnsetEventJson]) {
+        if self.default_samples_on_demand
+            && self.samples.is_none()
+            && crate::render::onsets_need_sample_library(
+                onsets,
+                self.config.sample_rate,
+                self.config.cps,
+            )
+            && let Err(error) = self.enable_default_samples()
+        {
+            let message = error.to_string();
+            let record = serde_json::json!({
+                "sample_library": { "status": "unavailable", "message": message }
+            });
+            if self.direct_diagnostic_logging {
+                crate::render::report_progress(record, || {
+                    format!("warning: the sample library is unavailable - {error}")
+                });
+            } else {
+                self.report_diagnostic("sample-library-unavailable", message, record);
+            }
         }
     }
 
@@ -891,7 +1095,24 @@ impl Session {
                 "stems are written for a scalar WAV export, not another format".into(),
             ));
         }
-        let play = self.play(duration_secs)?;
+        // Only the chords of this bounce are its to report.
+        let _ = rustel_core::voicings::take_unknown_chords();
+        let play = self.play(duration_secs);
+        let unknown_chords: Vec<String> = rustel_core::voicings::take_unknown_chords()
+            .into_iter()
+            .map(|chord| format!("cannot voice chord \"{chord}\" - it is silent"))
+            .collect();
+        // The cycles are for this one bounce.
+        self.render_cycles = None;
+        let play = play?;
+        // A bounce of cycles knows its length only once it has played.
+        let duration_secs = play.duration_secs;
+        if matches!(
+            format,
+            RenderFormat::ScalarWav | RenderFormat::ScalarF32Wav | RenderFormat::ScalarMp3
+        ) {
+            self.ensure_default_samples_for_onsets(&play.onsets);
+        }
         // `--until-silence` ends the file early, so the requested duration is
         // a ceiling rather than a fact. Report what is actually on disk. The
         // scheduler stopped at the length; the audio may run on into the
@@ -937,7 +1158,7 @@ impl Session {
                     session.samples.as_deref(),
                     session.config.dsp_dispatch,
                     session.max_polyphony(),
-                    Some(&session.csound),
+                    Some(session.csound()),
                     &stop,
                 )
                 .map_err(render_error)?;
@@ -963,11 +1184,12 @@ impl Session {
                         finish: None,
                         stop_when_silent,
                         limiter: session.export_limiter,
+                        fader: None,
                     },
                     rustel_audio::WavSampleFormat::Pcm16,
                     session.config.dsp_dispatch,
                     session.max_polyphony(),
-                    Some(&session.csound),
+                    Some(session.csound()),
                     // The staged WAV feeds the mp3 encoder; stems are refused
                     // for mp3 before this point.
                     false,
@@ -1002,6 +1224,7 @@ impl Session {
                         finish: None,
                         stop_when_silent,
                         limiter: session.export_limiter,
+                        fader: None,
                     },
                     match format {
                         RenderFormat::ScalarF32Wav => rustel_audio::WavSampleFormat::Float32,
@@ -1009,7 +1232,7 @@ impl Session {
                     },
                     session.config.dsp_dispatch,
                     session.max_polyphony(),
-                    Some(&session.csound),
+                    Some(session.csound()),
                     session.stems_export,
                     &stop,
                 )
@@ -1017,7 +1240,7 @@ impl Session {
                 .map_err(render_error)
             }
             RenderFormat::OnsetJson => {
-                write_onset_dump(out_path, &play.onsets)?;
+                write_onset_dump_until(out_path, &play.onsets, &stop)?;
                 Ok(((None, Vec::new()), Vec::new()))
             }
             RenderFormat::Midi => {
@@ -1110,6 +1333,7 @@ impl Session {
             onset_count: play.onsets.len(),
             voices_refused,
             plugin_lines,
+            unknown_chords,
         })
     }
 }
@@ -1197,6 +1421,8 @@ impl Session {
         }
         #[cfg(feature = "osc")]
         self.collect_pending_osc(&onsets, now, cps);
+        #[cfg(feature = "mqtt")]
+        self.collect_pending_mqtt(&onsets, now, cps);
 
         let mut input_warnings: Vec<String> = Vec::new();
         // The onset of each event, for its plugin chain and its lead.
@@ -1208,6 +1434,7 @@ impl Session {
             rustel_voice::with_diagnostic_policy(self.direct_diagnostic_logging, || {
                 onsets
                     .iter()
+                    .filter(|onset| crate::render::plays_locally(onset))
                     .filter_map(|onset| {
                         match self.live_audio_event(onset, sample_rate, cps, lookup) {
                             Ok(event) => {
@@ -1595,11 +1822,35 @@ mod tests {
         );
     }
 
+    /// Runs `run` while another thread stops `transport` every millisecond.
+    /// `play` restarts the transport, so one timed stop can land before that
+    /// restart and be lost, and a fast run can end before it.
+    fn while_stopping<T>(transport: &rustel_scheduler::Transport, run: impl FnOnce() -> T) -> T {
+        struct SetOnDrop<'a>(&'a AtomicBool);
+        impl Drop for SetOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    transport.stop();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            // A panic in `run` still ends the stopper, so the scope joins.
+            let _done = SetOnDrop(&done);
+            run()
+        })
+    }
+
     #[test]
     fn stopping_the_transport_mid_run_cancels_it() {
         // A `play` that ignores Stop also returns, so termination proves
         // nothing. Stop discards queued events, so a cancelled run yields
-        // fewer onsets. The full run takes seconds; the stop lands at 100 ms.
+        // fewer onsets. The full run takes seconds.
         let mut session = Session::new().expect("session");
         session.evaluate(r#"s("bd*8")"#).expect("evaluate");
         let full = session.play(86_400.0).expect("play").onsets.len();
@@ -1610,15 +1861,11 @@ mod tests {
 
         let mut session = Session::new().expect("session");
         session.evaluate(r#"s("bd*8")"#).expect("evaluate");
-        let handle = session.transport();
-        let stopper = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            handle.stop();
-        });
         let started = std::time::Instant::now();
-        let cancelled = session.play(86_400.0).expect("play").onsets.len();
+        let cancelled = while_stopping(&session.transport(), || {
+            session.play(86_400.0).expect("play").onsets.len()
+        });
         let elapsed = started.elapsed();
-        stopper.join().expect("stopper thread");
 
         assert!(
             cancelled < full,
@@ -1640,17 +1887,13 @@ mod tests {
             }
             let mut session = Session::new().expect("session");
             session.evaluate(r#"s("bd*8")"#).expect("evaluate");
-            let handle = session.transport();
-            let stopper = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                handle.stop();
+            let error = while_stopping(&session.transport(), || {
+                if mp3 {
+                    session.render(60.0, &path, RenderFormat::ScalarMp3).err()
+                } else {
+                    session.render_pcm(60.0).err()
+                }
             });
-            let error = if mp3 {
-                session.render(60.0, &path, RenderFormat::ScalarMp3).err()
-            } else {
-                session.render_pcm(60.0).err()
-            };
-            stopper.join().expect("stopper thread");
             assert!(matches!(error, Some(RuntimeError::Cancelled)), "{error:?}");
             assert!(!path.exists(), "a stopped mp3 render wrote its file");
         }
@@ -1681,15 +1924,11 @@ mod tests {
         session.evaluate(r#"s("bd*8")"#).expect("evaluate");
         session.transport().stop();
         // `play` restarts the transport, so stop from a handle DURING the run.
-        let handle = session.transport();
-        let stopper = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            handle.stop();
-        });
         let started = std::time::Instant::now();
-        let cancelled = session.play(86_400.0).expect("play").onsets.len();
+        let cancelled = while_stopping(&session.transport(), || {
+            session.play(86_400.0).expect("play").onsets.len()
+        });
         let cancelled_elapsed = started.elapsed();
-        stopper.join().expect("stopper");
 
         assert!(
             cancelled < full,
@@ -1819,7 +2058,7 @@ mod stems_export_tests {
             })
             .collect();
         names.sort();
-        assert_eq!(names, ["2.wav", "3.wav", "main.wav"]);
+        assert_eq!(names, ["1.wav", "2.wav", "main.wav"]);
         assert_eq!(
             report.path,
             folder.join("main.wav").display().to_string(),
@@ -2067,7 +2306,7 @@ mod plugin_render_tests {
         };
         let dry = stems(DRY, "dry.wav").expect("dry stems");
         let wet = stems(&delayed(DRY), "wet.wav").expect("stems");
-        assert_eq!(names(&dry), ["2.wav", "main.wav"]);
+        assert_eq!(names(&dry), ["1.wav", "main.wav"]);
         assert_eq!(names(&wet), names(&dry));
         for name in names(&dry) {
             let (dry, wet) = (f32_wav(&dry.join(&name)), f32_wav(&wet.join(&name)));
@@ -2113,7 +2352,7 @@ mod plugin_render_tests {
         assert!(refused.to_string().contains("already exists"), "{refused}");
         host.wait_idle();
         assert!(!marks.exists(), "a copy started");
-        assert!(wet.join("main.wav").exists() && wet.join("2.wav").exists());
+        assert!(wet.join("main.wav").exists() && wet.join("1.wav").exists());
         // The plan parks the copy it builds for the first note, so a render
         // with one copy builds it one time.
         let plain = plugin_session(&format!("{DRY}.vst('rustel fixture')")).render_pcm(1.0);
@@ -2222,5 +2461,129 @@ mod plugin_render_tests {
         assert!(!target.exists());
         fixture_variable(rustel_vst3_fixture::SLOW_ACTIVATE_ENV, None);
         assert_eq!(running(), 0, "a copy runs after the finish");
+    }
+
+    /// A bounce of cycles ends at its last cycle at the tempo a lane sets,
+    /// and the setting ends with it: a later play keeps its own length.
+    #[test]
+    fn a_bounce_of_cycles_ends_at_its_last_cycle_once() {
+        let mut session = crate::session::test_support::quiet_session(
+            "$: cps(\"<1 2>\").gain(0)\n$: note(\"c4*4\").s(\"sine\")",
+        );
+        let path =
+            std::env::temp_dir().join(format!("rustel-cycles-once-{}.json", std::process::id()));
+        session.set_render_cycles(Some(2.0));
+        // At the session tempo two cycles would take 4 s.
+        let report = session
+            .render(4.0, &path, RenderFormat::OnsetJson)
+            .expect("render");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            (report.duration_secs - 1.5).abs() < 1e-9,
+            "{}",
+            report.duration_secs
+        );
+        let play = session.play(1.0).expect("play");
+        assert_eq!(play.duration_secs, 1.0);
+    }
+
+    /// MIDI CCs (`IMidiMapping`) and continuous `.lfo()`, `.env()`, and
+    /// `.bmod()` modulation work end-to-end on `.vsti()` and `.vst()`.
+    #[test]
+    fn vsti_midi_ccs_and_continuous_plugin_modulation() {
+        let (_one, _folder) = super::super::tests::fixture_plugins();
+        let render = |score: &str, secs: f64| plugin_session(score).render_pcm(secs).expect(score);
+        let rms = |pcm: &[f32], start: usize, end: usize| {
+            let sum: f64 = (start..end)
+                .map(|frame| f64::from(pcm[frame * 2]).powi(2))
+                .sum();
+            (sum / (end - start) as f64).sqrt() as f32
+        };
+        let crossings = |pcm: &[f32], start: usize, end: usize| {
+            (start + 1..end)
+                .filter(|&f| pcm[(f - 1) * 2] <= 0.0 && pcm[f * 2] > 0.0)
+                .count()
+        };
+
+        let dry = render(r#"note("a4").vsti("Rustel Fixture Tone")"#, 0.5);
+        let dry_rms = rms(&dry, 4_800, 19_200);
+        assert!(dry_rms > 0.1, "baseline tone should sound: {dry_rms}");
+        let ratio = |score: &str| rms(&render(score, 0.5), 4_800, 19_200) / dry_rms;
+
+        // Named keys, `{ cc: { ... } }`, chained MIDI controls, and explicit param override.
+        assert!(
+            (ratio(r#"note("a4").vsti("Rustel Fixture Tone", { modwheel: 1 })"#) - 2.0).abs()
+                < 0.05
+        );
+        assert!(
+            (ratio(r#"note("a4").vsti("Rustel Fixture Tone", { cc: { 1: 1 } })"#) - 2.0).abs()
+                < 0.05
+        );
+        assert!(
+            (ratio(r#"note("a4").vsti("Rustel Fixture Tone").ccn(1).ccv(1)"#) - 2.0).abs() < 0.05
+        );
+        assert!(
+            (ratio(r#"note("a4").vsti("Rustel Fixture Tone", { modwheel: 0 }).ccn(1).ccv(1)"#)
+                - 1.0)
+                .abs()
+                < 0.05
+        );
+        assert!(
+            (ratio(r#"note("a4").vsti("Rustel Fixture Tone").miditouch(1)"#) - 1.5).abs() < 0.05
+        );
+
+        let bent = render(r#"note("a4").vsti("Rustel Fixture Tone").midibend(1)"#, 0.5);
+        let pitch_ratio =
+            crossings(&bent, 4_800, 19_200) as f32 / crossings(&dry, 4_800, 19_200) as f32;
+        assert!(
+            (pitch_ratio - 2.0f32.powf(2.0 / 12.0)).abs() < 0.03,
+            "pitch_ratio={pitch_ratio}"
+        );
+
+        // Continuous LFO, Env (from note 0), and BusMod on vsti modwheel.
+        let lfo = render(
+            r#"note("a4").vsti("Rustel Fixture Tone").lfo({ sc: "modwheel", r: 1, da: 1, dc: 0, sh: "ramp", rt: 1 })"#,
+            1.0,
+        );
+        assert!(rms(&lfo, 38_400, 43_200) > rms(&lfo, 2_400, 7_200) * 1.45);
+
+        let env = render(
+            r#"note("a4").vsti("Rustel Fixture Tone").env({ sc: "modwheel", a: 0.4, d: 0, s: 1, da: 1 })"#,
+            0.8,
+        );
+        assert!(rms(&env, 24_000, 33_600) > rms(&env, 1_200, 4_800) * 1.5);
+
+        let bmod = render(
+            "$: s(\"one\").sustain(1).gain(1).dry(0).bus(\"mod\")\n\
+             $: note(\"a4\").vsti(\"Rustel Fixture Tone\").bmod({ b: \"mod\", sc: \"modwheel\", da: 1 })",
+            0.5,
+        );
+        assert!((rms(&bmod, 4_800, 19_200) / dry_rms - 2.0).abs() < 0.1);
+
+        // Chords keep 1x LFO depth on a shared plugin instance.
+        let single_ratio = ratio(
+            r#"note("a4").vsti("Rustel Fixture Tone").lfo({ sc: "modwheel", r: 0, da: 0.5, dc: 1, sh: "square", sk: 1 })"#,
+        );
+        let chord_dry = rms(
+            &render(r#"note("a4,e5,a5").vsti("Rustel Fixture Tone")"#, 0.5),
+            4_800,
+            19_200,
+        );
+        let chord_lfo = rms(
+            &render(
+                r#"note("a4,e5,a5").vsti("Rustel Fixture Tone").lfo({ sc: "modwheel", r: 0, da: 0.5, dc: 1, sh: "square", sk: 1 })"#,
+                0.5,
+            ),
+            4_800,
+            19_200,
+        );
+        assert!((single_ratio - chord_lfo / chord_dry).abs() < 0.08);
+
+        // Continuous LFO on a `.vst()` effect parameter (including explicit `vst0` stage).
+        let vst_lfo = render(
+            r#"note("a4").s("sine").sustain(1).vst("Rustel Fixture", { gain: 0.1 }).vst("Rustel Fixture", { gain: 1 }).lfo({ c: "vst0", sc: "gain", r: 1, da: 0.9, dc: 0, sh: "ramp", rt: 1 })"#,
+            1.0,
+        );
+        assert!(rms(&vst_lfo, 38_400, 43_200) > rms(&vst_lfo, 2_400, 7_200) * 3.0);
     }
 }

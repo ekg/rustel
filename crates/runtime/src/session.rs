@@ -9,6 +9,7 @@
 mod assets;
 mod diagnostics;
 mod installation;
+mod live_numbers;
 mod output;
 mod query;
 mod scheduling;
@@ -31,17 +32,20 @@ mod plugin_wait;
 #[cfg(all(feature = "vst", feature = "device-audio"))]
 pub use plugin_wait::{PLUGIN_WAIT, SEAM_WAIT};
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "vst")]
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use std::time::Instant;
 
 use rustel_audio::TakeoverCut;
-use rustel_core::host_value::Pointer;
+use rustel_core::host_value::{HeldKeys, Pointer};
 use rustel_core::settings::RuntimeSettings;
-use rustel_core::{Hap, Pattern, QueryArcOutcome, State, TimeSpan};
+use rustel_core::{Hap, Pattern, QueryArcOutcome, ScheduleHook, ScheduleHookKind, State, TimeSpan};
 use rustel_fraction::Fraction;
 use rustel_jsruntime::{JsRuntime, ScoreEffects, Slot};
 use rustel_scheduler::{Clock, Scheduler, Transport, VirtualClock};
@@ -51,13 +55,16 @@ use crate::hap_json::{
     BenchMetrics, OnsetEventJson, PlayReport, QueryReport, RenderReport, ValueJson, fraction_label,
     haps_to_json,
 };
+#[cfg(feature = "mqtt")]
+use crate::mqtt_bridge::ScoreMqttAccess;
 #[cfg(feature = "osc")]
 use crate::osc_bridge::ScoreOscAccess;
 #[cfg(any(feature = "device-audio", test))]
 use crate::producer::{ProducerPhase, ProducerTurnRecord};
-use crate::render::{RenderFormat, write_onset_dump, write_silent_wav};
+use crate::render::{RenderFormat, write_onset_dump_until, write_silent_wav};
 use crate::samples::ScoreSampleAccess;
 use crate::score_import::ScoreImportAccess;
+use crate::websocket::ScoreWebSocketAccess;
 
 const DEFAULT_CPS: f64 = 0.5;
 /// The scheduling horizon a fresh session keeps ahead of the clock, in seconds.
@@ -93,10 +100,15 @@ enum ReplacementLookAhead {
     /// keeps playing. Publishing now would latch silence if the fetch
     /// never completes.
     Loading(String),
-    /// An invalid control waits ahead, which refuses the whole
-    /// replacement as the same voice in the first window would.
-    InvalidControl(String),
-    /// Nothing renders and nothing is coming.
+    /// An invalid control waits ahead. After a refused first window it
+    /// refuses the whole replacement, as the same voice in the first
+    /// window would. After an empty first window it refuses only when
+    /// nothing else renders (`rendered` is false).
+    InvalidControl { message: String, rendered: bool },
+    /// Onsets wait ahead, and every one of them is refused: the last
+    /// refusal says why.
+    Refused(String),
+    /// No onset ahead, or the query gave no answer.
     Nothing,
 }
 
@@ -175,6 +187,12 @@ const MAX_OSC_INTENTS_PER_PASS: usize = 256;
 const MAX_OSC_BYTES_PER_PASS: usize = 256 * 1024;
 #[cfg(feature = "osc")]
 const MAX_OSC_ROUTE_ATTEMPTS_PER_PASS: usize = 1_024;
+#[cfg(feature = "mqtt")]
+const MAX_MQTT_INTENTS_PER_PASS: usize = 256;
+#[cfg(feature = "mqtt")]
+const MAX_MQTT_BYTES_PER_PASS: usize = 256 * 1024;
+#[cfg(feature = "mqtt")]
+const MAX_MQTT_ROUTE_ATTEMPTS_PER_PASS: usize = 1_024;
 #[cfg(feature = "serial")]
 const MAX_SERIAL_INTENTS_PER_PASS: usize = 256;
 #[cfg(feature = "serial")]
@@ -217,6 +235,40 @@ pub struct SessionDiagnostic {
     pub kind: String,
     pub message: String,
     pub recoverable: bool,
+}
+
+/// What evaluated a score.
+///
+/// A score of patterns, controls, functions, arrows and lanes needs no
+/// JavaScript: the session builds its graph with no script engine. Any
+/// other score runs in the script engine, which costs more time and
+/// memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScoreEngine {
+    /// The session built the score with no script engine.
+    Native,
+    /// The script engine ran the score. `line` is the line of the score,
+    /// counted from 1, where the native route stopped, when it is known:
+    /// the line holds a form or a call that only JavaScript has.
+    Script { line: Option<usize> },
+}
+
+impl ScoreEngine {
+    /// Name used in reports and JSON events: `"native"` or `"script"`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Script { .. } => "script",
+        }
+    }
+
+    /// The 1-based line that needed the script engine, when known.
+    pub const fn script_line(self) -> Option<usize> {
+        match self {
+            Self::Native => None,
+            Self::Script { line } => line,
+        }
+    }
 }
 
 /// The kind of a refusal when the library has not finished loading the
@@ -397,10 +449,11 @@ pub(crate) enum LeadWindow {
     Edit(u64, f64),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum EvaluatedScore {
     JavaScript {
         pattern: Pattern,
-        effects: Box<ScoreEffects>,
+        effects: ScoreEffects,
         settings: RuntimeSettings,
         csound: Option<crate::csound::Candidate>,
     },
@@ -466,6 +519,19 @@ struct AudibleSource {
     document: u64,
 }
 
+const SCHEDULE_HOOK_BUDGET: Duration = Duration::from_millis(5);
+const MAX_PENDING_TRIGGER_HOOKS: usize = 256;
+const MAX_LIVE_SCHEDULE_HOOKS_PER_TURN: usize = 64;
+const MAX_OFFLINE_SCHEDULE_HOOKS_PER_PLAY: usize = 1024;
+
+struct PendingTriggerHook {
+    generation: u64,
+    target_time: f64,
+    cps: f64,
+    hap: Arc<Hap>,
+    hooks: Vec<ScheduleHook>,
+}
+
 /// Settings a Session is built with; [`Session::with_config`] validates them.
 ///
 /// Start from [`SessionConfig::default`] and change fields directly or with
@@ -493,9 +559,17 @@ pub struct SessionConfig {
     /// until the host grants additional IPs.
     #[cfg(feature = "osc")]
     pub score_osc_access: ScoreOscAccess,
+    #[cfg(feature = "mqtt")]
+    pub score_mqtt_access: ScoreMqttAccess,
+    /// `ws://` addresses that score `websocket(url)` calls may connect to.
+    /// Empty by default.
+    pub score_websocket_access: ScoreWebSocketAccess,
     /// The host's pointer, which the score's `mousex` and `mousey` read.
     /// Without one they read 0.
     pub pointer: Option<Pointer>,
+    /// The host's live held keys, which `keyDown`, `_keyDown`, and `whenKey`
+    /// read at query time. Without one every key reads as not held.
+    pub held_keys: Option<HeldKeys>,
 }
 
 impl Default for SessionConfig {
@@ -511,7 +585,11 @@ impl Default for SessionConfig {
             score_import_access: ScoreImportAccess::denied(),
             #[cfg(feature = "osc")]
             score_osc_access: ScoreOscAccess::loopback_only(),
+            #[cfg(feature = "mqtt")]
+            score_mqtt_access: ScoreMqttAccess::loopback_only(),
+            score_websocket_access: ScoreWebSocketAccess::denied(),
             pointer: None,
+            held_keys: None,
         }
     }
 }
@@ -572,9 +650,28 @@ impl SessionConfig {
         self
     }
 
+    /// Grant score-chosen MQTT broker destinations.
+    #[cfg(feature = "mqtt")]
+    pub fn with_score_mqtt_access(mut self, access: ScoreMqttAccess) -> Self {
+        self.score_mqtt_access = access;
+        self
+    }
+
+    /// Grant `ws://` addresses for `websocket(url)`.
+    pub fn with_score_websocket_access(mut self, access: ScoreWebSocketAccess) -> Self {
+        self.score_websocket_access = access;
+        self
+    }
+
     /// Give the score a pointer the host writes.
     pub fn with_pointer(mut self, pointer: Pointer) -> Self {
         self.pointer = Some(pointer);
+        self
+    }
+
+    /// Give the score live held keyboard keys the host writes.
+    pub fn with_held_keys(mut self, held_keys: HeldKeys) -> Self {
+        self.held_keys = Some(held_keys);
         self
     }
 }
@@ -756,6 +853,40 @@ fn query_failure_is_news(
     true
 }
 
+/// The plugin chains of a session and the flag that goes with them: the
+/// flag is true while a slider of the score in play links a parameter value,
+/// and the session reads it with no lock. One cell holds both, so no reader
+/// sees chains without their flag.
+#[cfg(feature = "vst")]
+#[derive(Clone)]
+struct PluginChains {
+    chains: Arc<Mutex<crate::vst::Chains>>,
+    slider_links: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "vst")]
+impl PluginChains {
+    fn new() -> Self {
+        let chains = Arc::new(Mutex::new(crate::vst::Chains::new()));
+        let slider_links = crate::vst::slider_links(&chains);
+        Self {
+            chains,
+            slider_links,
+        }
+    }
+}
+
+/// Visuals update waiting to be committed or drained by the host window.
+/// `Clear` avoids boxing an empty candidate on every non-visual evaluation.
+#[cfg(feature = "hydra")]
+#[derive(Default)]
+enum PendingHydra {
+    #[default]
+    None,
+    Clear,
+    Ready(Box<rustel_jsruntime::HydraCandidate>),
+}
+
 /// One-process headless runtime: one QuickJS heap, one scheduler transport.
 pub struct Session {
     js: JsRuntime,
@@ -765,7 +896,7 @@ pub struct Session {
     recovery_epoch: u64,
     recovery_generation: u64,
     recovered_source: Option<Arc<str>>,
-    recovery_prebakes: Arc<Vec<recovery::RecoveryPrebake>>,
+    recovery_prebakes: Option<Arc<Vec<recovery::RecoveryPrebake>>>,
     #[cfg(any(test, feature = "test-support"))]
     injected_panic: std::cell::Cell<Option<SessionPanicPoint>>,
     /// Serial intents from the last scheduling pass, awaiting the live loop.
@@ -783,11 +914,11 @@ pub struct Session {
     /// has committed it. A candidate the replacement probe rejects is dropped
     /// here rather than reaching a window.
     #[cfg(feature = "hydra")]
-    staged_hydra: Option<Box<rustel_jsruntime::HydraCandidate>>,
+    staged_hydra: PendingHydra,
     /// The visuals recording of the score that is now installed, waiting for
     /// the surface that owns the window to drain it.
     #[cfg(feature = "hydra")]
-    pending_hydra: Option<Box<rustel_jsruntime::HydraCandidate>>,
+    pending_hydra: PendingHydra,
     /// Per-score diagnostic gates for bounded MIDI collection. They prevent a
     /// dense pattern from turning one refused route into producer-thread log
     /// spam while still reporting the first actionable failure.
@@ -810,9 +941,21 @@ pub struct Session {
     reported_osc_refusals: Vec<ReportedOscRefusal>,
     #[cfg(feature = "osc")]
     osc_output_limit_reported: bool,
+    #[cfg(feature = "mqtt")]
+    pending_mqtt: Vec<(f64, crate::mqtt_bridge::MqttOnset)>,
+    #[cfg(feature = "mqtt")]
+    reported_mqtt_refusals: Vec<String>,
+    #[cfg(feature = "mqtt")]
+    mqtt_output_limit_reported: bool,
+    /// Last mid-note `/c_set` value sent per `(destination, bus_id)` so
+    /// discrete `.sdbus()` steps do not re-send identical values every tick.
+    #[cfg(feature = "osc")]
+    last_osc_bus_values: std::collections::HashMap<(std::net::SocketAddr, i32), u32>,
     transport: Arc<Transport>,
     scheduler: Scheduler,
     config: SessionConfig,
+    /// The numbers each score text makes live: see `set_live_numbers`.
+    live_numbers: live_numbers::LiveNumbers,
     last_source: Option<Arc<str>>,
     /// The score of this session plays through the plugins of a live
     /// output: see [`Self::attach_plugins`].
@@ -831,18 +974,20 @@ pub struct Session {
     /// [`Self::load_ran_plugins`].
     #[cfg(feature = "vst")]
     plugins_to_load: Vec<String>,
-    /// The plugin chains of the scores of this session. The names source
-    /// and the values source of the live output read the same chains.
+    /// The plugin chains of the scores of this session, with their
+    /// slider-links flag, made at the first use: a score with no plugin
+    /// pays for none. The names source and the values source of the live
+    /// output read the same chains.
     #[cfg(feature = "vst")]
-    chains: Arc<std::sync::Mutex<crate::vst::Chains>>,
-    /// The flag of [`Self::chains`] that is true while a slider of the score
-    /// in play links a parameter value: see [`Self::set_slider_value`].
-    #[cfg(feature = "vst")]
-    slider_links: Arc<AtomicBool>,
+    plugin_chains: OnceCell<PluginChains>,
     /// The lanes of the scores of this session, each with the number its
     /// plugin notes carry.
     #[cfg(feature = "vst")]
     lanes: crate::vst::LaneTable,
+    /// What evaluated the last score. See [`Self::score_engine`].
+    score_engine: Option<ScoreEngine>,
+    /// Static Studio theme name requested by the committed score (`theme("...")`).
+    score_theme: Option<String>,
     /// The last look of [`Self::plugins_pending`]: its time, the generation
     /// of the score, and the count.
     #[cfg(feature = "vst")]
@@ -866,11 +1011,16 @@ pub struct Session {
     /// later score, so a score's text does not show every `n` it plays. See
     /// [`Self::prebake_selects_variants`].
     prebake_selects_variants: bool,
+    /// Non-internal surface names added or updated by the most recent
+    /// successful prebake evaluation.
+    last_prebake_defined_names: Vec<String>,
     /// When set, a bounce ends where the music does rather than where the
     /// requested duration does.
     stop_when_silent: Option<rustel_audio::SilenceStop>,
     /// Optional master limiter for WAV/MP3 file exports.
     export_limiter: Option<rustel_audio::RenderLimiter>,
+    /// The fader steps of a replayed take: see `set_export_fader`.
+    export_fader: Vec<(f64, f32)>,
     /// Tick resolution and meter for a MIDI file render.
     midi_export_options: rustel_smf::SmfOptions,
     /// Whether a scalar WAV export also writes a `<name> stems` folder beside
@@ -895,6 +1045,14 @@ pub struct Session {
     /// scheduler stops at the length, the reverbs and delays ring out into
     /// the tail, and a silence stop ends it when they have.
     render_tail_secs: f64,
+    /// The tempo the score asks for: the session's, or what the last
+    /// install set with `setcps`. An outside clock bends the tempo that
+    /// plays; this is where it goes back to when the clock lets go.
+    score_cps: f64,
+    /// A bounce that ends at this cycle rather than at a fixed time: a
+    /// tempo lane can make its cycles longer or shorter than the session
+    /// tempo says.
+    render_cycles: Option<Fraction>,
     /// Rate limit for the "fell behind, resumed at the present" report: a
     /// machine that is persistently too slow would otherwise log every tick.
     /// Only the live producer can fall behind, so only that build reads it.
@@ -935,12 +1093,17 @@ pub struct Session {
     /// does not send an onset that is out again.
     #[cfg(all(feature = "device-audio", feature = "osc"))]
     osc_handed_out: handover::HandedOut,
+    #[cfg(all(feature = "device-audio", feature = "mqtt"))]
+    mqtt_handed_out: handover::HandedOut,
     /// The same for the serial writes.
     #[cfg(all(feature = "device-audio", feature = "serial"))]
     serial_handed_out: handover::HandedOut,
     /// The key presses that the live windows have placed, so the OSC and
     /// serial messages of a new press go out before the frontier too.
-    #[cfg(all(feature = "device-audio", any(feature = "osc", feature = "serial")))]
+    #[cfg(all(
+        feature = "device-audio",
+        any(feature = "osc", feature = "mqtt", feature = "serial")
+    ))]
     placed_presses: handover::PlacedPresses,
     /// Positive channel count from the host's currently open audio input.
     /// Unknown or disconnected inputs retain their documented silent behavior.
@@ -1010,7 +1173,15 @@ pub struct Session {
     /// The default sample banks. `None` until enabled;
     /// resolution then falls back to the bundled `bd` alone.
     samples: Option<std::sync::Arc<crate::samples::SampleLibrary>>,
-    pub(crate) csound: crate::csound::State,
+    /// When set, offline renders start the default sample library lazily on the
+    /// first score whose onsets actually reference a sample, soundfont, or IR.
+    default_samples_on_demand: bool,
+    /// The orchestra store of this session, made at the first use: a score
+    /// with no orchestra pays for none.
+    csound: OnceCell<crate::csound::State>,
+    /// Lazy WebSocket hub behind `websocket(url)`, allocated only when a
+    /// score or setup needs JS bindings or `websocket(...)`.
+    websocket_hub: Option<Arc<crate::websocket::WebSocketHub>>,
     /// The text of each imported script, by the specifier that names it. A
     /// script is fetched once and runs again in a rebuilt realm.
     import_sources: std::collections::BTreeMap<String, Arc<str>>,
@@ -1024,8 +1195,10 @@ pub struct Session {
     /// Full-screen owners drain this instead of allowing writes behind their
     /// alternate screen. It is bounded independently of score complexity.
     pending_diagnostics: VecDeque<SessionDiagnostic>,
-    bindings_ready: bool,
-    voicings_ready: bool,
+    /// Queued `.onTriggerTime()` callbacks waiting for playback to reach their
+    /// `target_time` on the host/producer thread. Bounded to prevent unbounded
+    /// memory growth when a dense score runs faster than callbacks drain.
+    pending_trigger_hooks: VecDeque<PendingTriggerHook>,
     /// Whether this Session has claimed its native module settings instead of
     /// continuing to inherit the ambient Rust compatibility state.
     core_settings_owned: bool,
@@ -1154,19 +1327,16 @@ impl Session {
                 "channels must be greater than zero".into(),
             ));
         }
-        let js = config
-            .pointer
-            .clone()
-            .map_or_else(JsRuntime::new, JsRuntime::with_pointer)
-            .map_err(|e| RuntimeError::Js(e.to_string()))?;
+        // The script engine starts at the first score, prelude or import
+        // that needs it.
+        let js = JsRuntime::deferred(config.pointer.clone());
+        if config.held_keys.is_some() {
+            js.set_held_keys(config.held_keys.clone());
+        }
+        let score_cps = config.cps;
         let transport = Arc::new(Transport::default());
         let scheduler = Scheduler::new(transport.clone(), config.cps, config.horizon);
-        let csound = crate::csound::State::new(config.score_import_access.csound_allowed());
-        #[cfg(feature = "vst")]
-        let chains = Arc::new(std::sync::Mutex::new(crate::vst::Chains::new()));
-        #[cfg(feature = "vst")]
-        let slider_links = crate::vst::slider_links(&chains);
-        Ok(Self {
+        let session = Self {
             js,
             panic_guard_active: false,
             panic_poisoned: false,
@@ -1174,7 +1344,7 @@ impl Session {
             recovery_epoch: 0,
             recovery_generation: 0,
             recovered_source: None,
-            recovery_prebakes: Arc::default(),
+            recovery_prebakes: None,
             #[cfg(any(test, feature = "test-support"))]
             injected_panic: std::cell::Cell::new(None),
             #[cfg(feature = "serial")]
@@ -1182,9 +1352,9 @@ impl Session {
             #[cfg(feature = "midi")]
             pending_midi: Vec::new(),
             #[cfg(feature = "hydra")]
-            staged_hydra: None,
+            staged_hydra: PendingHydra::None,
             #[cfg(feature = "hydra")]
-            pending_hydra: None,
+            pending_hydra: PendingHydra::None,
             #[cfg(feature = "midi")]
             midi_oversized_route_reported: false,
             #[cfg(feature = "midi")]
@@ -1195,9 +1365,18 @@ impl Session {
             reported_osc_refusals: Vec::new(),
             #[cfg(feature = "osc")]
             osc_output_limit_reported: false,
+            #[cfg(feature = "mqtt")]
+            pending_mqtt: Vec::new(),
+            #[cfg(feature = "mqtt")]
+            reported_mqtt_refusals: Vec::new(),
+            #[cfg(feature = "mqtt")]
+            mqtt_output_limit_reported: false,
+            #[cfg(feature = "osc")]
+            last_osc_bus_values: std::collections::HashMap::new(),
             transport,
             scheduler,
             config,
+            live_numbers: live_numbers::LiveNumbers::default(),
             last_source: None,
             #[cfg(feature = "vst")]
             plugins_live: AtomicBool::new(false),
@@ -1208,11 +1387,11 @@ impl Session {
             #[cfg(feature = "vst")]
             plugins_to_load: Vec::new(),
             #[cfg(feature = "vst")]
-            chains,
-            #[cfg(feature = "vst")]
-            slider_links,
+            plugin_chains: OnceCell::new(),
             #[cfg(feature = "vst")]
             lanes: crate::vst::LaneTable::default(),
+            score_engine: None,
+            score_theme: None,
             #[cfg(feature = "vst")]
             plugin_look: None,
             #[cfg(all(feature = "vst", feature = "device-audio"))]
@@ -1223,14 +1402,18 @@ impl Session {
             plugin_wait: true,
             preload_requested: 0,
             prebake_selects_variants: false,
+            last_prebake_defined_names: Vec::new(),
             stop_when_silent: None,
             export_limiter: None,
+            export_fader: Vec::new(),
             midi_export_options: rustel_smf::SmfOptions::default(),
             stems_export: false,
             input_warnings_reported: std::collections::BTreeSet::new(),
             refusals_reported: std::collections::BTreeSet::new(),
             plugin_lines_reported: std::collections::BTreeSet::new(),
             render_tail_secs: 0.0,
+            score_cps,
+            render_cycles: None,
             last_gap_log: None,
             #[cfg(feature = "device-audio")]
             audible_source: None,
@@ -1250,9 +1433,14 @@ impl Session {
             restart_lead: Arc::default(),
             #[cfg(all(feature = "device-audio", feature = "osc"))]
             osc_handed_out: handover::HandedOut::default(),
+            #[cfg(all(feature = "device-audio", feature = "mqtt"))]
+            mqtt_handed_out: handover::HandedOut::default(),
             #[cfg(all(feature = "device-audio", feature = "serial"))]
             serial_handed_out: handover::HandedOut::default(),
-            #[cfg(all(feature = "device-audio", any(feature = "osc", feature = "serial")))]
+            #[cfg(all(
+                feature = "device-audio",
+                any(feature = "osc", feature = "mqtt", feature = "serial")
+            ))]
             placed_presses: handover::PlacedPresses::default(),
             audio_input_channels: None,
             schedule_lead: 0.0,
@@ -1274,28 +1462,33 @@ impl Session {
             last_path: EvaluateSource::Pattern,
             last_play_iterations: 0,
             samples: None,
-            csound,
+            default_samples_on_demand: false,
+            csound: OnceCell::new(),
+            websocket_hub: None,
             import_sources: std::collections::BTreeMap::new(),
             import_errors: std::collections::BTreeMap::new(),
             direct_diagnostic_logging: rustel_voice::default_direct_diagnostic_logging(),
             pending_diagnostics: VecDeque::new(),
-            bindings_ready: false,
-            voicings_ready: false,
+            pending_trigger_hooks: VecDeque::new(),
             core_settings_owned: false,
             core_settings_initialized: false,
             reported_query_throw: None,
             reported_callback_failure: None,
             #[cfg(any(feature = "device-audio", test))]
             pending_producer_turn: ProducerTurnRecord::default(),
-        })
+        };
+        session.sync_sample_duration_lookup();
+        session.sync_soundfont_loader();
+        Ok(session)
     }
 
     /// What the score that just evaluated asked a visuals window to draw,
     /// waiting for something to commit. Cleared into `pending_hydra` there.
     #[cfg(feature = "hydra")]
     pub(crate) fn promote_staged_hydra(&mut self) {
-        if let Some(candidate) = self.staged_hydra.take() {
-            self.pending_hydra = Some(candidate);
+        match std::mem::take(&mut self.staged_hydra) {
+            PendingHydra::None => {}
+            staged => self.pending_hydra = staged,
         }
     }
 
@@ -1303,7 +1496,9 @@ impl Session {
     /// own: close the picture, unless the evaluation already recorded one.
     #[cfg(feature = "hydra")]
     pub(crate) fn stage_hydra_close_when_unstaged(&mut self) {
-        self.staged_hydra.get_or_insert_with(Box::default);
+        if matches!(self.staged_hydra, PendingHydra::None) {
+            self.staged_hydra = PendingHydra::Clear;
+        }
     }
 
     /// The visuals program a committed score installed, if there is a new one.
@@ -1313,11 +1508,278 @@ impl Session {
     /// update whose program is empty is the instruction to close.
     #[cfg(feature = "hydra")]
     pub fn take_pending_hydra(&mut self) -> Option<Box<rustel_jsruntime::HydraCandidate>> {
-        self.pending_hydra.take()
+        match std::mem::take(&mut self.pending_hydra) {
+            PendingHydra::None => None,
+            PendingHydra::Clear => Some(Box::default()),
+            PendingHydra::Ready(candidate) => Some(candidate),
+        }
+    }
+
+    /// Invoke any user-assigned Hydra `update` / `afterUpdate` hooks on the
+    /// session thread under a 2 ms budget, routing any console logs or hook
+    /// errors into the session diagnostics channel.
+    #[cfg(feature = "hydra")]
+    pub fn tick_hydra_hooks(&mut self) {
+        let errors = self.js.run_hydra_hooks(Duration::from_millis(2));
+        for line in self.js.take_logs() {
+            self.report_diagnostic(
+                "log",
+                line.clone(),
+                serde_json::json!({ "log": { "message": line } }),
+            );
+        }
+        for message in errors {
+            self.report_diagnostic(
+                "hydra-hook",
+                message.clone(),
+                serde_json::json!({ "hydra_hook": { "message": message } }),
+            );
+        }
     }
 
     pub fn config(&self) -> &SessionConfig {
         &self.config
+    }
+
+    /// Static Studio theme requested by the active score (`theme("...")`), if any.
+    pub fn score_theme(&self) -> Option<&str> {
+        self.score_theme.as_deref()
+    }
+
+    /// The host's live held-key table, if configured on this session.
+    pub fn held_keys(&self) -> Option<&HeldKeys> {
+        self.config.held_keys.as_ref()
+    }
+
+    /// Clear any queued `.onTriggerTime()` callbacks (for example on stop or
+    /// generation replacement).
+    pub fn clear_pending_trigger_hooks(&mut self) {
+        self.pending_trigger_hooks.clear();
+    }
+
+    /// Invoke due `.onTriggerTime()` callbacks whose scheduled trigger time has
+    /// arrived at `now`.
+    pub fn flush_due_trigger_hooks(&mut self, now: f64) {
+        if self.pending_trigger_hooks.is_empty() {
+            return;
+        }
+        let active_generation = self.generation();
+        let mut remaining = VecDeque::new();
+        let mut fired = 0usize;
+        let mut hook_errors = Vec::new();
+        while let Some(entry) = self.pending_trigger_hooks.pop_front() {
+            if entry.generation != active_generation {
+                continue;
+            }
+            if entry.target_time <= now + 1e-6 && fired < MAX_LIVE_SCHEDULE_HOOKS_PER_TURN {
+                let budget_left = MAX_LIVE_SCHEDULE_HOOKS_PER_TURN - fired;
+                let slice = &entry.hooks[..entry.hooks.len().min(budget_left)];
+                fired += slice.len();
+                hook_errors.extend(self.js.invoke_schedule_hooks(
+                    slice,
+                    &entry.hap,
+                    entry.target_time,
+                    now,
+                    entry.cps,
+                    SCHEDULE_HOOK_BUDGET,
+                ));
+            } else {
+                remaining.push_back(entry);
+            }
+        }
+        self.pending_trigger_hooks = remaining;
+        self.drain_schedule_hook_output(hook_errors);
+    }
+
+    pub(super) fn dispatch_live_schedule_hooks(
+        &mut self,
+        events: &[rustel_scheduler::Event],
+        now: f64,
+        cps: f64,
+    ) {
+        let mut fired = 0usize;
+        let mut hook_errors = Vec::new();
+        for event in events {
+            let (Some(hooks), Some(hap)) =
+                (event.schedule_hooks.as_deref(), event.hook_hap.as_ref())
+            else {
+                continue;
+            };
+            let event_cps = event.cps.unwrap_or(cps);
+            let mut immediate = Vec::new();
+            let mut deferred = Vec::new();
+            for &hook in hooks {
+                match hook.kind {
+                    ScheduleHookKind::Schedule | ScheduleHookKind::Trigger => {
+                        immediate.push(hook);
+                    }
+                    ScheduleHookKind::TriggerTime => {
+                        if event.target_time <= now + 1e-6 {
+                            immediate.push(hook);
+                        } else {
+                            deferred.push(hook);
+                        }
+                    }
+                }
+            }
+            if !immediate.is_empty() && fired < MAX_LIVE_SCHEDULE_HOOKS_PER_TURN {
+                let budget_left = MAX_LIVE_SCHEDULE_HOOKS_PER_TURN - fired;
+                let slice = &immediate[..immediate.len().min(budget_left)];
+                fired += slice.len();
+                hook_errors.extend(self.js.invoke_schedule_hooks(
+                    slice,
+                    hap,
+                    event.target_time,
+                    now,
+                    event_cps,
+                    SCHEDULE_HOOK_BUDGET,
+                ));
+            }
+            if !deferred.is_empty() {
+                while self.pending_trigger_hooks.len() >= MAX_PENDING_TRIGGER_HOOKS {
+                    self.pending_trigger_hooks.pop_front();
+                }
+                self.pending_trigger_hooks.push_back(PendingTriggerHook {
+                    generation: event.generation,
+                    target_time: event.target_time,
+                    cps: event_cps,
+                    hap: Arc::clone(&hap.0),
+                    hooks: deferred,
+                });
+            }
+        }
+        self.drain_schedule_hook_output(hook_errors);
+        self.flush_due_trigger_hooks(now);
+    }
+
+    fn drain_schedule_hook_output(&mut self, hook_errors: Vec<String>) {
+        for line in self.js.take_logs() {
+            self.report_diagnostic(
+                "log",
+                line.clone(),
+                serde_json::json!({ "log": { "message": line } }),
+            );
+        }
+        for message in hook_errors {
+            self.report_diagnostic(
+                "schedule-hook",
+                message.clone(),
+                serde_json::json!({ "schedule_hook": { "message": message } }),
+            );
+        }
+    }
+
+    /// The plugin chains of this session, made at the first use.
+    #[cfg(feature = "vst")]
+    pub(crate) fn chains(&self) -> &Arc<Mutex<crate::vst::Chains>> {
+        &self.plugin_chains().chains
+    }
+
+    /// The slider-links flag of the chains, made with them.
+    #[cfg(feature = "vst")]
+    pub(crate) fn slider_links(&self) -> &Arc<AtomicBool> {
+        &self.plugin_chains().slider_links
+    }
+
+    #[cfg(feature = "vst")]
+    fn plugin_chains(&self) -> &PluginChains {
+        self.plugin_chains.get_or_init(|| {
+            let plugins = PluginChains::new();
+            if !self.lanes.is_empty() || self.lanes.document() != 0 {
+                crate::vst::score_changed(
+                    &plugins.chains,
+                    &self.lanes,
+                    self.last_source.as_deref(),
+                    self.plugins_live(),
+                );
+            }
+            plugins
+        })
+    }
+
+    /// Ends the plan of the text before, when the session has chains: a
+    /// session with none has no plan.
+    #[cfg(all(feature = "vst", feature = "device-audio"))]
+    pub(crate) fn forget_plugin_plan(&self) {
+        if let Some(plugins) = self.plugin_chains.get() {
+            crate::vst::forget_plan(&plugins.chains);
+        }
+    }
+
+    /// The orchestra store of this session, made at the first use.
+    pub(crate) fn csound(&self) -> &crate::csound::State {
+        self.csound.get_or_init(|| {
+            crate::csound::State::new(self.config.score_import_access.csound_allowed())
+        })
+    }
+
+    /// Whether this session made its orchestra store. A store never made
+    /// holds the empty snapshot that a new store holds.
+    pub(crate) fn csound_made(&self) -> bool {
+        self.csound.get().is_some()
+    }
+
+    /// Stage the orchestras of an evaluation. A score that asks for none,
+    /// on a session that made no orchestra state, makes none: the answer
+    /// is the `None` that an empty stage gives.
+    pub(crate) fn csound_stage(
+        &self,
+        effects: &[rustel_jsruntime::CsoundSource],
+    ) -> Result<Option<crate::csound::Candidate>, RuntimeError> {
+        if effects.is_empty() && !self.csound_made() {
+            return Ok(None);
+        }
+        self.csound()
+            .stage(effects, &self.config.score_import_access)
+    }
+
+    /// Stage the orchestras of an evaluation on top of `accepted`, the
+    /// snapshot of a recovery or a rollback. The stage waits for a store
+    /// only when it has nothing to give a store: no source and an empty
+    /// snapshot. A snapshot with an orchestra always reaches the store.
+    pub(crate) fn csound_stage_from(
+        &self,
+        accepted: &crate::CsoundSnapshot,
+        effects: &[rustel_jsruntime::CsoundSource],
+    ) -> Result<Option<crate::csound::Candidate>, RuntimeError> {
+        if effects.is_empty() && accepted.is_empty() && !self.csound_made() {
+            return Ok(None);
+        }
+        self.csound()
+            .stage_from_snapshot(accepted, effects, &self.config.score_import_access)
+    }
+
+    /// Commit a staged orchestra. `None` commits nothing, on a session that
+    /// made no state.
+    pub(crate) fn csound_commit(&self, candidate: Option<crate::csound::Candidate>) {
+        if candidate.is_none() && !self.csound_made() {
+            return;
+        }
+        self.csound().commit(candidate);
+    }
+
+    /// The score in play changed: the chains of its orchestra, if a session
+    /// ever made one, end with it.
+    pub(crate) fn csound_score_changed(&self) {
+        if let Some(csound) = self.csound.get() {
+            csound.score_changed();
+        }
+    }
+
+    /// The errors of the orchestra store, none from a store never made.
+    pub(crate) fn csound_take_errors(&self) -> Vec<String> {
+        self.csound
+            .get()
+            .map_or_else(Vec::new, crate::csound::State::take_errors)
+    }
+
+    /// Drop what a store holds for a note that never plays. A store never
+    /// made holds nothing.
+    #[cfg(feature = "device-audio")]
+    pub(crate) fn csound_discard(&self, controls: &rustel_audio::OscillatorControls) {
+        if let Some(csound) = self.csound.get() {
+            csound.discard(controls);
+        }
     }
 
     /// Effective voice budget. Like other module settings, an explicit score
@@ -1341,7 +1803,10 @@ impl Session {
     /// Replace the origins that text may import scripts from. The next
     /// evaluation reads the new list.
     pub fn set_score_import_access(&mut self, access: ScoreImportAccess) {
-        self.csound.set_allowed(access.csound_allowed());
+        // A store made later takes the access from the config.
+        if let Some(csound) = self.csound.get() {
+            csound.set_allowed(access.csound_allowed());
+        }
         self.config.score_import_access = access;
     }
 
@@ -1353,14 +1818,43 @@ impl Session {
             library.withdraw_sources(&access);
         }
         self.config.score_sample_access = access;
+        self.sync_sample_duration_lookup();
+        self.sync_soundfont_loader();
+    }
+
+    /// Replace the `ws://` addresses that `websocket(url)` may connect to.
+    /// Revoked connections close immediately; newly allowed addresses already
+    /// named by the active score connect right away.
+    pub fn set_score_websocket_access(&mut self, mut access: ScoreWebSocketAccess) {
+        if self.websocket_hub.is_some() {
+            access.enable_refused_tracking();
+        }
+        if let Some(hub) = &self.websocket_hub {
+            hub.set_access(access.clone());
+        }
+        self.config.score_websocket_access = access;
+    }
+
+    /// Monotonic counter incremented whenever a WebSocket message updates a
+    /// live value or a revoked socket clears its value. Zero until a score
+    /// uses `websocket(url)`.
+    pub fn websocket_changes(&self) -> u64 {
+        self.websocket_hub.as_ref().map_or(0, |hub| hub.changes())
     }
 
     pub fn csound_snapshot(&self) -> crate::CsoundSnapshot {
-        self.csound.snapshot()
+        self.csound.get().map_or_else(
+            crate::CsoundSnapshot::default,
+            crate::csound::State::snapshot,
+        )
     }
 
     pub fn restore_csound_snapshot(&mut self, snapshot: &crate::CsoundSnapshot) {
-        self.csound.restore(snapshot)
+        // A store never made holds the empty snapshot already.
+        if snapshot.is_empty() && !self.csound_made() {
+            return;
+        }
+        self.csound().restore(snapshot)
     }
 
     pub fn last_evaluate_source(&self) -> EvaluateSource {
@@ -1399,10 +1893,10 @@ impl Session {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             device.set_restart_lead(Arc::clone(&self.restart_lead));
         }
-        device.set_insert_provider(self.csound.provider(false));
-        let csound = self.csound.clone();
+        device.set_insert_provider(self.csound().provider(false));
+        let csound = self.csound().clone();
         #[cfg(feature = "vst")]
-        let plugins = self.chains.clone();
+        let plugins = self.chains().clone();
         device.set_insert_names(Arc::new(move |turn: rustel_audio::InsertTurn| {
             // Only a plugin copy goes back by a release. A Csound copy is
             // busy while its worker runs.
@@ -1422,7 +1916,7 @@ impl Session {
         // move: see `Self::set_slider_value`.
         #[cfg(feature = "vst")]
         {
-            let chains = self.chains.clone();
+            let chains = self.chains().clone();
             let values = move |room| crate::vst::take_slider_values(&chains, room);
             device.set_insert_values(Arc::new(values));
         }
@@ -1616,6 +2110,40 @@ impl Session {
         self.plugin_lead_changed();
     }
 
+    /// Let scores the native tier proves skip JavaScript, or send every
+    /// score to JavaScript, for tests and same-machine A/B.
+    #[doc(hidden)]
+    pub fn set_native_tier(&self, enabled: bool) {
+        self.js.set_native_tier(enabled);
+    }
+
+    /// Whether the last evaluated score ran on the native tier.
+    #[doc(hidden)]
+    pub fn evaluated_natively(&self) -> bool {
+        self.js.evaluated_natively()
+    }
+
+    /// What evaluated the last score that this session evaluated with no
+    /// error, or `None` before the first one. A front end shows it, so that
+    /// an edit that moves a score to the script engine is seen.
+    pub fn score_engine(&self) -> Option<ScoreEngine> {
+        self.score_engine
+    }
+
+    /// Whether the script engine of this session started. It starts at the
+    /// first score, prelude or import that needs JavaScript, and a session
+    /// of native scores holds no script heap.
+    pub fn script_engine_started(&self) -> bool {
+        self.js.script_engine_started()
+    }
+
+    /// The active graph as its score built it, for tests that compare two
+    /// builds of a score.
+    #[doc(hidden)]
+    pub fn active_pattern_for_test(&self) -> Option<rustel_core::Pattern> {
+        self.js.active_graph_for_test()
+    }
+
     /// The generation of the score of the last look of
     /// [`Self::plugins_pending`] at the plugin copies. `None` before the
     /// first look.
@@ -1644,7 +2172,7 @@ impl Session {
             return 0;
         }
         let rate = self.plugin_rate.load(std::sync::atomic::Ordering::Relaxed);
-        crate::vst::retry(&self.chains, None, rate)
+        crate::vst::retry(self.chains(), None, rate)
     }
 
     /// True when an evaluation of this session ran a plugin call. A plugin
@@ -1669,7 +2197,7 @@ impl Session {
         if !self.plugins_live() {
             return Vec::new();
         }
-        crate::vst::plugin_names(&self.chains)
+        crate::vst::plugin_names(self.chains())
     }
 
     /// The next score texts of this session are of `document`: the key a
@@ -1694,8 +2222,14 @@ impl Session {
     #[cfg(feature = "vst")]
     pub fn forget_plugin_document(&mut self, document: u64) -> bool {
         let live = self.plugins_live();
-        let held = crate::vst::forget_document(&self.chains, &mut self.lanes, document, live);
-        self.end_closed_plugin_document() || (held && self.transport.is_stopped())
+        if let Some(plugins) = self.plugin_chains.get() {
+            let held =
+                crate::vst::forget_document(&plugins.chains, &mut self.lanes, document, live);
+            self.end_closed_plugin_document() || (held && self.transport.is_stopped())
+        } else {
+            self.lanes.forget(document);
+            false
+        }
     }
 
     /// Ends the plugin chains of each closed document while the transport
@@ -1709,7 +2243,10 @@ impl Session {
             return false;
         }
         let live = self.plugins_live();
-        crate::vst::end_closed_documents(&self.chains, &self.lanes, live)
+        // A session with no chains has none of a closed document.
+        self.plugin_chains.get().is_some_and(|plugins| {
+            crate::vst::end_closed_documents(&plugins.chains, &self.lanes, live)
+        })
     }
 
     /// Keeps the plugin name of each plugin call an evaluation ran. `names`
@@ -1755,7 +2292,7 @@ impl Session {
     ) -> Result<rustel_audio::AudioEvent, rustel_voice::VoiceError> {
         let lookup = crate::csound::Lookup {
             samples,
-            state: &self.csound,
+            state: self.csound(),
         };
         crate::render::live_audio_event(onset, sample_rate, cps, &lookup, |_| None)
     }
@@ -1798,7 +2335,7 @@ impl Session {
     ) -> Vec<usize> {
         let live = self.plugins_live();
         let notes = onsets.iter().map(|onset| &onset.value);
-        let chains = crate::vst::assign(&self.chains, &self.lanes, &self.csound, notes, live);
+        let chains = crate::vst::assign(self.chains(), &self.lanes, self.csound(), notes, live);
         let (mut known, mut left_out) = (Vec::new(), Vec::new());
         let events = events.iter_mut().zip(chains).zip(onsets);
         for (place, ((event, chain), onset)) in events.enumerate() {
@@ -1809,10 +2346,10 @@ impl Session {
             if let ValueJson::Raw(value) = &onset.value {
                 let param_of =
                     |name: &str, key: &str| crate::vst::started()?.loaded(name)?.param(key);
-                crate::vst::link_sliders(&self.chains, value, &event.controls, param_of);
+                crate::vst::link_sliders(self.chains(), value, &event.controls, param_of);
             }
             let controls = &mut event.controls;
-            let lead = crate::vst::latencies(&self.chains, controls, sample_rate, &mut known);
+            let lead = crate::vst::latencies(self.chains(), controls, sample_rate, &mut known);
             if lead == 0 {
                 continue;
             }
@@ -1849,7 +2386,7 @@ impl Session {
     /// The plugin chains of this session, for the tests of the chains.
     #[cfg(all(test, feature = "vst"))]
     pub(crate) fn chains_for_test(&self) -> &std::sync::Mutex<crate::vst::Chains> {
-        &self.chains
+        self.chains()
     }
 
     /// The Csound chains of this session take the chain of each Csound note
@@ -1857,7 +2394,7 @@ impl Session {
     /// [`Self::chain_live_events`].
     fn record_csound_chains(&self, events: &[rustel_audio::AudioEvent]) {
         for event in events {
-            self.csound.record_chain(&event.controls);
+            self.csound().record_chain(&event.controls);
         }
     }
 
@@ -1943,9 +2480,9 @@ pub(crate) mod tests {
         let note = ValueJson::Raw(plugin_note(session));
         let live = session.plugins_live();
         let chains = crate::vst::assign(
-            &session.chains,
+            session.chains(),
             &session.lanes,
-            &session.csound,
+            session.csound(),
             [&note],
             live,
         );
@@ -2031,7 +2568,7 @@ pub(crate) mod tests {
             .query(Fraction::ZERO, Fraction::ONE)
             .expect("query score")
             .into_iter()
-            .map(|hap| (hap.part.begin, hap.part.end))
+            .map(|hap| (hap.part().begin, hap.part().end))
             .collect()
     }
     pub(super) fn shown_note(session: &Session) -> String {
@@ -2091,7 +2628,10 @@ pub(crate) mod tests {
             cps: None,
             value: ValueJson::Raw(value),
             value_show: String::new(),
+            non_finite_pitch: None,
             log_line: None,
+            suppress_local_audio: false,
+            is_part_update: false,
         }
     }
     /// A bind whose callback builds a nested callback graph on every
@@ -2659,7 +3199,7 @@ pub(crate) mod tests {
     pub(super) fn default_voicing_value() -> Value {
         let mut controls = rustel_core::OrderedMap::new();
         controls.insert("chord".into(), Value::Str("C7".into()));
-        Value::List(
+        Value::list(
             rustel_core::voicings::render_voicing(&controls).expect("configured C7 voicing"),
         )
     }

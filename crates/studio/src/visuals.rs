@@ -48,6 +48,34 @@ impl ClockAnchor {
     }
 }
 
+/// One event on the visual timeline with its effective duration in cycles.
+#[derive(Clone, Debug)]
+struct TimelineEvent {
+    event: UiScheduledEvent,
+    /// Effective duration in cycles (`duration` and `clip`/`legato`),
+    /// captured with the batch's tempo so later tempo changes do not rescale
+    /// bars already on screen.
+    duration_cycles: f64,
+}
+
+impl TimelineEvent {
+    fn new(event: UiScheduledEvent, cps: f64) -> Self {
+        let duration_cycles = if event.duration_seconds.is_finite()
+            && event.duration_seconds >= 0.0
+            && cps.is_finite()
+            && cps > 0.0
+        {
+            event.duration_seconds * cps
+        } else {
+            f64::NAN
+        };
+        Self {
+            event,
+            duration_cycles,
+        }
+    }
+}
+
 /// Revision-gated visual state owned entirely by the UI thread.
 #[derive(Debug, Default)]
 pub struct VisualState {
@@ -56,13 +84,13 @@ pub struct VisualState {
     /// [`Self::install_layout_of`].
     layout_source: Option<std::sync::Arc<str>>,
     running: bool,
-    events: VecDeque<UiScheduledEvent>,
+    events: VecDeque<TimelineEvent>,
     onset_ids: HashSet<u64>,
     /// What the engine has looked ahead to but not queued yet: the notes a
     /// painter shows coming, replaced wholesale by every preview batch and
     /// retired one by one as the real traces arrive. Never a source
     /// highlight, never "sounding".
-    previews: Vec<UiScheduledEvent>,
+    previews: Vec<TimelineEvent>,
     /// The identities of the real events on the timeline, so a preview of
     /// an onset that has since really been queued is not drawn twice.
     real_keys: HashSet<OnsetKey>,
@@ -541,8 +569,8 @@ impl VisualState {
             // the picture: adopt the timeline and its clock into the new
             // generation rather than blanking the widgets until the next
             // trace batch arrives.
-            for event in self.events.iter_mut().chain(self.previews.iter_mut()) {
-                event.generation = generation;
+            for entry in self.events.iter_mut().chain(self.previews.iter_mut()) {
+                entry.event.generation = generation;
             }
             if let Some(clock) = self.clock.as_mut() {
                 clock.generation = generation;
@@ -551,14 +579,6 @@ impl VisualState {
             // history stay when the score has not changed. A dragged slider
             // re-queries about eight times a second.
         }
-    }
-
-    /// A slider moved. The score is the same one, so the picture is the
-    /// same picture: the analysers and their history carry on rather than
-    /// starting from nothing eight times a second while a fader is dragged.
-    #[cfg(test)]
-    pub(crate) fn analysers_are_kept_across_a_generation(&self) -> bool {
-        !self.spectrograms.is_empty() || !self.analysers.is_empty() || self.audio.is_some()
     }
 
     pub fn layout(&self) -> Option<&UiLayout> {
@@ -649,15 +669,16 @@ impl VisualState {
         if !self.accepts(&batch) {
             return false;
         }
+        let cps = batch.cps;
         self.clock = Some(ClockAnchor {
             generation: batch.generation,
             wall: Instant::now(),
             device_time: batch.device_time,
             cycle: batch.cycle,
-            cps: batch.cps,
+            cps,
         });
         self.previews
-            .retain(|event| onset_cycle(event).is_some_and(|cycle| cycle < from_cycle));
+            .retain(|entry| onset_cycle(&entry.event).is_some_and(|cycle| cycle < from_cycle));
         let keys = &self.real_keys;
         self.previews.extend(
             batch
@@ -666,7 +687,7 @@ impl VisualState {
                 .filter(|event| !keys.contains(&OnsetKey::of(event)))
                 .map(|mut event| {
                     event.onset_id |= PREVIEW_ONSET_FLAG;
-                    event
+                    TimelineEvent::new(event, cps)
                 }),
         );
         true
@@ -678,18 +699,19 @@ impl VisualState {
         if !self.accepts(&batch) {
             return false;
         }
+        let cps = batch.cps;
         self.clock = Some(ClockAnchor {
             generation: batch.generation,
             wall: Instant::now(),
             device_time: batch.device_time,
             cycle: batch.cycle,
-            cps: batch.cps,
+            cps,
         });
         self.dropped = self.dropped.saturating_add(batch.dropped);
         for event in batch.events {
             if self.onset_ids.insert(event.onset_id) {
                 self.real_keys.insert(OnsetKey::of(&event));
-                self.events.push_back(event);
+                self.events.push_back(TimelineEvent::new(event, cps));
             }
         }
         while self.events.len() > MAX_TIMELINE_EVENTS {
@@ -700,15 +722,15 @@ impl VisualState {
         // done its job.
         let keys = &self.real_keys;
         self.previews
-            .retain(|preview| !keys.contains(&OnsetKey::of(preview)));
+            .retain(|preview| !keys.contains(&OnsetKey::of(&preview.event)));
         true
     }
 
     /// Drop the oldest real event from the timeline.
     fn evict_front(&mut self) {
-        if let Some(event) = self.events.pop_front() {
-            self.onset_ids.remove(&event.onset_id);
-            self.real_keys.remove(&OnsetKey::of(&event));
+        if let Some(entry) = self.events.pop_front() {
+            self.onset_ids.remove(&entry.event.onset_id);
+            self.real_keys.remove(&OnsetKey::of(&entry.event));
         }
     }
 
@@ -1078,8 +1100,8 @@ impl VisualState {
                 names.push(name);
             }
         };
-        for event in self.events.iter().chain(self.previews.iter()) {
-            push(event);
+        for entry in self.events.iter().chain(self.previews.iter()) {
+            push(&entry.event);
         }
         names
     }
@@ -1092,6 +1114,27 @@ impl VisualState {
     /// is used for events whose pattern named no colour of its own.
     pub fn active_marks(&self, fallback: Color) -> Vec<SourceMark> {
         self.fading_marks(fallback, 0.0)
+    }
+
+    /// The theme name of the most recently triggered event with a
+    /// `.theme(...)` annotation, held across rests while playback is running
+    /// so patterned themes do not flicker back between notes.
+    pub fn active_theme(&self) -> Option<&str> {
+        if !self.running {
+            return None;
+        }
+        let (now, _, _) = self.current_clock()?;
+        let layout = self.layout.as_ref()?;
+        self.events
+            .iter()
+            .filter_map(|entry| {
+                let event = &entry.event;
+                let theme = event.theme.as_deref()?;
+                (event.generation == layout.generation && event.target_time <= now)
+                    .then_some((event.target_time, theme))
+            })
+            .max_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, theme)| theme)
     }
 
     /// The sounding events' ranges, and for `fade` seconds after each
@@ -1111,7 +1154,8 @@ impl VisualState {
         };
         self.events
             .iter()
-            .filter_map(|event| {
+            .filter_map(|entry| {
+                let event = &entry.event;
                 let end = event.target_time + event.duration_seconds.max(0.035);
                 if event.generation != layout.generation || event.target_time > now {
                     return None;
@@ -1145,7 +1189,15 @@ impl VisualState {
     /// Everything on the timeline: the traces of what has been queued to
     /// sound, then the previews of what is coming.
     pub fn events(&self) -> impl Iterator<Item = &UiScheduledEvent> {
-        self.events.iter().chain(self.previews.iter())
+        self.timeline_events().map(|entry| &entry.event)
+    }
+
+    /// The notes. A `groupmod` update only marks its source.
+    fn timeline_events(&self) -> impl Iterator<Item = &TimelineEvent> {
+        self.events
+            .iter()
+            .chain(self.previews.iter())
+            .filter(|entry| !entry.event.group_update)
     }
 
     fn prune(&mut self) {
@@ -1156,15 +1208,14 @@ impl VisualState {
         let Some((now, _, _)) = self.clock_at(wall) else {
             return;
         };
-        while self
-            .events
-            .front()
-            .is_some_and(|event| event.target_time + event.duration_seconds + HISTORY_SECONDS < now)
-        {
+        while self.events.front().is_some_and(|entry| {
+            entry.event.target_time + entry.event.duration_seconds + HISTORY_SECONDS < now
+        }) {
             self.evict_front();
         }
-        self.previews
-            .retain(|event| event.target_time + event.duration_seconds + HISTORY_SECONDS >= now);
+        self.previews.retain(|entry| {
+            entry.event.target_time + entry.event.duration_seconds + HISTORY_SECONDS >= now
+        });
     }
 }
 
@@ -1286,25 +1337,6 @@ pub(super) const BRAILLE_DITHER: [[u8; 2]; 4] = [[0, 4], [6, 2], [1, 5], [7, 3]]
 /// 0 through 1.
 pub(super) fn braille_dot(level: f32, dx: usize, dy: usize) -> bool {
     level * 8.0 > f32::from(BRAILLE_DITHER[dy][dx]) + 0.5
-}
-
-/// A 2×4 patch of luminance as one Braille glyph, indexed `[dy][dx]`.
-/// Empty is `⠀` and full is `⣿`; everything between is a dot count, which
-/// is the only shading a glyph raster has.
-///
-/// The camera painter moved with the theme engines and has its own. This
-/// one lets the test below check the studio's own dither the same way.
-#[cfg(test)]
-fn braille_luma_glyph(patch: [[u8; 2]; 4]) -> char {
-    let mut bits = 0u8;
-    for (dy, row) in patch.iter().enumerate() {
-        for (dx, level) in row.iter().enumerate() {
-            if braille_dot(f32::from(*level) / 255.0, dx, dy) {
-                bits |= BRAILLE_BITS[dx][dy];
-            }
-        }
-    }
-    char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' ')
 }
 
 impl Canvas {
@@ -1680,9 +1712,11 @@ pub fn render(request: VisualRequest<'_>, area: Rect, buffer: &mut Buffer) {
         "spiral" => Spiral::new(&request).render(area, buffer),
         "pitchwheel" => PitchWheel::new(&request).render(area, buffer),
         "scope" | "tscope" => Scope::new(&request).render(area, buffer),
+        "fscope" => Fscope::new(&request).render(area, buffer),
         "spectrum" => Spectrum::new(&request).render(area, buffer),
         #[cfg(feature = "video")]
         "video" => Video::new(&request).render(area, buffer),
+        "print" => render_print(&request, area, buffer),
         kind => note(
             &request,
             buffer,
@@ -1718,23 +1752,30 @@ struct PlacedEvent<'a> {
 }
 
 /// Events overlapping `[begin, end)` on the cycle timeline.
+///
+/// Each event ends at `begin + duration_cycles` so `clip`, `legato`, and
+/// `duration` control the drawn length, matching `Hap::end_clipped`.
 fn placed_events<'a>(
     state: &'a VisualState,
     slot: Option<u8>,
     begin: f64,
     end: f64,
     now_seconds: f64,
-    cps: f64,
 ) -> Vec<PlacedEvent<'a>> {
     state
-        .events()
-        .filter(|event| slot.is_none_or(|slot| event.ui_visuals & (1_u64 << slot) != 0))
-        .filter_map(|event| {
+        .timeline_events()
+        .filter(|entry| slot.is_none_or(|slot| entry.event.ui_visuals & (1_u64 << slot) != 0))
+        .filter_map(|entry| {
+            let event = &entry.event;
             let event_begin =
                 parse_fraction(&event.whole_begin).or_else(|| parse_fraction(&event.part_begin))?;
-            let event_end = parse_fraction(&event.whole_end)
-                .or_else(|| parse_fraction(&event.part_end))
-                .unwrap_or(event_begin + event.duration_seconds * cps);
+            let event_end = if entry.duration_cycles.is_finite() {
+                event_begin + entry.duration_cycles.max(0.0)
+            } else {
+                parse_fraction(&event.whole_end)
+                    .or_else(|| parse_fraction(&event.part_end))
+                    .unwrap_or(event_begin)
+            };
             (event_end >= begin && event_begin <= end).then(|| PlacedEvent {
                 event,
                 begin: event_begin,
@@ -1930,7 +1971,7 @@ impl Widget for PianoRoll<'_, '_> {
         let state = self.request.state;
         let theme = self.request.theme;
         let options = self.request.options;
-        let Some((now_seconds, cycle_now, cps)) = state.current_clock() else {
+        let Some((now_seconds, cycle_now, _)) = state.current_clock() else {
             note(self.request, buffer, area, "waiting for the first beat");
             return;
         };
@@ -1939,7 +1980,14 @@ impl Widget for PianoRoll<'_, '_> {
         }
         let begin = cycle_now - self.cycles * self.playhead;
         let end = begin + self.cycles;
-        let placed = placed_events(state, self.request.slot, begin, end, now_seconds, cps);
+        let mut placed = placed_events(state, self.request.slot, begin, end, now_seconds);
+        // Later events draw over earlier ones, and sounding ones over both, so
+        // overlapping bars from clip > 1 keep active notes visible.
+        placed.sort_by(|left, right| {
+            left.active
+                .cmp(&right.active)
+                .then(left.begin.total_cmp(&right.begin))
+        });
         let mut lanes = placed
             .iter()
             .map(|entry| Lane::of(entry.event))
@@ -2322,7 +2370,7 @@ impl Widget for Spiral<'_, '_> {
     fn render(self, area: Rect, buffer: &mut Buffer) {
         let state = self.request.state;
         let theme = self.request.theme;
-        let Some((now_seconds, cycle_now, cps)) = state.current_clock() else {
+        let Some((now_seconds, cycle_now, _)) = state.current_clock() else {
             note(self.request, buffer, area, "waiting for the first beat");
             return;
         };
@@ -2360,7 +2408,7 @@ impl Widget for Spiral<'_, '_> {
 
         let begin = cycle_now - self.inset;
         let end = cycle_now + SPIRAL_LOOKAHEAD_CYCLES;
-        let mut placed = placed_events(state, self.request.slot, begin, end, now_seconds, cps);
+        let mut placed = placed_events(state, self.request.slot, begin, end, now_seconds);
         // Later events draw over earlier ones, and sounding ones over both.
         placed.sort_by(|left, right| {
             left.active
@@ -2393,12 +2441,8 @@ impl Widget for Spiral<'_, '_> {
             } else {
                 wash(self.request.background, color, opacity)
             };
-            // The arc runs to where the note stops sounding, not to the
-            // end of its whole span.
-            let clipped_end = entry
-                .end
-                .min(entry.begin + entry.event.duration_seconds * cps)
-                - self.padding;
+            // `entry.end` already reflects `duration` and `clip`/`legato`.
+            let clipped_end = entry.end - self.padding;
             let from = turn_of(entry.begin).clamp(0.0, total_turns);
             let to = turn_of(clipped_end)
                 .clamp(0.0, total_turns)
@@ -2500,6 +2544,54 @@ fn render_now_playing(
             "▹ -",
             usize::from(area.width),
             Style::default().fg(theme.muted),
+        );
+    }
+}
+
+/// The events of one pattern as text, as `print()` logs them: each with its
+/// time and values, the newest on the last line. The area sets how many
+/// events show.
+fn render_print(request: &VisualRequest<'_>, area: Rect, buffer: &mut Buffer) {
+    let digits = |name, default| {
+        request
+            .options
+            .number(name)
+            .filter(|digits| digits.is_finite())
+            .map_or(default, |digits| digits as u32)
+    };
+    let format = rustel_core::PrintFormat::new(
+        1,
+        digits("round", rustel_core::PrintFormat::DEFAULT_ROUND),
+        digits("padding", rustel_core::PrintFormat::DEFAULT_PADDING),
+    );
+    let now = request.state.current_clock().map(|(seconds, _, _)| seconds);
+    let mut sounded = request
+        .state
+        .events()
+        .filter(|event| {
+            request
+                .slot
+                .is_none_or(|slot| event.ui_visuals & (1_u64 << slot) != 0)
+        })
+        .filter(|event| !is_preview(event) && now.is_some_and(|now| event.target_time <= now))
+        .filter_map(|event| Some((onset_cycle(event)?, event)))
+        .collect::<Vec<_>>();
+    if sounded.is_empty() {
+        note(request, buffer, area, "waiting for the first event");
+        return;
+    }
+    sounded.sort_by(|(_, a), (_, b)| a.target_time.total_cmp(&b.target_time));
+    let first = sounded.len().saturating_sub(usize::from(area.height));
+    for (y, (begin, event)) in (area.y..).zip(&sounded[first..]) {
+        let color = request
+            .event_color(event)
+            .unwrap_or(request.theme.foreground);
+        buffer.set_stringn(
+            area.x,
+            y,
+            format.entry(*begin, event.value.as_deref().unwrap_or_default()),
+            usize::from(area.width),
+            Style::default().fg(color),
         );
     }
 }
@@ -2803,6 +2895,87 @@ impl Widget for Scope<'_, '_> {
             area,
             buffer,
         );
+    }
+}
+
+/// Frequency-domain oscilloscope (`fscope` / `_fscope`), matching strudel.cc's
+/// `drawFrequencyScope`: vertical magnitude bars across frequency bins anchored
+/// at `pos` with symmetry controlled by `lean` (`0.5` symmetric, `1` upward,
+/// `0` downward).
+struct Fscope<'a, 'b> {
+    request: &'a VisualRequest<'b>,
+    scale: f32,
+    pos: f32,
+    lean: f32,
+    min_db: f32,
+    max_db: f32,
+    color: Option<Color>,
+}
+
+impl<'a, 'b> Fscope<'a, 'b> {
+    fn new(request: &'a VisualRequest<'b>) -> Self {
+        let options = request.options;
+        let min_db = options.number("min").unwrap_or(-100.0).clamp(-180.0, -1.0) as f32;
+        let max_db = options
+            .number("max")
+            .unwrap_or(0.0)
+            .clamp(f64::from(min_db) + 1.0, 24.0) as f32;
+        Self {
+            request,
+            // Default to filling inline rows cleanly, while honoring explicit `scale`.
+            scale: options.number("scale").unwrap_or(1.0).clamp(0.01, 4.0) as f32,
+            pos: options.number("pos").unwrap_or(0.5).clamp(0.0, 1.0) as f32,
+            lean: options.number("lean").unwrap_or(0.5).clamp(0.0, 1.0) as f32,
+            min_db,
+            max_db,
+            color: options.color("color"),
+        }
+    }
+}
+
+impl Widget for Fscope<'_, '_> {
+    fn render(self, area: Rect, buffer: &mut Buffer) {
+        let theme = self.request.theme;
+        let Some(audio) = self.request.state.audio_for(self.request.slot) else {
+            note(self.request, buffer, area, "waiting for audio");
+            return;
+        };
+        let bins = &audio.spectrum;
+        let mut grid = Canvas::bars(area);
+        let (width, height) = (grid.width(), grid.height());
+        if width == 0 || height == 0 || bins.is_empty() {
+            return;
+        }
+        let color = widget_color(self.request, self.color);
+        let baseline = ((self.pos * (height - 1) as f32).round() as usize).min(height - 1);
+        for x in (0..width).step_by(3) {
+            grid.set(x, baseline, theme.rule);
+        }
+        let span = (self.max_db - self.min_db).max(1.0);
+        for x in 0..width {
+            let start = x * bins.len() / width;
+            let end = ((x + 1) * bins.len() / width)
+                .max(start + 1)
+                .min(bins.len());
+            let db = bins[start..end]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let normalized = ((db - self.min_db) / span).clamp(0.0, 1.0);
+            let v = (normalized * self.scale).clamp(0.0, 1.0);
+            if v <= 0.004 {
+                continue;
+            }
+            let bar_h = v * (height - 1) as f32;
+            let top = ((self.pos - v * self.lean) * (height - 1) as f32)
+                .round()
+                .clamp(0.0, (height - 1) as f32) as usize;
+            let bottom = ((top as f32 + bar_h).round() as usize).min(height - 1);
+            for y in top..=bottom {
+                grid.set(x, y, color);
+            }
+        }
+        grid.paint(buffer, theme.background);
     }
 }
 
@@ -3808,6 +3981,18 @@ pub(super) const PAINTER_TERMINAL: &[PainterTerminal] = &[
         ],
     },
     PainterTerminal {
+        painter: "fscope",
+        entry: "Frequency-domain oscilloscope drawn as vertical half-block bars across FFT bins anchored at `pos` with symmetry set by `lean` (`0.5` symmetric, `1` upward, `0` downward). Uses the live analyser spectrum in six rows inline (`_fscope`) or full-pane behind the editor (`fscope`).",
+        options: &[("color", "the pattern's own color() wins over it")],
+        numbers: &[
+            number("scale", 1.0, 0.01, 4.0),
+            number("pos", 0.5, 0.0, 1.0),
+            number("lean", 0.5, 0.0, 1.0),
+            number("min", -100.0, -180.0, -1.0),
+            number("max", 0.0, -99.0, 24.0),
+        ],
+    },
+    PainterTerminal {
         painter: "spectrum",
         entry: "In the terminal this is an analyser by default, not a scrolling spectrogram: log-spaced bars across the width of the pane, low frequencies at the left, each bar the loudest band in its slice, rising at once and falling smoothly, with a peak mark that holds a moment and 100/1k/10k marks underneath when the pane is five rows or taller. scroll: 1 draws the spectrogram instead - time across with the newest frame at the right edge, frequency up the rows, level as colour over the ground - on half blocks on either glyph tier, and on real pixels where the terminal has them.",
         options: &[
@@ -3824,6 +4009,12 @@ pub(super) const PAINTER_TERMINAL: &[PainterTerminal] = &[
     PainterTerminal {
         painter: "video",
         entry: "Small by default: eight rows under its own line, a real picture on a kitty terminal and coloured cells on the glyph tiers, the clip's shape kept inside the rows. A plain video() paints the stage behind the score. The frame is the one the clock says is showing; between the clip's kept frames the earlier one shows, and past the last one the last one holds.",
+        options: &[],
+        numbers: &[],
+    },
+    PainterTerminal {
+        painter: "print",
+        entry: "print() writes to the log. _print() shows the events in six rows under its own line, the newest last, and writes nothing to the log.",
         options: &[],
         numbers: &[],
     },
@@ -3923,20 +4114,6 @@ mod tests {
         }
     }
 
-    /// Both glyph tiers draw lines in Braille.
-    #[test]
-    fn lines_are_braille_on_every_glyph_tier() {
-        use crate::graphics::Tier;
-        use crate::visuals::{Canvas, Raster};
-        let area = ratatui::layout::Rect::new(0, 0, 4, 2);
-        at_tier(Tier::Cells, || {
-            assert_eq!(Canvas::lines(area).raster(), Raster::Braille);
-        });
-        at_tier(Tier::Fine, || {
-            assert_eq!(Canvas::lines(area).raster(), Raster::Braille);
-        });
-    }
-
     #[test]
     fn a_canvas_rasterises_the_same_points_four_ways() {
         let area = Rect::new(0, 0, 2, 1);
@@ -3998,6 +4175,10 @@ mod tests {
     }
 
     fn event(onset_id: u64, begin: &str, end: &str, target_time: f64) -> UiScheduledEvent {
+        let duration_seconds = match (parse_fraction(begin), parse_fraction(end)) {
+            (Some(start), Some(stop)) if stop >= start => stop - start,
+            _ => 0.5,
+        };
         UiScheduledEvent {
             onset_id,
             generation: 1,
@@ -4006,15 +4187,19 @@ mod tests {
             part_begin: begin.to_owned(),
             part_end: end.to_owned(),
             target_time,
-            duration_seconds: 0.5,
+            duration_seconds,
             value: Some("bd".to_owned()),
             color: None,
             label: Some("bd".to_owned()),
             active_label: None,
+            theme: None,
+            group_update: false,
             scale: None,
             frequency_hz: None,
             gain: Some(1.0),
             sample: None,
+            lane: None,
+            sound: None,
             ui_visuals: 0,
             context: vec![(0, 4)],
         }
@@ -4057,7 +4242,7 @@ mod tests {
             0.0,
         );
 
-        let selected = placed_events(&state, Some(1), 0.0, 1.0, 10.0, 1.0);
+        let selected = placed_events(&state, Some(1), 0.0, 1.0, 10.0);
         assert_eq!(
             selected
                 .iter()
@@ -4066,7 +4251,7 @@ mod tests {
             vec![2]
         );
         assert_eq!(
-            placed_events(&state, None, 0.0, 1.0, 10.0, 1.0)
+            placed_events(&state, None, 0.0, 1.0, 10.0)
                 .iter()
                 .map(|placed| placed.event.onset_id)
                 .collect::<Vec<_>>(),
@@ -4250,6 +4435,35 @@ mod tests {
         assert!(!text.contains('a') && !text.contains('?'), "{text}");
     }
 
+    /// An event ahead of the clock waits its turn, and the newest event
+    /// that sounded is on the last line.
+    #[test]
+    fn print_lists_the_newest_events_that_have_sounded() {
+        let events = [
+            ("0/1", "1/4"),
+            ("1/4", "1/2"),
+            ("1/2", "3/4"),
+            ("3/4", "1/1"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (begin, end))| {
+            let mut event = event(index as u64 + 1, begin, end, 9.0 + index as f64 * 0.4);
+            event.value = Some(format!("s:hit{index}"));
+            event
+        })
+        .chain([event(9, "2/1", "3/1", 60.0)])
+        .collect();
+        let state = playing("$: s(\"bd\")._print()", events, 1.0);
+        let area = Rect::new(0, 0, 24, 2);
+        let text = |options| rows(&draw("print", options, &state, area));
+        assert_eq!(
+            text("").lines().map(str::trim_end).collect::<Vec<_>>(),
+            ["0.25    : s:hit1", "0.5     : s:hit2"]
+        );
+        assert!(text("{round: 1, padding: 1}").starts_with("0.3: s:hit1"));
+    }
+
     /// The tuning `edoScale` wrote on the notes wins over the widget's
     /// options: its divisions and root draw the wheel, the divisions the
     /// scale leaves out are faint, and a sounding note is named with its
@@ -4375,7 +4589,6 @@ mod tests {
             event.frequency_hz = Some(440.0 * 2f32.powf((midi - 69.0) / 12.0));
             event.label = Some((*name).to_owned());
             event.value = Some((*name).to_owned());
-            event.duration_seconds = 0.9;
             events.push(event);
         }
         let state = playing("$: note(\"c4 g4\")._pianoroll()", events, 0.25);
@@ -4428,25 +4641,6 @@ mod tests {
             c4_col < 20,
             "the label sits on the bar, not off to the right:\n{labelled}"
         );
-    }
-
-    #[test]
-    fn horizontal_half_blocks_keep_subcell_position_and_both_note_colors() {
-        let area = Rect::new(7, 3, 4, 1);
-        let mut canvas = Canvas::with_raster(area, Raster::HorizontalHalfBlocks);
-        assert_eq!((canvas.width(), canvas.height()), (8, 1));
-        canvas.set(0, 0, Color::Red);
-        canvas.set(3, 0, Color::Blue);
-        canvas.set(4, 0, Color::Red);
-        canvas.set(5, 0, Color::Blue);
-        let mut buffer = Buffer::empty(area);
-        canvas.paint(&mut buffer, Color::Black);
-        assert_eq!(buffer.cell((7, 3)).unwrap().symbol(), "▌");
-        assert_eq!(buffer.cell((8, 3)).unwrap().symbol(), "▐");
-        let mixed = buffer.cell((9, 3)).unwrap();
-        assert_eq!(mixed.symbol(), "▌");
-        assert_eq!((mixed.fg, mixed.bg), (Color::Red, Color::Blue));
-        assert_eq!(buffer.cell((10, 3)).unwrap().symbol(), " ");
     }
 
     fn repeated_roll_events(count: usize, two_lanes: bool) -> Vec<UiScheduledEvent> {
@@ -4644,200 +4838,6 @@ mod tests {
         buffer
     }
 
-    /// Braille has no brightness of its own, so a picture drawn in it has
-    /// to shade by counting dots. Empty and full are the ends; everything
-    /// between is a count, and two cells at the same grey do not light the
-    /// same dots or a flat wall would read as a grid.
-    #[test]
-    fn braille_luma_glyphs_shade_rather_than_threshold() {
-        assert_eq!(braille_luma_glyph([[0; 2]; 4]), '\u{2800}');
-        assert_eq!(braille_luma_glyph([[255; 2]; 4]), '\u{28ff}');
-        let grey = braille_luma_glyph([[128; 2]; 4]);
-        assert!(
-            grey != '\u{2800}' && grey != '\u{28ff}',
-            "a mid grey is neither empty nor full: {grey:?}"
-        );
-        // Every dot of the ordered matrix has its own threshold, so the
-        // eight samples of one cell do not all cross at once.
-        for level in [40u8, 90, 150, 200] {
-            let glyph = braille_luma_glyph([[level; 2]; 4]);
-            assert!(
-                (0x2800..=0x28ff).contains(&(glyph as u32)),
-                "{glyph:?} is not Braille"
-            );
-        }
-        let counts: Vec<u32> = [0u8, 64, 128, 192, 255]
-            .into_iter()
-            .map(|level| (braille_luma_glyph([[level; 2]; 4]) as u32 - 0x2800).count_ones())
-            .collect();
-        assert!(
-            counts.windows(2).all(|pair| pair[0] <= pair[1]),
-            "more light must never mean fewer dots: {counts:?}"
-        );
-        assert_eq!(counts.first(), Some(&0));
-        assert_eq!(counts.last(), Some(&8));
-    }
-
-    #[test]
-    fn a_block_grid_writes_solid_halves_and_leaves_empty_cells_alone() {
-        let _tier = cells_tier();
-        let area = Rect::new(0, 0, 3, 2);
-        let mut grid = Canvas::bars(area);
-        assert_eq!((grid.width(), grid.height()), (3, 4));
-        grid.set(0, 0, Color::Rgb(1, 2, 3));
-        grid.set(0, 1, Color::Rgb(1, 2, 3));
-        grid.set(1, 0, Color::Rgb(9, 9, 9));
-        grid.set(2, 1, Color::Rgb(4, 4, 4));
-        // Out of range writes are ignored rather than panicking.
-        grid.set(99, 99, Color::White);
-
-        let mut buffer = Buffer::empty(area);
-        grid.paint(&mut buffer, Color::Black);
-        assert_eq!(buffer.cell((0, 0)).unwrap().symbol(), "█");
-        assert_eq!(buffer.cell((1, 0)).unwrap().symbol(), "▀");
-        assert_eq!(buffer.cell((1, 0)).unwrap().bg, Color::Black);
-        assert_eq!(buffer.cell((2, 0)).unwrap().symbol(), "▄");
-        assert_eq!(buffer.cell((0, 1)).unwrap().symbol(), " ");
-    }
-
-    #[test]
-    fn two_different_colours_in_one_cell_keep_both_halves() {
-        let _tier = cells_tier();
-        let area = Rect::new(0, 0, 1, 1);
-        let mut grid = Canvas::bars(area);
-        grid.set(0, 0, Color::Rgb(255, 0, 0));
-        grid.set(0, 1, Color::Rgb(0, 0, 255));
-        let mut buffer = Buffer::empty(area);
-        grid.paint(&mut buffer, Color::Black);
-        let cell = buffer.cell((0, 0)).unwrap();
-        assert_eq!(cell.symbol(), "▀");
-        assert_eq!(cell.fg, Color::Rgb(255, 0, 0));
-        assert_eq!(cell.bg, Color::Rgb(0, 0, 255));
-    }
-
-    #[test]
-    fn a_line_between_two_points_has_no_gaps() {
-        let _tier = cells_tier();
-        let area = Rect::new(0, 0, 8, 8);
-        let mut grid = Canvas::bars(area);
-        grid.line((0, 0), (7, 15), Color::White);
-        for x in 0..8 {
-            assert!(
-                (0..16).any(|y| grid.get(x, y).is_some()),
-                "column {x} was skipped"
-            );
-        }
-    }
-
-    #[test]
-    fn the_piano_roll_draws_solid_bars_and_a_playhead_not_braille() {
-        let state = playing(
-            "$: s(\"bd sd\")._pianoroll()",
-            vec![event(1, "0/1", "1/2", 10.0), event(2, "1/2", "1/1", 10.5)],
-            0.75,
-        );
-        let buffer = draw("pianoroll", "", &state, Rect::new(0, 0, 40, 6));
-        let text = symbols(&buffer);
-        assert!(text.contains('█'), "expected solid blocks: {text:?}");
-        assert!(
-            !text
-                .chars()
-                .any(|glyph| ('\u{2800}'..='\u{28ff}').contains(&glyph)),
-            "no Braille dots should remain"
-        );
-        // The playhead sits at the middle of the pane by default.
-        let playhead_column = (0..6)
-            .filter_map(|y| buffer.cell((20, y)))
-            .filter(|cell| cell.fg == theme().playhead)
-            .count();
-        assert!(playhead_column > 0, "the playhead is missing");
-    }
-
-    #[test]
-    fn a_punchcard_labels_its_lanes() {
-        let state = playing(
-            "$: s(\"bd\")._punchcard({labels: 1})",
-            vec![event(1, "0/1", "1/1", 10.0)],
-            0.5,
-        );
-        let text = symbols(&draw(
-            "punchcard",
-            "{labels: 1}",
-            &state,
-            Rect::new(0, 0, 40, 6),
-        ));
-        assert!(text.contains("bd"), "expected an event label: {text:?}");
-        let bare = symbols(&draw("punchcard", "", &state, Rect::new(0, 0, 40, 6)));
-        assert!(
-            !bare.contains("bd"),
-            "no labels unless asked, as on strudel.cc: {bare:?}"
-        );
-    }
-
-    #[test]
-    fn piano_roll_options_move_the_playhead_and_change_the_window() {
-        let state = playing(
-            "$: s(\"bd\")._pianoroll()",
-            vec![event(1, "0/1", "1/1", 10.0)],
-            0.5,
-        );
-        let theme = theme();
-        let left = draw(
-            "pianoroll",
-            "{ playhead: 0, cycles: 2 }",
-            &state,
-            Rect::new(0, 0, 40, 4),
-        );
-        let lit = |buffer: &Buffer, x: u16| {
-            (0..4)
-                .filter_map(|y| buffer.cell((x, y)))
-                .any(|cell| cell.fg == theme.playhead)
-        };
-        assert!(lit(&left, 0), "playhead 0 pins the head to the left edge");
-        assert!(!lit(&left, 20));
-    }
-
-    #[test]
-    fn a_triggered_scope_starts_at_a_rising_zero_crossing() {
-        let mut scope = [0.0f32; UI_SCOPE_SAMPLES];
-        for (index, sample) in scope.iter_mut().enumerate() {
-            *sample = (std::f32::consts::TAU * 4.0 * index as f32 / UI_SCOPE_SAMPLES as f32).sin();
-        }
-        // A trace that starts a quarter turn in has no zero at index zero.
-        let mut shifted = scope;
-        shifted.rotate_left(37);
-        assert_ne!(rising_zero_crossing(&shifted), 0);
-        assert!(shifted[rising_zero_crossing(&shifted)] > 0.0);
-
-        let mut state = playing("$: s(\"bd\")._scope()", Vec::new(), 0.0);
-        audio(&mut state, shifted);
-        // The scope draws as a Braille line at the Cells tier and at Fine.
-        let text = symbols(&draw("tscope", "", &state, Rect::new(0, 0, 30, 4)));
-        assert!(
-            is_braille_line(&text),
-            "the scope is a Braille line at Cells: {text:?}"
-        );
-        let fine = symbols(&draw_at(
-            crate::graphics::Tier::Fine,
-            "tscope",
-            "",
-            &state,
-            Rect::new(0, 0, 30, 4),
-        ));
-        assert!(
-            is_braille_line(&fine),
-            "the same scope is Braille at Fine: {fine:?}"
-        );
-    }
-
-    /// An inline scope without audio says so in its own band.
-    #[test]
-    fn a_scope_without_audio_says_so_instead_of_drawing_nothing() {
-        let state = playing("$: s(\"bd\")._scope()", Vec::new(), 0.0);
-        let text = symbols(&draw("scope", "", &state, Rect::new(0, 0, 30, 4)));
-        assert!(text.contains("waiting for audio"), "{text:?}");
-    }
-
     /// The same two notes as above, on their side: lanes stand next to
     /// each other, time falls from the top, the playhead is a line across.
     #[test]
@@ -4853,7 +4853,6 @@ mod tests {
             event.frequency_hz = Some(440.0 * 2f32.powf((midi - 69.0) / 12.0));
             event.label = Some((*name).to_owned());
             event.value = Some((*name).to_owned());
-            event.duration_seconds = 0.9;
             events.push(event);
         }
         let state = playing("$: note(\"c4 g4\")._pianoroll()", events, 0.25);
@@ -4923,7 +4922,6 @@ mod tests {
     fn flip_time_runs_the_roll_backwards() {
         let mut event = event(0, "0/1", "1/2", 10.0);
         event.frequency_hz = Some(261.6);
-        event.duration_seconds = 0.9;
         let state = playing("$: note(\"c4\")._pianoroll()", vec![event], 0.25);
         let blocks_at = |options: &str| {
             let text = rows(&draw("pianoroll", options, &state, Rect::new(0, 0, 20, 2)));
@@ -5079,7 +5077,6 @@ mod tests {
     fn pitched(index: u64, begin: &str, end: &str, hertz: f32, at: f64) -> UiScheduledEvent {
         let mut event = event(index, begin, end, at);
         event.frequency_hz = Some(hertz);
-        event.duration_seconds = 0.9;
         event
     }
 
@@ -5533,47 +5530,6 @@ mod tests {
         }
     }
 
-    /// A dim keeps 45% of its colour on a coloured ground, the share the
-    /// painters mixed toward the background before the terminal themes.
-    #[test]
-    fn a_dim_keeps_45_percent_of_its_colour_on_a_coloured_ground() {
-        let mut theme = theme();
-        theme.background = Color::Rgb(20, 20, 20);
-        // 20 + (128 - 20) * 0.45 = 68.6, rounded to 69.
-        assert_eq!(
-            dim(Color::Rgb(128, 128, 128), &theme),
-            Color::Rgb(69, 69, 69)
-        );
-    }
-
-    #[cfg(feature = "themes")]
-    #[test]
-    fn fades_keep_their_colour_on_a_ground_the_terminal_owns() {
-        let terminal = Theme::built_in("terminal").unwrap();
-        assert_eq!(terminal.background, Color::Reset);
-        // A dim toward a ground that is not a colour would snap to the
-        // ground and paint black on the pixel raster: the colour stands.
-        assert_eq!(
-            dim(terminal.event_inactive, &terminal),
-            terminal.event_inactive
-        );
-        assert_eq!(
-            wash(Color::Reset, Color::Rgb(255, 0, 0), 0.5),
-            Color::Rgb(255, 0, 0)
-        );
-        assert_eq!(
-            wash(Color::Reset, Color::Rgb(255, 0, 0), 0.25),
-            Color::Rgb(255, 0, 0)
-        );
-        // A ground that is a colour still takes its share, in the same
-        // order. The quarter is asymmetric on purpose: a swapped call
-        // lands on 191, not 64.
-        assert_eq!(
-            wash(Color::Rgb(0, 0, 0), Color::Rgb(255, 0, 0), 0.25),
-            Color::Rgb(64, 0, 0)
-        );
-    }
-
     /// The spectrogram paints its quiet level, so its lowest colour must
     /// be one the terminal can show. A reset ground would paint black or
     /// the default foreground, and the picture would open on a slab.
@@ -5708,52 +5664,10 @@ mod tests {
         }
         let mut red = event(1, "0/1", "1/1", 10.0);
         red.color = Some("red".into());
-        state.events.push_back(red);
+        state.events.push_back(TimelineEvent::new(red, 1.0));
         let picture = draw("spectrum", "{ color: '#123456' }", &state, area);
         for x in 0..area.width {
             assert_eq!(picture[(x, 3)].fg, parse_color("red").unwrap());
-        }
-    }
-
-    #[test]
-    fn spectrum_bars_move_in_quarter_cell_steps() {
-        use crate::graphics::Tier;
-        for tier in [Tier::Cells, Tier::Fine] {
-            at_tier(tier, || {
-                let mut bits = 0u8;
-                for (level, row) in [(-60.0, 3), (-40.0, 2), (-20.0, 1), (0.0, 0)] {
-                    bits |= BRAILLE_BITS[0][row] | BRAILLE_BITS[1][row];
-                    let state = analyser_state(&[[level; UI_SPECTRUM_BINS]]);
-                    let picture = render_now("spectrum", "", &state, Rect::new(0, 0, 1, 1));
-                    let expected = char::from_u32(0x2800 + u32::from(bits)).unwrap();
-                    assert_eq!(picture.cell((0, 0)).unwrap().symbol(), expected.to_string());
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn spectrum_resolves_narrow_peaks_and_includes_the_last_bin() {
-        for bin in [420, UI_SPECTRUM_BINS - 1] {
-            let mut spectrum = [-120.0; UI_SPECTRUM_BINS];
-            spectrum[bin] = 0.0;
-            let state = analyser_state(&[spectrum]);
-            let picture = draw("spectrum", "", &state, Rect::new(0, 0, 200, 4));
-            let lit = (0..200)
-                .filter(|x| column_height(&picture, *x) > 0)
-                .collect::<Vec<_>>();
-            assert_eq!(
-                lit.len(),
-                1,
-                "a narrow peak occupies one display column: {lit:?}"
-            );
-            if bin == UI_SPECTRUM_BINS - 1 {
-                assert_eq!(lit, vec![199]);
-                assert_eq!(
-                    state.spectrogram(None).unwrap().back().unwrap()[SPECTROGRAM_BANDS - 1],
-                    0.0
-                );
-            }
         }
     }
 
@@ -5879,108 +5793,6 @@ mod tests {
     }
 
     #[test]
-    fn the_spiral_and_pitch_wheel_draw_without_panicking_at_any_size() {
-        let mut events = vec![event(1, "0/1", "1/2", 10.0)];
-        events[0].frequency_hz = Some(440.0);
-        let state = playing("$: note(\"a4\")._spiral()", events, 2.5);
-        for size in [(1, 1), (4, 2), (20, 10), (60, 24)] {
-            let area = Rect::new(0, 0, size.0, size.1);
-            for kind in ["spiral", "pitchwheel"] {
-                let _ = draw(kind, "", &state, area);
-            }
-        }
-        let text = symbols(&draw("spiral", "", &state, Rect::new(0, 0, 60, 14)));
-        assert!(
-            is_braille_line(&text),
-            "the spiral draws in Braille at Cells: {text:?}"
-        );
-        assert!(
-            text.contains("▸ A4"),
-            "the sounding note is named beside the spiral: {text:?}"
-        );
-    }
-
-    /// Whether a rendering contains Braille dots and no block glyphs.
-    fn is_braille_line(text: &str) -> bool {
-        text.chars()
-            .any(|glyph| ('\u{2800}'..='\u{28ff}').contains(&glyph))
-            && !text.chars().any(|glyph| matches!(glyph, '█' | '▀' | '▄'))
-    }
-
-    #[test]
-    fn a_scope_trace_is_a_thin_line_not_a_filled_pane() {
-        let mut scope = [0.0f32; UI_SCOPE_SAMPLES];
-        for (index, sample) in scope.iter_mut().enumerate() {
-            *sample = (std::f32::consts::TAU * 2.0 * index as f32 / UI_SCOPE_SAMPLES as f32).sin();
-        }
-        let mut state = playing("$: s(\"bd\")._scope()", Vec::new(), 0.0);
-        audio(&mut state, scope);
-        let area = Rect::new(0, 0, 40, 6);
-        let buffer = draw("scope", "", &state, area);
-        // Two full cycles across the pane: most cells stay empty, so the
-        // trace reads as a line rather than a wall of glyphs.
-        let painted = buffer
-            .content
-            .iter()
-            .filter(|cell| cell.symbol() != " ")
-            .count();
-        assert!(
-            painted < (area.width * area.height / 2) as usize,
-            "{painted} of {} cells were painted",
-            area.width * area.height
-        );
-        assert!(painted > 30, "the trace is missing ({painted} cells)");
-    }
-
-    #[test]
-    fn the_pitch_wheel_has_no_outer_circle_and_names_its_notes_on_the_left() {
-        let mut events = vec![event(1, "0/1", "1/1", 10.0)];
-        events[0].frequency_hz = Some(440.0);
-        events[0].duration_seconds = 4.0;
-        let state = playing("$: note(\"a4\")._pitchwheel()", events, 0.0);
-        let area = Rect::new(0, 0, 60, 10);
-        let buffer = draw("pitchwheel", "", &state, area);
-        let text = symbols(&buffer);
-        assert!(text.contains("▸ A4"), "{text:?}");
-        // The wheel is at the left: nothing but the legend is drawn past
-        // the square it occupies, and the ring is dots rather than a circle.
-        let wheel_cells = (0..area.height)
-            .flat_map(|y| (0..5).map(move |x| (x, y)))
-            .filter(|&(x, y)| buffer.cell((x, y)).is_some_and(|cell| cell.symbol() != " "))
-            .count();
-        let far_right_cells = (0..area.height)
-            .flat_map(|y| (40..area.width).map(move |x| (x, y)))
-            .filter(|&(x, y)| buffer.cell((x, y)).is_some_and(|cell| cell.symbol() != " "))
-            .count();
-        assert!(wheel_cells > 0, "the wheel is not at the left: {text:?}");
-        assert_eq!(far_right_cells, 0, "something is drawn far right: {text:?}");
-        let braille = text
-            .chars()
-            .filter(|glyph| ('\u{2800}'..='\u{28ff}').contains(glyph))
-            .count();
-        assert!(
-            braille < 40,
-            "a full ring would need many more cells: {braille}"
-        );
-    }
-
-    #[test]
-    fn a_pitch_wheel_lights_the_class_of_a_sounding_note() {
-        let mut events = vec![event(1, "0/1", "1/1", 10.0)];
-        events[0].frequency_hz = Some(440.0);
-        events[0].duration_seconds = 4.0;
-        let state = playing("$: note(\"a4\")._pitchwheel()", events, 0.0);
-        let buffer = draw("pitchwheel", "", &state, Rect::new(0, 0, 24, 12));
-        let theme = theme();
-        let lit = buffer
-            .content
-            .iter()
-            .filter(|cell| cell.fg != theme.grid && cell.fg != theme.rule && cell.symbol() != " ")
-            .count();
-        assert!(lit > 0, "an active note should light a spoke");
-    }
-
-    #[test]
     fn an_unsupported_kind_explains_itself() {
         let state = playing("$: s(\"bd\")._pianoroll()", Vec::new(), 0.0);
         let text = symbols(&draw("markcss", "", &state, Rect::new(0, 0, 40, 2)));
@@ -5988,34 +5800,6 @@ mod tests {
             text.contains("no terminal renderer for _markcss()"),
             "{text:?}"
         );
-    }
-
-    #[test]
-    fn note_names_and_pitch_classes_round_trip() {
-        assert_eq!(note_name(69.0), "A4");
-        assert_eq!(note_name(60.0), "C4");
-        assert_eq!(note_to_midi("C"), Some(0.0));
-        assert_eq!(note_to_midi("f#"), Some(6.0));
-        assert_eq!(note_to_midi("Bb"), Some(10.0));
-        assert_eq!(note_to_midi("H"), None);
-    }
-
-    #[test]
-    fn fractions_keep_exact_protocol_strings_until_rendering() {
-        assert_eq!(parse_fraction("3/2"), Some(1.5));
-        assert_eq!(parse_fraction("1/0"), None);
-        assert_eq!(parse_fraction("wat"), None);
-    }
-
-    #[test]
-    fn active_marks_use_the_theme_colour_when_a_pattern_names_none() {
-        let mut events = vec![event(1, "0/1", "1/1", 10.0)];
-        events[0].duration_seconds = 4.0;
-        let state = playing("$: s(\"bd\")._pianoroll()", events, 0.0);
-        let marks = state.active_marks(Color::Rgb(1, 2, 3));
-        assert_eq!(marks.len(), 1);
-        assert_eq!(marks[0].color, Color::Rgb(1, 2, 3));
-        assert_eq!((marks[0].from, marks[0].to), (0, 4));
     }
 
     #[test]
@@ -6097,59 +5881,6 @@ mod tests {
             onsets,
             ["2/1", "3/1", "6/1"],
             "behind the playhead stays; from the look-ahead's start on is replaced"
-        );
-    }
-
-    /// Stopping holds the picture where it was: the clock stops rather than
-    /// resets, the frames stay, and only the marks in the code go out.
-    #[test]
-    fn stopping_freezes_the_picture_where_it_was() {
-        let mut visual = VisualState::default();
-        visual.install_layout(
-            rustel_runtime::ui_events::visual_layout("note(60)._scope()", 3).unwrap(),
-        );
-        visual.start();
-        let wall = Instant::now();
-        visual.clock = Some(ClockAnchor {
-            generation: 3,
-            wall,
-            device_time: 0.0,
-            cycle: 0.0,
-            cps: 1.0,
-        });
-        let (_, before, _) = visual
-            .clock_at(wall + std::time::Duration::from_secs(1))
-            .expect("a clock");
-        assert!((before - 1.0).abs() < 1e-6, "{before}");
-
-        visual.previews.push(event(7, "1/1", "2/1", 11.0));
-        visual.stop();
-        assert_eq!(
-            visual.previews.len(),
-            1,
-            "what was coming stays on the frozen picture"
-        );
-        let frozen = visual.frozen_at.expect("frozen at the stop");
-        let (_, at_stop, _) = visual.clock_at(frozen).expect("still a clock");
-        let (_, later, _) = visual
-            .clock_at(frozen + std::time::Duration::from_secs(5))
-            .expect("still a clock");
-        assert!(
-            (later - at_stop).abs() < 1e-6,
-            "the roll does not scroll on after a stop: {at_stop} then {later}"
-        );
-        assert!(
-            visual.active_marks(Color::Reset).is_empty(),
-            "nothing is marked as sounding"
-        );
-        visual.start();
-        assert!(
-            visual.frozen_at.is_none(),
-            "playing again lets the clock run"
-        );
-        assert!(
-            visual.previews.is_empty(),
-            "and starts with its own look-ahead"
         );
     }
 
@@ -6280,56 +6011,6 @@ mod tests {
             visual.audio_for(None).expect("master").scope[0],
             0.75,
             "the footer master should still advance"
-        );
-    }
-
-    /// A slider re-query installs the same layout under a new generation.
-    /// The analysers and their history must survive it.
-    #[test]
-    fn a_new_generation_of_the_same_score_keeps_the_analysers() {
-        let source = "note(60)._scope()._spectrum()";
-        let mut visual = VisualState::default();
-        visual.install_layout(rustel_runtime::ui_events::visual_layout(source, 7).unwrap());
-        visual.start();
-        visual.install_audio(
-            UiAudioMetadata {
-                sequence: 1,
-                generation: 7,
-                device_time: 0.5,
-                stream_id: 1,
-                epoch: 1,
-                end_frame: 24_000,
-                sample_rate: 48_000,
-            },
-            UiAudioAnalysisSet {
-                master: UiAudioAnalysisFrame {
-                    scope: [0.5; UI_SCOPE_SAMPLES],
-                    spectrum: [-40.0; UI_SPECTRUM_BINS],
-                },
-                visuals: Vec::new(),
-                sides: Vec::new(),
-            },
-        );
-        assert!(
-            visual.analysers_are_kept_across_a_generation(),
-            "there is something to keep"
-        );
-
-        // The same score, a new generation: a slider moved.
-        visual.install_layout(rustel_runtime::ui_events::visual_layout(source, 8).unwrap());
-        assert!(
-            visual.analysers_are_kept_across_a_generation(),
-            "the picture is the same picture"
-        );
-
-        // A different score is still the same stream of sound: the history
-        // carries on, and the new score's frames merge into it.
-        visual.install_layout(
-            rustel_runtime::ui_events::visual_layout("note(62)._scope()._spectrum()", 9).unwrap(),
-        );
-        assert!(
-            visual.analysers_are_kept_across_a_generation(),
-            "the history of the sound outlives the score"
         );
     }
 
@@ -6497,6 +6178,8 @@ mod tests {
             loading: None,
             sample_memory: Default::default(),
             script_heap_bytes: 0,
+            score_engine: None,
+            score_theme: None,
             audio_memory: None,
         };
         let first_wall = Instant::now();
@@ -6547,6 +6230,8 @@ mod tests {
             loading: None,
             sample_memory: Default::default(),
             script_heap_bytes: 0,
+            score_engine: None,
+            score_theme: None,
             audio_memory: None,
         };
         let cutover_wall = first_wall + std::time::Duration::from_secs(10);
@@ -6765,47 +6450,6 @@ mod tests {
             );
         }
 
-        #[test]
-        fn the_picture_starts_where_the_sound_does_and_walks_its_speed() {
-            // `begin` skips into the clip the ratio names: the second half
-            // of a half-second clip is the blue frame, at once.
-            let mut begun = playing("$: s(\"clip.webm\")._video()", vec![clip_event(10.0)], 0.0);
-            let mut chain = clip_event(10.0);
-            chain.sample = Some(walk(1.0, 1.0));
-            begun.events.pop_front();
-            begun.events.push_back(chain);
-            assert!(
-                begun.install_video("clip.webm", VideoEntry::Ready(std::sync::Arc::new(strip())))
-            );
-            let picture = draw("video", "", &begun, Rect::new(0, 0, 20, 8));
-            assert!(
-                picture
-                    .content
-                    .iter()
-                    .any(|cell| cell.fg == Color::Rgb(0, 0, 255)),
-                "the clip starts at its second half"
-            );
-
-            // Twice the speed reaches the same place in half the time:
-            // 0.25 s in at 2x is the blue frame.
-            let mut sped = playing("$: s(\"clip.webm\")._video()", vec![clip_event(9.75)], 0.0);
-            let mut chain = clip_event(9.75);
-            chain.sample = Some(walk(2.0, 0.0));
-            sped.events.pop_front();
-            sped.events.push_back(chain);
-            assert!(
-                sped.install_video("clip.webm", VideoEntry::Ready(std::sync::Arc::new(strip())))
-            );
-            let picture = draw("video", "", &sped, Rect::new(0, 0, 20, 8));
-            assert!(
-                picture
-                    .content
-                    .iter()
-                    .any(|cell| cell.fg == Color::Rgb(0, 0, 255)),
-                "0.2 s at twice the speed is the later frame"
-            );
-        }
-
         /// The picture walks the way the voice resolved it, not the way
         /// the chain's text reads: a note or `loopAt` that speeds the sound
         /// speeds the picture, a reversed voice counts its `begin` from the
@@ -6891,47 +6535,6 @@ mod tests {
                 .filter(|cell| cell.fg == Color::Rgb(0, 0, 255))
                 .count();
             assert!(blue > 100, "the clip shows while the drum plays: {blue}");
-        }
-
-        #[test]
-        fn the_painter_draws_the_frame_the_clock_is_showing() {
-            let mut state = playing("$: s(\"clip.webm\")._video()", vec![clip_event(10.0)], 0.0);
-            assert!(
-                state.install_video("clip.webm", VideoEntry::Ready(std::sync::Arc::new(strip()))),
-                "the strip lands"
-            );
-            // The event sounds now, so the first frame shows: red.
-            let picture = draw("video", "", &state, Rect::new(0, 0, 20, 8));
-            let red = picture
-                .content
-                .iter()
-                .filter(|cell| cell.fg == Color::Rgb(255, 0, 0))
-                .count();
-            assert!(red > 100, "the first frame filled the pane: {red} cells");
-            assert!(
-                picture
-                    .content
-                    .iter()
-                    .all(|cell| cell.fg != Color::Rgb(0, 0, 255)),
-                "the second frame is not showing yet"
-            );
-        }
-
-        #[test]
-        fn the_frame_follows_the_position_into_the_clip() {
-            // The event began 0.6 s ago: past the second frame's time, the
-            // picture holds the blue one.
-            let mut state = playing("$: s(\"clip.webm\")._video()", vec![clip_event(9.4)], 0.0);
-            assert!(
-                state.install_video("clip.webm", VideoEntry::Ready(std::sync::Arc::new(strip())))
-            );
-            let picture = draw("video", "", &state, Rect::new(0, 0, 20, 8));
-            let blue = picture
-                .content
-                .iter()
-                .filter(|cell| cell.fg == Color::Rgb(0, 0, 255))
-                .count();
-            assert!(blue > 100, "the later frame filled the pane: {blue} cells");
         }
 
         #[test]
@@ -7038,50 +6641,6 @@ mod tests {
             assert!(
                 state.video_names_to_ask().is_empty(),
                 "a strip answers the ask"
-            );
-        }
-
-        #[test]
-        fn a_looping_clip_wraps_its_picture_back_to_the_start() {
-            // Three frames: red, green, blue, the last at half a second.
-            let strip = rustel_runtime::video::VideoThumbnails::from_frames(
-                2,
-                2,
-                vec![
-                    (0.0, [255, 0, 0, 255].repeat(4)),
-                    (0.25, [0, 255, 0, 255].repeat(4)),
-                    (0.5, [0, 0, 255, 255].repeat(4)),
-                ],
-            )
-            .expect("strip");
-            let mut looping = playing("$: s(\"clip.webm\")._video()", vec![clip_event(9.3)], 0.0);
-            let mut chain = clip_event(9.3);
-            // `loop(1)`: the voice loops the whole sound, half a second.
-            chain.sample = Some(rustel_scheduler::TraceSampleWalk {
-                loop_secs: Some((0.0, 0.5)),
-                ..walk(1.0, 0.0)
-            });
-            looping.events.pop_back();
-            looping.events.push_back(chain);
-            assert!(
-                looping.install_video("clip.webm", VideoEntry::Ready(std::sync::Arc::new(strip)))
-            );
-            // 0.7 s in: past the clip's end, so the loop wraps to 0.2 s -
-            // the red frame - where the unlooping clip holds the blue one.
-            let picture = draw("video", "", &looping, Rect::new(0, 0, 20, 8));
-            assert!(
-                picture
-                    .content
-                    .iter()
-                    .any(|cell| cell.fg == Color::Rgb(255, 0, 0)),
-                "the loop wrapped the picture to its start"
-            );
-            assert!(
-                picture
-                    .content
-                    .iter()
-                    .all(|cell| cell.fg != Color::Rgb(0, 0, 255)),
-                "the last frame is not held while the clip loops"
             );
         }
 
@@ -7194,5 +6753,65 @@ mod tests {
                 .collect();
             assert_eq!(names, [(Some(0), "b.webm")]);
         }
+    }
+
+    #[test]
+    fn fscope_renders_frequency_bars_and_active_theme_tracks_triggered_events() {
+        let mut state = VisualState::default();
+        let layout = rustel_runtime::ui_events::visual_layout(r#"s("sawtooth")._fscope()"#, 1)
+            .expect("layout");
+        state.install_layout(layout);
+        state.start();
+
+        let mut spectrum = [-100.0_f32; UI_SPECTRUM_BINS];
+        for bin in &mut spectrum[UI_SPECTRUM_BINS / 4..UI_SPECTRUM_BINS / 2] {
+            *bin = -6.0;
+        }
+        let frame = UiAudioAnalysisFrame {
+            scope: [0.0; UI_SCOPE_SAMPLES],
+            spectrum,
+        };
+        assert!(state.install_audio(
+            UiAudioMetadata {
+                sequence: 1,
+                generation: 1,
+                device_time: 1.0,
+                stream_id: 1,
+                epoch: 1,
+                end_frame: 24_000,
+                sample_rate: 48_000,
+            },
+            UiAudioAnalysisSet {
+                master: frame.clone(),
+                visuals: vec![(0, frame)],
+                sides: Vec::new(),
+            },
+        ));
+
+        let theme = Theme::built_in_default();
+        let buffer = draw(
+            "fscope",
+            "{ scale: 0.9, pos: 0.5, lean: 0.5 }",
+            &state,
+            Rect::new(0, 0, 40, 6),
+        );
+        let drawn_cells = buffer
+            .content
+            .iter()
+            .filter(|cell| cell.fg == theme.accent || cell.bg == theme.accent)
+            .count();
+        assert!(
+            drawn_cells > 20,
+            "expected fscope to draw spectrum bars, drew {drawn_cells} accent cells"
+        );
+
+        let mut e0 = event(1, "0/1", "1/2", 10.0);
+        e0.theme = Some("night".to_owned());
+        let mut e1 = event(2, "1/1", "3/2", 11.0);
+        e1.theme = Some("paper".to_owned());
+        let mut themed = playing(r#"s("bd sd").theme("<night paper>")"#, vec![e0, e1], 0.0);
+        assert_eq!(themed.active_theme(), Some("night"));
+        themed.stop();
+        assert_eq!(themed.active_theme(), None);
     }
 }

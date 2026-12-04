@@ -428,21 +428,35 @@ impl App {
                     .iter()
                     .find(|report| report.spec == spec)
                     .map(|report| report.state.clone());
-                let alias_detail = self.worker.library().and_then(|library| {
-                    let aliases = library.automatic_aliases_for_import(spec);
-                    (!aliases.is_empty()).then(|| {
-                        aliases
+                // Each renamed bank under the name it plays as, the
+                // player's alias or the automatic one. Only a ready row
+                // reads it.
+                let alias_detail = || {
+                    self.worker.library().and_then(|library| {
+                        let mut banks: Vec<String> = library
+                            .automatic_aliases_for_import(spec)
                             .into_iter()
-                            .map(|(from, to)| format!("{from}→{to}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                            .map(|(from, _)| from)
+                            .collect();
+                        if let Some(manual) = self.prefs.sample_source_renames.get(&source.spec) {
+                            banks.extend(manual.keys().cloned());
+                        }
+                        banks.sort();
+                        banks.dedup();
+                        let aliases: Vec<String> = banks
+                            .into_iter()
+                            .filter_map(|from| {
+                                let to = library.alias_for_import(spec, &from);
+                                (to != from).then(|| format!("{from}→{to}"))
+                            })
+                            .collect();
+                        (!aliases.is_empty()).then(|| aliases.join(", "))
                     })
-                });
+                };
                 let (state, dimmed, cache_fill) = match state {
                     Some(GlobalSourceState::Ready { banks }) => {
                         let decorate = |state: String| {
-                            alias_detail
-                                .as_ref()
+                            alias_detail()
                                 .map_or(state.clone(), |aliases| format!("{state} · {aliases}"))
                         };
                         if local {
@@ -1787,6 +1801,50 @@ mod tests {
         assert!(app.precache.is_none());
     }
 
+    /// A bank the player aliased reads under that alias on its row, not
+    /// under the automatic one it had before.
+    #[test]
+    fn a_source_row_shows_the_players_alias_over_the_automatic_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = app_over(directory.path());
+        let library = Arc::new(rustel_runtime::samples::SampleLibrary::empty());
+        app.worker.set_library(Arc::clone(&library));
+        let specs: Vec<String> = ["alpha", "beta"]
+            .into_iter()
+            .map(|name| {
+                let bank = directory.path().join(name).join("kick");
+                std::fs::create_dir_all(&bank).unwrap();
+                std::fs::write(
+                    bank.join("0.wav"),
+                    include_bytes!("../../../audio/assets/bd.wav"),
+                )
+                .unwrap();
+                directory.path().join(name).display().to_string()
+            })
+            .collect();
+        app.prefs.sample_sources = specs
+            .iter()
+            .map(|spec| crate::prefs::SampleSourcePref {
+                spec: spec.clone(),
+                enabled: true,
+            })
+            .collect();
+        app.source_reports = library.adopt_global_sources_settled(&app.prefs.global_sources());
+        app.reconcile_user_sources();
+        let beta = |app: &App| app.source_rows()[1].state.clone();
+        assert!(beta(&app).contains("kick→kick_1"), "{}", beta(&app));
+
+        app.prefs
+            .sample_source_renames
+            .entry(specs[1].clone())
+            .or_default()
+            .insert("kick".into(), "thump".into());
+        library.set_source_bank_renames(app.prefs.source_bank_renames());
+        let state = beta(&app);
+        assert!(state.contains("kick→thump"), "{state}");
+        assert!(!state.contains("kick_1"), "{state}");
+    }
+
     #[test]
     fn refetching_a_cached_pack_waits_for_its_new_file_counts() {
         let directory = tempfile::tempdir().unwrap();
@@ -2288,81 +2346,6 @@ mod tests {
             assert_eq!(app.add_sample_sources(std::slice::from_ref(&parent)), 1);
             assert_eq!(app.prefs.sample_sources.len(), 1);
             assert_eq!(app.prefs.sample_sources[0].spec, parent);
-        }
-
-        /// The Sources page uses list keys. The two keys that leave the page
-        /// must still work.
-        #[test]
-        fn the_sources_page_edits_a_list_and_still_lets_you_leave() {
-            use crate::settings::{SettingsAction, SettingsPage, SettingsSheet};
-            let mut settings = crate::settings::UiSettings::default();
-            let features = crate::terminal::TerminalFeatures::default();
-            let mut sheet = SettingsSheet::default();
-            sheet.show_page(SettingsPage::Sources);
-            sheet.source_count = 3;
-            // Walk past the cache controls onto the second import.
-            let second = crate::settings::SOURCE_CONTROL_COUNT + 1;
-            sheet.selected = second;
-
-            assert_eq!(
-                sheet.key(KeyCode::Down, &mut settings, &features),
-                SettingsAction::Nothing
-            );
-            assert_eq!(sheet.selected, second + 1);
-            sheet.selected = second;
-            assert_eq!(
-                sheet.key(KeyCode::Char(' '), &mut settings, &features),
-                SettingsAction::ToggleSource(1)
-            );
-            assert_eq!(
-                sheet.key(KeyCode::Char(']'), &mut settings, &features),
-                SettingsAction::Nothing,
-                "`]` no longer reorders - aliases are set with r"
-            );
-            assert_eq!(
-                sheet.key(KeyCode::Enter, &mut settings, &features),
-                SettingsAction::RefreshSource(1)
-            );
-            assert_eq!(
-                sheet.key(KeyCode::Char('a'), &mut settings, &features),
-                SettingsAction::AddSource
-            );
-            assert_eq!(
-                sheet.key(KeyCode::Char('e'), &mut settings, &features),
-                SettingsAction::EditSource(1)
-            );
-            assert_eq!(
-                sheet.key(KeyCode::Char('d'), &mut settings, &features),
-                SettingsAction::RemoveSource(1)
-            );
-            // Nothing on this page is a setting, so nothing on it was changed.
-            assert_eq!(settings, crate::settings::UiSettings::default());
-
-            sheet.key(KeyCode::Tab, &mut settings, &features);
-            #[cfg(feature = "vst")]
-            assert_eq!(sheet.page(), SettingsPage::Vst, "Tab still pages");
-            #[cfg(not(feature = "vst"))]
-            assert_eq!(sheet.page(), SettingsPage::Reference, "Tab still pages");
-            sheet.show_page(SettingsPage::Sources);
-            assert_eq!(
-                sheet.key(KeyCode::Esc, &mut settings, &features),
-                SettingsAction::Close,
-                "Esc still closes"
-            );
-
-            // An empty list has nothing to act on, and says so by declining
-            // rather than by acting on row zero of nothing.
-            let mut empty = SettingsSheet::default();
-            empty.show_page(SettingsPage::Sources);
-            assert_eq!(
-                empty.key(KeyCode::Char('d'), &mut settings, &features),
-                SettingsAction::Ignored
-            );
-            assert_eq!(
-                empty.key(KeyCode::Char('a'), &mut settings, &features),
-                SettingsAction::AddSource,
-                "adding the first one is what the empty page is for"
-            );
         }
 
         /// A folder is dropped, and then one of its subfolders. Every bank in

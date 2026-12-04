@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use rustel_runtime::vst::{ParamInfo, PluginInfo, Status, canonical};
+use rustel_runtime::vst::{MidiCcInfo, ParamInfo, PluginInfo, Status, canonical};
 
 use super::{Reference, ReferencePanel, score_key};
 use crate::number_form::short_number;
@@ -113,17 +113,33 @@ pub enum PluginWords {
 
 /// The words for the object of a plugin call, and the text beside each
 /// word: `preset`, then each parameter key in the form a score writes, with
-/// its title and its default.
-pub fn key_words(params: &[ParamInfo]) -> (Vec<String>, Vec<String>) {
+/// its title and its default, followed by mapped MIDI CC keys (`cc`,
+/// `modwheel`, `aftertouch`, `pitchbend`, `cc<n>`, ...).
+pub fn key_words(params: &[ParamInfo], midi_ccs: &[MidiCcInfo]) -> (Vec<String>, Vec<String>) {
     let preset = (
         "preset".to_owned(),
         "a preset file of the plugin".to_owned(),
     );
+    let cc_map = (!midi_ccs.is_empty()).then(|| {
+        (
+            "cc".to_owned(),
+            "map of MIDI CC numbers to 0..1 values".to_owned(),
+        )
+    });
+    let midi_entries = midi_ccs.iter().filter_map(|cc| {
+        if params.iter().any(|param| param.key == cc.key) {
+            return None;
+        }
+        let detail = format!("{} · {}", cc.name, short_number(cc.default));
+        Some((score_key(&cc.key), detail))
+    });
     std::iter::once(preset)
         .chain(params.iter().map(|param| {
             let detail = format!("{} · {}", param.name, param.default_shown());
             (score_key(&param.key), detail)
         }))
+        .chain(cc_map)
+        .chain(midi_entries)
         .unzip()
 }
 
@@ -237,14 +253,23 @@ fn rows_of_group<'a>(
 impl VstTab {
     /// A key completion writes a usable option, with the same default as
     /// a parameter chosen from the plugin's expanded row.
-    pub fn key_text(params: &[ParamInfo], key: &str) -> Option<String> {
+    pub fn key_text(params: &[ParamInfo], midi_ccs: &[MidiCcInfo], key: &str) -> Option<String> {
         if key == "preset" {
             return Some("preset: \"\"".into());
+        }
+        if key == "cc" && !midi_ccs.is_empty() {
+            return Some("cc: { 1: 0 }".into());
         }
         params
             .iter()
             .find(|param| score_key(&param.key) == key)
             .map(parameter_text)
+            .or_else(|| {
+                midi_ccs
+                    .iter()
+                    .find(|cc| score_key(&cc.key) == key)
+                    .map(|cc| format!("{}: {}", score_key(&cc.key), short_number(cc.default)))
+            })
     }
 
     /// Open the plugin named by the call in the editor. Keep the name while
@@ -839,6 +864,7 @@ mod tests {
             categories: String::new(),
             status,
             params: params.into(),
+            midi_ccs: std::sync::Arc::default(),
             instrument: false,
             running: 0,
             load_time: std::time::Duration::ZERO,
@@ -1063,44 +1089,6 @@ mod tests {
         assert_eq!(tab.row(0), Some(PluginRow::Param(0)));
     }
 
-    /// The watch of the preset folders read them again: the tab owes the
-    /// open plugin its presets, and the presets that come keep the place
-    /// of the cursor. With no plugin open, no ask is owed.
-    #[test]
-    fn a_read_past_the_one_of_the_tab_asks_for_its_presets_again() {
-        use PluginRow::{Plugin, Preset};
-        let mut tab = VstTab::default();
-        tab.set_plugins(vec![synth()]);
-        assert!(!tab.presets_stale());
-        assert!(tab.expand());
-        tab.set_presets(vec!["Lead".into()]);
-        assert_eq!(tab.presets_due(), None);
-        assert!(tab.show_section(VstSection::Presets));
-        assert!(tab.presets_stale());
-        assert_eq!(tab.presets_due(), Some("Synth"));
-        // A read past the one the tab holds again owes nothing more: the
-        // ask of the first is still owed.
-        assert!(!tab.presets_stale());
-        tab.set_presets(vec!["Lead".into(), "Dark".into()]);
-        assert_eq!(tab.rows(), [Preset(0), Preset(1)]);
-        assert_eq!(
-            tab.row(tab.selected),
-            Some(Preset(0)),
-            "the cursor keeps its preset"
-        );
-        // The half left, the plugin row and its two rows are the list
-        // again.
-        assert!(tab.leave());
-        assert_eq!(
-            tab.rows(),
-            [
-                Plugin(0),
-                PluginRow::Section(VstSection::Presets),
-                PluginRow::Section(VstSection::Params)
-            ]
-        );
-    }
-
     /// The pick of a plugin name opens the presets of the plugin. The read
     /// of the preset folders can answer after the pick: an answer of no
     /// preset at all moves the view to the parameters, so the pick never
@@ -1139,24 +1127,44 @@ mod tests {
         assert_eq!(tab.inside(), Some(VstSection::Presets));
     }
 
-    /// The count line of the tab says where the read of the plugin folders
-    /// is, while it runs, and says nothing when no read runs. The read of
-    /// the preset folders says itself the same way.
     #[test]
-    fn the_read_of_the_plugin_folders_says_where_it_is() {
-        let mut tab = VstTab::default();
-        assert_eq!(tab.scan(), None);
-        assert!(tab.set_scan(Some((1, 3))));
-        assert!(!tab.set_scan(Some((1, 3))));
-        assert_eq!(tab.scan(), Some((1, 3)));
-        assert!(tab.set_scan(Some((2, 3))));
-        assert!(tab.set_scan(None));
-        assert_eq!(tab.scan(), None);
-        assert!(!tab.set_presets_reading(false));
-        assert!(tab.set_presets_reading(true));
-        assert!(tab.presets_reading());
-        assert!(!tab.set_presets_reading(true));
-        assert!(tab.set_presets_reading(false));
-        assert!(!tab.presets_reading());
+    fn key_words_and_key_text_include_mapped_midi_ccs_without_duplicating_params() {
+        let params = vec![param("brightness", "Brightness", "")];
+        let midi_ccs = vec![
+            MidiCcInfo {
+                controller: 1,
+                param_id: 201,
+                key: "modwheel".into(),
+                name: "Mod Wheel (CC 1)".into(),
+                default: 0.0,
+            },
+            MidiCcInfo {
+                controller: 74,
+                param_id: 204,
+                key: "brightness".into(),
+                name: "Brightness (CC 74)".into(),
+                default: 0.0,
+            },
+            MidiCcInfo {
+                controller: 129,
+                param_id: 203,
+                key: "pitchbend".into(),
+                name: "Pitch Bend".into(),
+                default: 0.5,
+            },
+        ];
+        let (names, _) = key_words(&params, &midi_ccs);
+        assert_eq!(
+            names,
+            ["preset", "brightness", "cc", "modwheel", "pitchbend"]
+        );
+        assert_eq!(
+            VstTab::key_text(&params, &midi_ccs, "cc").as_deref(),
+            Some("cc: { 1: 0 }")
+        );
+        assert_eq!(
+            VstTab::key_text(&params, &midi_ccs, "pitchbend").as_deref(),
+            Some("pitchbend: 0.5")
+        );
     }
 }

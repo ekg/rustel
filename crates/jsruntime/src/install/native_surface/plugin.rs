@@ -29,7 +29,7 @@ fn set_plugin_field(hap: &Value, call: &str, field: &Field, setting: &Value) -> 
     }
     let chain = call == "vst";
     let mut effects = match controls.get(call) {
-        Some(Value::List(effects)) if chain => effects.clone(),
+        Some(Value::List(effects)) if chain => effects.to_vec(),
         _ => Vec::new(),
     };
     let held = if chain {
@@ -48,7 +48,10 @@ fn set_plugin_field(hap: &Value, call: &str, field: &Field, setting: &Value) -> 
     match field {
         Field::Name(binding) => {
             plugin.insert("name".into(), setting);
-            plugin.insert("__rustel_binding".into(), Value::Str(binding.clone()));
+            plugin.insert(
+                "__rustel_binding".into(),
+                Value::Str(binding.as_str().into()),
+            );
         }
         Field::Key(key, _) if key == "preset" => {
             plugin.insert("preset".into(), setting);
@@ -65,7 +68,7 @@ fn set_plugin_field(hap: &Value, call: &str, field: &Field, setting: &Value) -> 
                     Some(Value::Object(sliders)) => sliders.clone(),
                     _ => rustel_core::OrderedMap::new(),
                 };
-                sliders.insert(key.clone(), Value::Str(slider.clone()));
+                sliders.insert(key.clone(), Value::Str(slider.as_str().into()));
                 plugin.insert("__rustel_sliders".into(), Value::Object(sliders));
             }
         }
@@ -73,7 +76,7 @@ fn set_plugin_field(hap: &Value, call: &str, field: &Field, setting: &Value) -> 
     let plugin = Value::Object(plugin);
     let value = if chain {
         effects.push(plugin);
-        Value::List(effects)
+        Value::list(effects)
     } else {
         plugin
     };
@@ -147,13 +150,12 @@ fn install_plugin<'js>(
                 &format!("{call} must be built in the score or one of its callbacks"),
             )
         })?;
-    let name = Value::Str(name);
+    let name = Value::Str(name.into());
     let field = Field::Name(binding);
     let mut output =
         receiver.fmap_keeping_live(move |hap| Some(set_plugin_field(hap, call, &field, &name)));
     if let Some(config) = args.0.get(1).and_then(rquickjs::Value::as_object) {
-        for entry in config.props::<String, rquickjs::Value>() {
-            let (key, value) = entry?;
+        let mut apply_field = |key: String, value: rquickjs::Value<'js>| -> rquickjs::Result<()> {
             let slider = slider_of(&value);
             let (value, sidecar) = reify_bridged(&ctx, &value)?;
             sidecars.push(sidecar);
@@ -164,6 +166,34 @@ fn install_plugin<'js>(
                 move |hap, setting| set_plugin_field(hap, call, &field, setting),
                 rustel_core::LookupFlow::Left,
             );
+            Ok(())
+        };
+        for entry in config.props::<String, rquickjs::Value>() {
+            let (key, value) = entry?;
+            // `{ cc: { 1: 0.5, 64: "0 1" } }` expands into `cc1`, `cc64`, ...
+            // when `cc` holds a plain JS map rather than a scalar or pattern,
+            // so patterns and live `slider()` bindings work on every CC.
+            if key == "cc"
+                && !value.is_function()
+                && !value.is_array()
+                && unwrap_pattern(&value).is_none()
+                && let Some(cc_map) = value.as_object()
+            {
+                for cc_entry in cc_map.props::<String, rquickjs::Value>() {
+                    let (cc_key, cc_value) = cc_entry?;
+                    let normalized = if !cc_key.is_empty()
+                        && cc_key.bytes().all(|b| b.is_ascii_digit())
+                        && cc_key.parse::<u16>().is_ok_and(|n| n <= 127)
+                    {
+                        format!("cc{cc_key}")
+                    } else {
+                        cc_key
+                    };
+                    apply_field(normalized, cc_value)?;
+                }
+                continue;
+            }
+            apply_field(key, value)?;
         }
     }
     derive_wrapper(ctx, output, &sidecars)
@@ -211,7 +241,7 @@ mod tests {
                     panic!("object hap");
                 };
                 let lane = match controls.get("__rustel_lane") {
-                    Some(Value::Str(lane)) => lane.clone(),
+                    Some(Value::Str(lane)) => lane.to_string(),
                     None => String::new(),
                     _ => panic!("lane tag"),
                 };
@@ -221,7 +251,7 @@ mod tests {
                         let Some(Value::Str(binding)) = plugin.get("__rustel_binding") else {
                             panic!("binding");
                         };
-                        binding.clone()
+                        binding.to_string()
                     })
                     .collect();
                 (lane, ids)
@@ -252,7 +282,7 @@ mod tests {
     fn plugins(controls: &rustel_core::OrderedMap) -> Vec<&rustel_core::OrderedMap> {
         let mut plugins: Vec<_> = controls.get("vsti").into_iter().collect();
         if let Some(Value::List(effects)) = controls.get("vst") {
-            plugins.extend(effects);
+            plugins.extend(effects.iter());
         }
         plugins
             .into_iter()
@@ -441,6 +471,21 @@ mod tests {
             .replace("$: s(", "_$: s(");
         assert_eq!(shadow(&muted), [synth, drums]);
         assert_eq!(runtime.take_logs(), ["all"]);
+        // `each` runs per lane before stacking in the shadow too, with no
+        // second console line, followed by `all`.
+        let each_and_all = r#"
+          each(x => (console.log('each'), x.fast(2)));
+          all(x => (console.log('all'), x.vst("tail")));
+          $: note("c3").vsti("synth");
+          _$: note("e3").vsti("synth");
+        "#;
+        let expected_shadow = [note("#1", &["p1", "p2"]), note("#1", &["p1", "p2"])];
+        assert_eq!(shadow(each_and_all), expected_shadow);
+        assert_eq!(
+            query_bindings(&runtime, 0),
+            [note("#0", &["p0", "p2"]), note("#0", &["p0", "p2"])]
+        );
+        assert_eq!(runtime.take_logs(), ["each", "all"]);
         // A throw of the second run drops the shadow, and the score plays.
         let again = r#"
           let runs = 0;
@@ -449,6 +494,14 @@ mod tests {
           _$: note("e3").vsti("synth");
         "#;
         assert!(shadow(again).is_empty());
+        assert_eq!(query_bindings(&runtime, 0), [note("#0", &["p0"])]);
+        let each_again = r#"
+          let runs = 0;
+          each(x => { if (runs++) throw new Error('again'); return x; });
+          $: note("c3").vsti("synth");
+          _$: note("e3").vsti("synth");
+        "#;
+        assert!(shadow(each_again).is_empty());
         assert_eq!(query_bindings(&runtime, 0), [note("#0", &["p0"])]);
         // A second run with no time left before the deadline gives no
         // shadow, and the score plays.
@@ -606,5 +659,57 @@ mod tests {
         assert_eq!(first[0].1.len(), 1);
         assert_eq!(bindings(&runtime, "prebuiltFx.orbit(2)"), first);
         assert_eq!(query_bindings(&runtime, 1), first);
+    }
+
+    #[test]
+    fn cc_map_keeps_sliders_and_plugin_modulators_keep_raw_subcontrol() {
+        let runtime = runtime();
+        let query_one = |source: &str| {
+            runtime
+                .evaluate_score(source, &TranspileOptions::default())
+                .expect("evaluate");
+            let Value::Object(controls) = runtime
+                .query(Slot::Active, 0, Fraction::ZERO, Fraction::ONE)
+                .expect("query")
+                .into_iter()
+                .next()
+                .expect("hap")
+                .value
+            else {
+                panic!("object hap");
+            };
+            controls
+        };
+
+        // Slider inside `{ cc: { ... } }` registers as live; scalar `cc` stays a param.
+        let controls = query_one(r#"note("c3").vsti("synth", { cc: { 1: slider(0.25, 0, 1) } })"#);
+        let Value::Object(vsti) = controls.get("vsti").expect("vsti") else {
+            panic!("vsti");
+        };
+        let Value::Object(sliders) = vsti.get("__rustel_sliders").expect("sliders") else {
+            panic!("sliders");
+        };
+        assert!(sliders.get("cc1").is_some());
+
+        let scalar = query_one(r#"note("c3").vsti("synth", { cc: 0.7 })"#);
+        let Value::Object(vsti) = scalar.get("vsti").expect("vsti") else {
+            panic!("vsti");
+        };
+        let Value::Object(params) = vsti.get("params").expect("params") else {
+            panic!("params");
+        };
+        assert_eq!(params.get("cc"), Some(&Value::F64(0.7)));
+
+        // Plugin `subControl` is not rewritten through Strudel aliases (`LPF` != `cutoff`).
+        let modulated =
+            query_one(r#"note("c3").vsti("synth", { LPF: 0.4 }).lfo({ sc: "LPF", da: 0.2 })"#);
+        let Value::Object(lfos) = modulated.get("lfo").expect("lfo") else {
+            panic!("lfo");
+        };
+        let Value::Object(entry) = lfos.get("0").expect("lfo 0") else {
+            panic!("lfo 0");
+        };
+        assert_eq!(entry.get("control"), Some(&Value::Str("vsti".into())));
+        assert_eq!(entry.get("subControl"), Some(&Value::Str("LPF".into())));
     }
 }

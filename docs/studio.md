@@ -74,7 +74,7 @@ Use these alternatives if the terminal or operating system takes a shortcut.
 | Close scene | ^W |
 | Record a take | ^⇧R or Shift+F11 |
 | Record an input sample | ^H |
-| Log | F9; Shift+F9 docks it |
+| Log | F9; Shift+F9 docks it, Ctrl+F9 where the terminal keeps it |
 | Mixer | F4 |
 | Export | ^⇧X |
 | Set panel | ^B |
@@ -98,8 +98,9 @@ themselves; Settings > Keybinds shows the fallback.
 With Vim editor keys on, Ctrl+Shift+Y and Edit > Find open the Vim search
 prompt. Enter searches once and closes it. `n` and `N` walk the matches.
 
-Vim changes Ctrl+R and Ctrl+[ in the score editor. See [Settings](#settings)
-for Vim controls.
+Vim changes Ctrl+R in the score editor and uses Ctrl+[ to leave Insert,
+Visual, or a pending command. In Normal mode, Ctrl+[ still switches to the
+previous scene. See [Settings](#settings) for Vim controls.
 
 In a split view, use **Ctrl+Shift+[ / Ctrl+Shift+]** to change scenes. F6 and F7
 also work. Each pane has its own caret and scroll position. A scene shows in one
@@ -113,6 +114,7 @@ player.
 F1 opens keyboard help when the menu bar is hidden. Menus show available
 actions and shortcuts. Press Esc to return to the editor. To cancel the first
 Quit key, press another key. File ▸ Quit exits directly. Normal quit saves edits.
+A crash saves them too, before the crash report.
 
 ### Selecting text
 
@@ -160,6 +162,11 @@ no default shortcut. You can assign one in Settings > Keybinds. Ctrl+W closes
 the tab and saves its edits. It does not delete the file. If Studio cannot save the edits,
 the tab stays open. Closing a scene also forgets its pad assignment and rewind
 setting.
+
+Update saves the scene and plays it. Scene > Save saves the scene and keeps
+what plays. It renames the file to the score's `@title` first, as an update
+does. Save has no default shortcut. You can assign one in Settings >
+Keybinds. In Vim mode, `:w` saves, and `:wq` or `:x` saves and closes the tab.
 
 To launch a scene from a MIDI pad, select it, press Ctrl+L, and press the pad.
 Ctrl+Shift+L forgets the assignment. Connect the controller before you press
@@ -215,8 +222,13 @@ the box. Esc leaves typing, and `j k h l` walk the list again. Press `i` or
 `a` to type.
 
 Delete asks for confirmation before it removes a file. Confirming also discards
-its unsaved edits. Studio does not delete the last score or the active session
-tape. Keep a separate backup of sets you want to preserve.
+its unsaved edits. Deleting the last open score opens the next score in the
+list, or the one before it at the end; with no other score, a new empty score.
+Studio does not delete the active session tape. Keep a separate backup of sets
+you want to preserve.
+
+The list marks a score with `○` when it holds nothing but whitespace, and its
+details block says empty.
 
 ### Prebakes
 
@@ -234,7 +246,10 @@ to share helpers with scores. A top-level `const` is local to its setup run.
 Sample loading is allowed in a prebake. Transport changes, live MIDI input,
 and `initHydra` must stay in scores. A prebake may still define a helper that
 wraps them, such as `window.bpm = b => setcpm(b/4)`: the call runs in the
-score that calls the helper.
+score that calls the helper. Choose Edit > Copy with prebakes (or bind
+`copy-with-prebakes` in Keybinds or Vim mappings) to copy the active score with
+only the built-in extension and prebake definitions it uses (and their
+dependencies) inlined.
 
 A write that replaces a name the engine owns, such as `window.note = …`, runs
 and is kept. The footer names the write once, so you know what every score
@@ -280,8 +295,9 @@ in a prebake shares all its names with every score in the set.
 The script runs in the score sandbox, with the limits of a prebake. A helper
 that needs a browser page does not work. [KabelSalat graphs](kabelsalat.md)
 run through `K` or `worklet`; graph node names are local to the graph. Studio does not
-check a score with an import for unknown function names: the script defines
-names Studio does not read before the script runs. See
+check a score with an import, or a score in a set where another scene has
+one, for unknown function names: the script defines names Studio does not read
+before the script runs. See
 [Script imports](../SECURITY.md#script-imports) for the security rules.
 
 ### Samples and media
@@ -651,10 +667,17 @@ when comparing latency between systems.
 
 ### Clock sync and external output
 
-Press Ctrl+P and use Tab to go to the MIDI tab of Devices. The `clock in` and
-`clock out` rows are below the ports. Press Left or Right on a row to select
-a port. The `clock in` row offers only the ports with a ticked `in` box. The
-`clock out` row offers only the ports with a ticked `out` box.
+Press Ctrl+P and use Tab to go to the MIDI tab of Devices. The `clock in`,
+`clock out`, and `offset` rows are below the ports. Press Left or Right on a
+clock row to select a port. The `clock in` row offers only the ports with a
+ticked `in` box. The `clock out` row offers only the ports with a ticked `out`
+box.
+
+The `offset` row sets a global MIDI output latency offset (`-500` to `+500` ms;
+negative sends earlier, positive delays) using Left/Right or `-`/`+` (1 ms),
+Shift+Left/Right or `[`/`]` (5 ms), and `0`/Delete to reset. On any output port
+row, `-`/`+` and `[`/`]` set a per-port override and Delete returns to `global`.
+The effective offset applies live to both `.midi()` output and `clock out`.
 
 Incoming clock can control tempo, but does not start the score. While it is
 active, its tempo takes precedence over the score tempo.
@@ -776,8 +799,10 @@ Type to search the plugins by name. In the view of a half, the search finds
 its rows: parameters by name, title or group, presets by name. Enter on a
 plugin writes
 `.vst("name")` for an effect and `.vsti("name")` for an instrument at the
-caret. Enter on a parameter writes the parameter with its default, and Enter
-on a preset writes `preset: "name"`.
+caret. With the caret in the arguments of a call, the new call goes after
+that call's `)`, not inside it. An empty `.vst(` takes the name only. A call
+with no `)` yet must be closed first. Enter on a parameter writes the
+parameter with its default, and Enter on a preset writes `preset: "name"`.
 
 F12 enables Piano mode. Use it to enter notes from the keyboard. Leave Piano
 mode before you use those keys to edit ordinary text.
@@ -835,9 +860,18 @@ that is the value of a plugin key moves the parameter value at once: see
 [plugins](plugins.md#names-and-values). Any other control changes from the
 next note.
 
-Ctrl+J opens the quick action at the caret. On a number, it can create a slider.
-On a slider, it can change or remove the control. These source edits require
-an update before they change playback.
+Ctrl+J opens the quick action at the caret or selection. On a number, it can
+create a slider. On a slider, it can change or remove the control. When two or
+more lanes are selected (including from Vim Visual mode), it folds them into a
+single `stack(...)` lane while keeping comments and muted lanes silent. When
+the caret or selection sits on a `stack(...)` or `.stack(...)` lane, it splits
+the voices back into separate lanes and carries any trailing method chain onto
+each voice. Selecting a subset of voices inside a three-or-more voice
+`stack(...)` also offers pulling just the selected voices out into separate
+lanes. The action is not offered when the score has a syntax error, or when the
+edit would change which lanes play: for example, a soloed lane with one that is
+not, or a named lane when another lane has the same name. These source edits
+require an update before they change playback.
 
 The sliders page in Settings can bind a MIDI knob or controller axis to a
 slider. The keybinds page can bind a button to any studio action, Update and
@@ -862,12 +896,34 @@ Options objects belong to calls that take them, such as
 audio control such as `lpf` takes a number: `lpf(800)` has a rail, and
 `lpf({ cutoff: 800 })` has none, because the engine refuses that note.
 
-A rail writes the score in place as you move it. While the set plays and
-auto evaluate is on, the change sounds at once, the way a score's own
-slider sounds. A stopped set, or auto evaluate off, keeps the typing pause.
-If the score already holds a `slider(value, min, max, step)`, the rail moves
-its value argument and keeps the call. The score is the master. The column
-only edits what is written.
+A rail writes the score in place as you move it. If the score already holds
+a `slider(value, min, max, step)`, the rail moves its value argument and
+keeps the call, and the change sounds at once. The score is the master. The
+column only edits what is written.
+
+A plain number that the engine reads as a pattern also sounds at once while
+the set plays, with no update and with auto evaluate on or off. That is the
+number of an audio control, such as the `4000` of `lpf(4000)`, and each
+number of a function such as `pg(0.8)`, `fast(2)` or `seg(4)`, and the
+distortion of an `FX` waveshaper such as `soft(4.5)`, and each entry of
+a plugin's options, such as the `0.111` of `vsti("Diva", { output: 0.111 })`.
+The first move installs the playing score again, unchanged, with that
+number live. Edits you have not evaluated stay out of the sound. After that
+each move sets the number, as a slider does. Any other number in an options
+object, a number in the other places of a plugin call, or a number of a
+function defined in the score sounds at once while the set plays and auto
+evaluate is on, with the next update. A stopped set, or auto evaluate off,
+keeps the typing pause. While the set plays, a plugin key that a rail
+turns on sounds at once, as an update of its own, when no other edit waits
+for an update.
+
+While the set plays and auto evaluate is off, a rail that the next update
+must carry is muted, on a dashed rail, with "not live" beside its value.
+Its hint says "plays after an update", or "⌫ off · plays on update" for an
+entry with an off stop. That is a number the playing score
+does not hold yet, such as the `8` of a `seg(8)` you typed and did not
+evaluate, or a number no live cell can stand in for. The move still writes
+the score.
 
 A number with no `slider(...)` gets bounds the studio works out:
 
@@ -898,6 +954,17 @@ Shift+→ move one step. A drag lands on a whole number when the cell or the
 pixel under the pointer holds one that the rail's steps reach. It holds the
 rail it started on: the pointer can leave the column, and the rail follows
 it until you let go.
+
+Hold Shift or Alt while you drag any slider for a fine drag: a rail of the
+column, a score slider, the expanded slider or a desk fader. The value
+stops jumping to the pointer and moves a tenth as far as the pointer, from
+where you took hold. Let go of the key and the drag goes on at full speed
+from there, with no jump. Some terminals keep a Shift or Alt drag for their
+own text selection. Press f in the column or in the expanded slider to lock
+fine drags on, and f again to turn the lock off. The column's title says
+"fine" while the lock is on, and the status line says "fine" during a fine
+drag. A press on the off stop still turns the rail off. A fine drag that
+took hold moves past it to the rail's minimum.
 
 The far left of a rail is an off stop. On an object entry it takes the entry
 out of the score and leaves its comments where they are. Backspace or
@@ -944,6 +1011,22 @@ or a click adds a key, and a call with nothing in it, such as
 is. A key that takes text, such as a colour, a key the terminal ignores,
 and the FX stage index `fxi` have no rail.
 
+## Score outline
+
+View ▸ Score outline opens a column beside the score. It shows the score as a
+tree: each statement, each call of a chain and each argument with parts of
+its own. A part in the theme's native colour runs without the script engine.
+A part in the script colour needs it, such as an operator, a loop, or a call
+that only JavaScript has. The column reads the score again when the text
+changes, and only while it is open. While the text does not parse, it keeps
+the last tree. Its title says what ran the score, native or script, once the
+score plays as written, and "not run" before an update. The colours of the
+tree read the text alone. A bar in the accent colour marks the statement that holds the caret. ↑ and ↓ choose a node, Enter or a
+click puts the caret on it, and Esc returns the keyboard to the score.
+
+The memory breakdown says the same for the whole score in one word: native
+or script.
+
 ## Mixer and limiter
 
 Press F4 to open the mixer. Change master volume with Ctrl+Shift+Up / Down.
@@ -960,7 +1043,10 @@ A take records the main pair; it is not a recording of all separate outputs.
 To protect the master output, use Transport ▸ Add limiter to set. In the
 limiter's mixer strip,
 change the ceiling with arrows, use `c` to change mode, and use `b` or Enter to
-bypass it. Backspace removes it. The set remembers this limiter. The default
+bypass it. Backspace removes it. With makeup gain on, the default, the limiter
+lifts its ceiling to full scale: a lower ceiling limits harder and the master
+gets louder, never past 0 dBFS. Turn makeup off in Settings > Limiter to keep
+the master at or below the ceiling. The set remembers this limiter. The default
 limiter setting affects new or unconfigured sets. A score's `.limit(...)` is a
 separate effect.
 
@@ -1134,6 +1220,47 @@ folder is `~/.rustel`, including `%USERPROFILE%\.rustel` on Windows.
 `RUSTEL_CONFIG_DIR` selects another folder. Zen mode lasts for the current
 session only.
 
+### Score formatting
+
+Edit > Format (bindable as `format` in Keybinds or `<Action:format>` in Vim
+mappings, and served over LSP `textDocument/formatting` and
+`textDocument/rangeFormatting`) formats the whole score. With a selection, it
+formats the selected line(s), expanding best-effort to the enclosing statement
+or lane root so untouched lanes stay as written. The caret stays on its code
+and the page does not scroll. With auto evaluate on, the formatted score is
+applied after the typing pause. Format on save also runs on update (Ctrl+S).
+Strudel quote semantics (`"..."`
+mini-notation, `'...'` literal strings, and template literals) and comments
+stay intact. A score with a syntax error anywhere is left unchanged, and so is
+one whose meaning the result would change.
+
+Settings > General > Formatting controls the everyday options (indent, line
+width, method chain wrapping, blank lines between lanes, and format on save).
+All formatting rules can also be edited directly under `"format"` in
+`studio.json`:
+
+```json
+{
+  "format": {
+    "indent_width": 2,
+    "use_tabs": false,
+    "line_width": 80,
+    "chain_style": "auto",
+    "blank_lines_between_lanes": "one",
+    "trailing_commas": "multiline",
+    "semicolons": false,
+    "format_on_save": false
+  }
+}
+```
+
+`chain_style` accepts `auto`, `multiline`, or `compact`.
+`blank_lines_between_lanes` accepts `one` (`1`), `none` (`0`), or `keep`.
+`trailing_commas` accepts `multiline` or `none`. Custom values set in
+`studio.json` are preserved across Settings saves, and stack/unstack quick
+actions follow the same indent, lane spacing, trailing comma, and semicolon
+rules.
+
 Use Automatic rendering unless you need a specific mode. Available modes
 depend on terminal glyphs, colors, image support, and reported dimensions.
 An unsupported choice falls back to Automatic. Image rendering can cost more
@@ -1156,13 +1283,19 @@ to enter Insert mode, `d`, `c`, and `y` with a motion to delete, change, or
 copy text, and `p` or `P` to put it back. A yank or delete fills the
 register and the system clipboard, so `p` pastes the newest copy from any
 surface. `r` then a character replaces the character under the cursor, and
-a count replaces that many. `D` deletes to the end of the line.
+a count replaces that many. `J` joins the next line with one space, `gJ`
+joins it as it is, and a count joins that many lines. `gcc` comments or
+uncomments the line, and `gc` with a motion or text object, such as `gc3j` or
+`gcip`, its lines. `D` deletes to the end
+of the line.
 `C` changes that text. `v` selects characters and `V` selects lines.
 A selection made with the mouse or with Shift+arrows enters Visual. `d`,
-`c`, `y`, `x`, `X`, `D`, `C`, `Y`, `p`, and `P` act on it. Backspace or
+`c`, `y`, `x`, `X`, `D`, `C`, `Y`, `J`, `p`, and `P` act on it. Backspace or
 Delete deletes it, and `r` then a character replaces every selected
-character. Esc returns to Normal. `u` undoes an edit. Ctrl+R in Normal or Visual mode redoes it.
-`:redo` then Enter also redoes an edit. Ctrl+D and Ctrl+U move half a page
+character. Esc returns to Normal. `.` repeats the last change, with an optional
+count. `u` undoes an edit. Ctrl+R in Normal or Visual mode redoes it.
+`:redo` then Enter also redoes an edit. `:w` saves the scene without playing
+it, and `:wq` or `:x` saves it and closes the tab. Ctrl+D and Ctrl+U move half a page
 down and up. A count moves that many lines.
 
 `/` searches forward and `?` backward. Edit > Find opens `/`. Type a regular
@@ -1174,11 +1307,13 @@ in [regex](https://docs.rs/regex/latest/regex/#syntax), so `\$` finds a literal
 dollar sign and `\d+` finds digits. Backreferences and look-around are not
 supported. Zero-width matches are skipped.
 
-Text objects select or edit text between separators. `vi(` selects inside
-parentheses, and `vi"` selects inside double quotes. Use `a` instead of `i`
-to include the separators, such as `va(`. These objects also work with `d`,
-`c`, and `y`, such as `ci"` to replace a string. Supported separators are
-`()`, `[]`, `{}`, `<>`, single quotes, double quotes, and backticks.
+Text objects select or edit text between separators or across paragraphs.
+`vi(` selects inside parentheses, `vi"` selects inside double quotes, and `vip`
+selects an inner paragraph. Use `a` instead of `i` to include separators or
+surrounding blank lines, such as `va(` or `dap`. These objects also work with
+`d`, `c`, and `y`, such as `ci"` to replace a string or `dip` to delete a
+paragraph. Supported separators are `()`, `[]`, `{}`, `<>`, single quotes,
+double quotes, and backticks.
 
 Vim keys take priority while the editor has focus. Unclaimed keys keep their
 Studio action. A pending Vim command or mapping owns the next key. While Vim
@@ -1219,7 +1354,7 @@ The first time you enable Vim, Studio creates `~/.rustel/vimrc` if it does not
 exist. `RUSTEL_CONFIG_DIR` changes that folder. Built-in bindings remain active
 until a map line overrides them. Studio also ships default mappings beneath
 your file. Your file overrides them line for line. The shipped mappings
-include `U` update, `Q` stop, `J` and `K` for `$` labels, `M` for `_`, `jk`
+include `U` update, `Q` stop, `]$` and `[$` for `$` labels, `M` for `_`, `jk`
 to leave Insert, `gcl` and `gc` to comment, and `gf` for the Reference. The
 shipped `<Space>` chords are `V` visualizers, `O` set panel, `H` and `L`
 previous and next scene, `P` local prebake, `I` panels, and `1` and `2`
@@ -1232,7 +1367,7 @@ and keeps it when you switch between Default and Vim. The file can be a
 dedicated Vimscript file or a copy of your Vim or Neovim mappings. The file
 name and extension do not matter; Studio reads map lines from the file.
 
-For example, this file searches the score with `J` and `K`, types an
+For example, this file searches the score with `]$` and `[$`, types an
 underscore with `M`, toggles the inline visualizers with Space V, and leaves
 Insert mode with `jk`:
 
@@ -1240,8 +1375,8 @@ Insert mode with `jk`:
 nnoremap U <Action:update>
 nnoremap Q <Action:stop>
 nnoremap <Space>V <Action:visualizers>
-nnoremap J /\$<CR>
-nnoremap K ?\$<CR>
+nnoremap ]$ /\$<CR>
+nnoremap [$ ?\$<CR>
 nnoremap M i_<C-c>l
 nnoremap X hx
 inoremap jk <Esc>
@@ -1281,9 +1416,9 @@ The stable names for `<Action:...>` are:
   `reference`, `docs`, `piano-mode`, `set-panel`, `mixer`, `visuals-one`,
   `visuals-two`, `visualizers`, `log`, `log-sticky`, `focus-panels`, `jobs`,
   `memory`, `export`, `smart-action`, `split`, `hop-pane`
-- Editor: `undo`, `redo`, `copy`, `cut`, `paste`, `select-all`, `comment`,
-  `find`, `first-error`
-- Scenes: `new-scene`, `duplicate-scene`, `record-take`, `record-sample`,
+- Editor: `undo`, `redo`, `copy`, `copy-with-prebakes`, `cut`, `paste`,
+  `select-all`, `comment`, `format`, `find`, `first-error`
+- Scenes: `new-scene`, `duplicate-scene`, `save-scene`, `record-take`, `record-sample`,
   `rename-scene`, `close-scene`, `learn-pad`, `forget-pad`, `scene-rewind`,
   `previous-scene`, `next-scene`
 - View: `word-wrap`, `zen-mode`, `master-up`, `master-down`, `open-set`, `quit`
@@ -1420,7 +1555,8 @@ an export with another render.
 
 Turn stems on to write a `<name> stems` folder beside the take instead of the
 one file. It holds `main.wav` with the same bounce, plus one stereo WAV for
-each orbit that sounds, named `1.wav` upward. Each stem is tapped after its
+each orbit that sounds, named by its orbit number (`1.wav` for the default
+orbit). Each stem is tapped after its
 orbit's delay, reverb, filter, duck and fader, before the master limiter, so
 the stems sum back to an unmastered main and mastering stays in the DAW. Stems
 need the WAV format: turning them on takes the format back to WAV, and MP3
@@ -1434,7 +1570,8 @@ See [CLI export](cli.md#export) for command-line options.
 
 ## Log
 
-Press F9 to open the Log, or Shift+F9 to dock it. Esc returns to the editor.
+Press F9 to open the Log, or Shift+F9 to dock it. iTerm2 keeps Shift+F9, so
+there Ctrl+F9 docks it. Esc returns to the editor.
 End follows the newest entry. Press `v` to show verbose entries. The file
 always includes them.
 

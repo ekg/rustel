@@ -30,7 +30,7 @@ fn map<const N: usize>(entries: [(&str, Value); N]) -> Value {
 }
 
 fn text(value: &str) -> Value {
-    Value::Str(value.to_owned())
+    Value::Str(value.into())
 }
 
 type Resolved = Result<OnsetEvent, VoiceError>;
@@ -123,12 +123,12 @@ fn a_banked_map_resolves_as_its_json_does() {
 fn an_invalid_value_is_refused_as_its_json_is() {
     let cases = [
         (
-            map([("s", text("sine")), ("gain", text("loud"))]),
-            json!({"s": "sine", "gain": "loud"}),
+            map([("s", text("sine")), ("velocity", text("loud"))]),
+            json!({"s": "sine", "velocity": "loud"}),
         ),
         (map([("s", text("nosuch"))]), json!({"s": "nosuch"})),
         (
-            map([("s", text("bd")), ("bank", Value::List(Vec::new()))]),
+            map([("s", text("bd")), ("bank", Value::list(Vec::new()))]),
             json!({"s": "bd", "bank": []}),
         ),
         (text("c4"), json!("c4")),

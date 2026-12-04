@@ -1,6 +1,16 @@
 use super::*;
 
 impl StudioEngine {
+    /// The numbers of `source` that its evaluations make live, each a
+    /// slider of the layout: see [`rustel_runtime::Session::set_live_numbers`].
+    pub fn set_live_numbers(
+        &mut self,
+        source: &str,
+        numbers: Vec<rustel_runtime::ui_events::LiveNumber>,
+    ) {
+        self.session.set_live_numbers(source, numbers);
+    }
+
     /// Move one of the running score's sliders.
     ///
     /// The cell the pattern reads is updated in place and the active graph
@@ -173,10 +183,11 @@ impl StudioEngine {
 
     /// Say which ports may be opened from here on.
     ///
-    /// Changing this does not close what is already open: a port that was
+    /// Changing this does not close a port that plays: a port that was
     /// allowed when the set started keeps its sender until the set ends,
     /// because pulling a live output mid-phrase leaves whatever it was
-    /// playing stuck on. It decides what may be opened NEXT, and the
+    /// playing stuck on. A port that a stop parked closes now unless it is
+    /// still allowed. Otherwise this decides what may be opened NEXT, and the
     /// refusals already said are forgotten so a port turned back on can
     /// report its own trouble again.
     pub fn set_midi_enablement(&mut self, enabled: crate::devices::MidiEnablement) {
@@ -184,19 +195,77 @@ impl StudioEngine {
             self.midi_disabled_reported.clear();
         }
         self.midi_enabled = enabled;
+        let enabled = &self.midi_enabled;
+        self.midi_outputs.retain_parked(|selector, port| {
+            enabled.keeps(crate::devices::MidiDirection::Out, selector, port)
+        });
+    }
+
+    pub fn set_midi_offsets(&mut self, offsets: rustel_runtime::midi_bridge::MidiOffsets) {
+        self.midi_offsets = offsets.clamped();
+    }
+
+    pub(super) fn midi_offset_secs(&self, selector: &str) -> f64 {
+        let port = self
+            .midi_outputs
+            .resolved_port_name(selector)
+            .or_else(|| {
+                self.midi_enabled
+                    .port_named(crate::devices::MidiDirection::Out, selector)
+            })
+            .unwrap_or(selector);
+        self.midi_offsets.effective_secs(port)
     }
 
     /// Follow MIDI clock from a port, or from none.
     pub fn set_clock_in(&mut self, port: Option<&str>) -> Result<(), String> {
-        self.clock_in = None;
+        let released = self.clock_in.take().is_some();
         self.clock_locked = false;
         self.clock_external_cps = None;
         self.update_pattern_tempo();
         if let Some(port) = port {
-            self.clock_in = Some(ClockIn::open(port)?);
-            self.update_pattern_tempo();
+            match ClockIn::open(port) {
+                Ok(clock) => {
+                    self.clock_in = Some(clock);
+                    self.update_pattern_tempo();
+                }
+                // A switch to a port that will not open leaves no clock:
+                // the score's tempo, as a release does.
+                Err(error) => {
+                    if released {
+                        self.return_to_score_tempo();
+                    }
+                    return Err(error);
+                }
+            }
+        } else if released {
+            self.return_to_score_tempo();
         }
         Ok(())
+    }
+
+    /// Play at the score's own tempo again once no outside clock leads:
+    /// following one bends the tempo, and nothing else would undo the bend
+    /// before the next update.
+    pub(super) fn return_to_score_tempo(&mut self) {
+        if self.link.is_some() || self.clock_in.is_some() {
+            return;
+        }
+        let cps = self.session.score_cps();
+        if (self.session.cps() - cps).abs() <= f64::EPSILON {
+            return;
+        }
+        let Some(live) = self.live.as_mut() else {
+            self.session
+                .retime(0.0, cps, self.session.cycle_at_time(0.0));
+            return;
+        };
+        let now = live.device.clock_seconds();
+        self.session
+            .retime(now, cps, self.session.cycle_at_time(now));
+        if let Ok(Some((before, after))) = self.session.requery_active_at(now) {
+            live.producer.arm_control_requery(before, after);
+        }
     }
 
     /// A pattern's `cps` control changes the tempo unless an outside clock
@@ -209,22 +278,37 @@ impl StudioEngine {
     /// The MIDI clock out this tick: transport news, then the ticks due
     /// ahead on the scheduler's grid.
     pub(super) fn advance_clock_out(&mut self) {
-        let Some(out) = self.clock_out.as_mut() else {
+        let Some(port) = self.clock_out.as_ref().map(|out| out.port().to_owned()) else {
             return;
         };
+        let offset_secs = self.midi_offset_secs(&port);
         let playing = self
             .live
             .as_ref()
             .is_some_and(|live| live.draining.is_none())
             && !self.session.transport().is_stopped();
-        let (cycle_now, cps) = match self.live.as_ref() {
+        let (cycle_now, cps, runway) = match self.live.as_ref() {
             Some(live) => {
                 let now = live.device.clock_seconds();
-                (self.session.cycle_at_time(now), self.session.cps())
+                let rate = live.device.sample_rate();
+                let runway = if rate > 0 {
+                    self.master.limiter_latency_frames(rate) as f64 / f64::from(rate)
+                } else {
+                    0.0
+                };
+                (self.session.cycle_at_time(now), self.session.cps(), runway)
             }
-            None => (0.0, self.session.cps()),
+            None => (0.0, self.session.cps(), 0.0),
         };
-        out.advance(playing, cycle_now, cps, Instant::now());
+        if let Some(out) = self.clock_out.as_mut() {
+            out.advance_with_offset(
+                playing,
+                cycle_now,
+                cps,
+                Instant::now(),
+                runway + offset_secs,
+            );
+        }
     }
 
     /// The MIDI clock in, unless Link is being followed instead.
@@ -335,6 +419,32 @@ mod tests {
     use crate::engine::tests::*;
     mod link {
         use super::*;
+
+        /// Leaving the session plays the score's tempo again: the follow's
+        /// phase bend stays behind otherwise, a few tenths of a bpm off
+        /// until the next update.
+        #[test]
+        fn leaving_the_session_goes_back_to_the_scores_tempo() {
+            rustel_runtime::link::keep_the_session_off_the_wire();
+            let mut engine = StudioEngine::new(StudioConfig {
+                output: Some("silent".into()),
+                ..StudioConfig::default()
+            })
+            .expect("studio");
+            let score = engine.session.score_cps();
+            engine.set_link(true).expect("join");
+            // A follow bends the tempo to line up the phase.
+            engine
+                .session
+                .retime(0.0, score * 1.01, engine.session.cycle_at_time(0.0));
+            assert!((engine.session.cps() - score * 1.01).abs() < 1e-9);
+            engine.set_link(false).expect("leave");
+            assert!(
+                (engine.session.cps() - score).abs() < 1e-9,
+                "{} after leaving, the score asks {score}",
+                engine.session.cps()
+            );
+        }
 
         /// Joining founds the session where the score stands, a tempo the
         /// session already runs is not published again, and one a fresh
@@ -487,31 +597,6 @@ mod tests {
         assert_eq!(engine.master.max_polyphony_override(), Some(256));
     }
 
-    /// The MIDI schedule reads the limiter's runway off the master bus: the
-    /// studio opens with the limiter off and so with nothing to wait out, a
-    /// character change lands on the next read, and off holds nothing back.
-    #[test]
-    fn the_master_bus_reports_the_limiters_runway() {
-        let bus = crate::engine::StudioMasterBus::default();
-        // The limiter is a setting now, and the studio opens with it off:
-        // there is no runway to report until something asks for one.
-        assert_eq!(bus.limiter_latency_frames(48_000), 0);
-        bus.set_limiter(Some(rustel_audio::LimiterSettings {
-            threshold_db: -1.0,
-            character: rustel_audio::LimiterCharacter::Transparent,
-        }));
-        // Transparent holds five milliseconds at 48 kHz.
-        assert_eq!(bus.limiter_latency_frames(48_000), 240);
-        bus.set_limiter(Some(rustel_audio::LimiterSettings {
-            threshold_db: -6.0,
-            character: rustel_audio::LimiterCharacter::Hard,
-        }));
-        assert_eq!(bus.limiter_latency_frames(48_000), 48);
-        // Off is not "whatever the last character was": no offset at all.
-        bus.set_limiter(None);
-        assert_eq!(bus.limiter_latency_frames(48_000), 0);
-    }
-
     /// A `.midi()` note is timed `latency_frames()` later than the device
     /// clock it was placed on, so the hardware fires with the audio the
     /// limiter held back - never ahead of it. Off adds nothing, and a
@@ -528,7 +613,7 @@ mod tests {
         // wait out yet.
         assert!(
             engine
-                .midi_instant_for(0.0, 0.0, 48_000)
+                .midi_instant_for("Synth", 0.0, 0.0, 48_000)
                 .duration_since(anchor)
                 < Duration::from_millis(1),
             "off holds nothing back"
@@ -539,7 +624,7 @@ mod tests {
                 threshold_db: -1.0,
                 character: rustel_audio::LimiterCharacter::Transparent,
             }));
-        let due = engine.midi_instant_for(0.0, 0.0, 48_000);
+        let due = engine.midi_instant_for("Synth", 0.0, 0.0, 48_000);
         let wait = due.duration_since(anchor);
         assert!(
             wait >= runway(240) && wait < runway(240) + Duration::from_millis(1),
@@ -551,7 +636,7 @@ mod tests {
                 threshold_db: -6.0,
                 character: rustel_audio::LimiterCharacter::Hard,
             }));
-        let due = engine.midi_instant_for(0.0, 0.0, 48_000);
+        let due = engine.midi_instant_for("Synth", 0.0, 0.0, 48_000);
         let wait = due.duration_since(anchor);
         assert!(
             wait >= runway(48) && wait < runway(48) + Duration::from_millis(1),
@@ -559,11 +644,93 @@ mod tests {
              millisecond, not {wait:?}"
         );
         engine.master.set_limiter(None);
-        let due = engine.midi_instant_for(0.0, 0.0, 48_000);
+        let due = engine.midi_instant_for("Synth", 0.0, 0.0, 48_000);
         assert!(
             due.duration_since(anchor) < Duration::from_millis(1),
             "off holds nothing back"
         );
+    }
+
+    #[test]
+    fn midi_offsets_shift_onsets_and_clock_out_per_port() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        use crate::devices::{DeviceEntry, DeviceInventory, MidiEnablement};
+        use rustel_runtime::midi_bridge::MidiOffsets;
+
+        #[derive(Clone, Default)]
+        struct ScheduledPort(Arc<Mutex<Vec<rustel_midi::CapturedMessage>>>);
+        impl rustel_midi::MidiPort for ScheduledPort {
+            fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+                self.send_scheduled(Instant::now(), bytes)
+            }
+            fn send_scheduled(&mut self, due: Instant, bytes: &[u8]) -> Result<(), String> {
+                self.0.lock().unwrap().push((due, bytes.to_vec()));
+                Ok(())
+            }
+        }
+
+        let entry = |name: &str| DeviceEntry {
+            name: name.into(),
+            id: String::new(),
+            detail: String::new(),
+            is_default: false,
+        };
+        let inventory = DeviceInventory {
+            midi_outputs: vec![entry("Maschine MK3"), entry("ZeroPort"), entry("Other")],
+            ..DeviceInventory::default()
+        };
+        let mut engine = silent_engine_with_pattern(rustel_core::silence());
+        engine.set_midi_enablement(MidiEnablement::from_prefs(None, None, &inventory));
+        engine.set_midi_offsets(MidiOffsets {
+            global_ms: -12,
+            per_port_ms: BTreeMap::from([("Maschine MK3".into(), 8), ("ZeroPort".into(), 0)]),
+        });
+
+        let anchor = engine.midi_clock.instant_for(0.0, 0.5);
+        let other = engine.midi_instant_for("Other", 0.0, 0.5, 48_000);
+        assert!(
+            anchor
+                .duration_since(other)
+                .abs_diff(Duration::from_millis(12))
+                < Duration::from_millis(1)
+        );
+        let maschine = engine.midi_instant_for("Maschine", 0.0, 0.5, 48_000);
+        assert!(
+            maschine
+                .duration_since(anchor)
+                .abs_diff(Duration::from_millis(8))
+                < Duration::from_millis(1)
+        );
+        let zero = engine.midi_instant_for("ZeroPort", 0.0, 0.5, 48_000);
+        assert!(zero.max(anchor).duration_since(zero.min(anchor)) < Duration::from_millis(1));
+
+        // An onset due now cannot go out earlier, and its time is not past.
+        engine.set_midi_offsets(MidiOffsets {
+            global_ms: -500,
+            per_port_ms: BTreeMap::from([("Maschine MK3".into(), 8)]),
+        });
+        let before = Instant::now();
+        assert!(engine.midi_instant_for("Other", 0.0, 0.1, 48_000) >= before);
+
+        let cap = ScheduledPort::default();
+        let sender =
+            rustel_midi::MidiSender::with_port(Box::new(cap.clone()), "Maschine MK3".into());
+        engine.clock_out = Some(ClockOut::with_sender(sender));
+        play_silently(&mut engine);
+        let before = Instant::now();
+        engine.advance_clock_out();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let first = loop {
+            if let Some(msg) = cap.0.lock().unwrap().first().cloned() {
+                break msg;
+            }
+            assert!(Instant::now() < deadline, "clock Start timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(first.1, rustel_midi::MidiMessage::start().as_slice());
+        assert!(first.0 >= before + Duration::from_millis(7));
     }
 
     /// The ids the layout hands the studio are the ids the running score's

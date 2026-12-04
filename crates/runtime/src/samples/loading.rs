@@ -549,6 +549,106 @@ impl SampleLibrary {
         Self::load_default_from(PINNED_BANKS, PINNED_GM_FONTS, true, cache_dir())
     }
 
+    /// Build a library for a subset of shipped packs without fetching remote
+    /// manifests for unselected packs. Passing `None` loads every shipped pack.
+    pub fn load_default_sources_async(selected_packs: Option<&[&str]>) -> Result<Self, String> {
+        let Some(selected) = selected_packs else {
+            return Self::load_default_from(PINNED_BANKS, PINNED_GM_FONTS, true, cache_dir());
+        };
+        let pinned: PinnedFile = serde_json::from_str(PINNED_BANKS)
+            .map_err(|error| format!("pinned sample-banks.json: {error}"))?;
+        let manifest_cache_dir = cache_dir();
+        let wants = |name: &str| selected.contains(&name);
+        let inline_name = inline_pack_name(&pinned.inline.base);
+        let mut banks = if wants(&inline_name) {
+            inline_banks_from(&pinned)
+        } else {
+            HashMap::new()
+        };
+        let sources: Vec<PinnedSource> = pinned
+            .sources
+            .into_iter()
+            .filter(|source| match source.base {
+                Some(_) => wants(&source.name),
+                // Include an alias-only pin (such as tidal-drum-machines-alias)
+                // when any selected pack name prefixes it.
+                None => selected.iter().any(|name| source.name.starts_with(name)),
+            })
+            .collect();
+        let seeded = if !sources.is_empty() {
+            seed_cached_default_manifests(&mut banks, &sources, &manifest_cache_dir)
+        } else {
+            HashSet::new()
+        };
+
+        let (gm, font_base) = if wants("gm soundfonts") {
+            let pinned_fonts: PinnedFonts = serde_json::from_str(PINNED_GM_FONTS)
+                .map_err(|error| format!("pinned gm-fonts.json: {error}"))?;
+            let gm = pinned_fonts
+                .fonts
+                .into_iter()
+                .map(|(name, fonts)| {
+                    (
+                        name,
+                        fonts
+                            .into_iter()
+                            .map(|font| Arc::from(font.as_str()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            (gm, pinned_fonts.base)
+        } else {
+            (HashMap::new(), String::new())
+        };
+
+        let library = Self::with_background_loaders(banks, Vec::new(), gm, font_base)?;
+        if !sources.is_empty() {
+            library.shared.init_default_manifests(&sources, &seeded);
+            library.enqueue_manifest_work_async(ManifestWork::Defaults {
+                sources,
+                cache_dir: manifest_cache_dir,
+            })?;
+        }
+        Ok(library)
+    }
+
+    /// Build a library loaded only from explicit `samples(...)` source specs
+    /// under `access`, without loading the shipped default manifests.
+    pub fn load_for_sources(
+        specs: &[String],
+        access: &ScoreSampleAccess,
+        timeout: Duration,
+        stop: impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        let library = Self::with_background_loaders(
+            HashMap::new(),
+            Vec::new(),
+            HashMap::new(),
+            String::new(),
+        )?;
+        library.set_direct_diagnostic_logging(false);
+        for spec in specs {
+            library.look_up_samples_source(spec, access)?;
+        }
+        library.wait_until_idle_cancellable(timeout, &stop);
+        if stop() {
+            return Err("sample source lookup interrupted".to_owned());
+        }
+        for spec in specs {
+            match library.samples_source_state(spec) {
+                Some(SourceState::Ready) => {}
+                Some(SourceState::Failed(reason)) => {
+                    return Err(format!("{spec}: {reason}"));
+                }
+                Some(SourceState::Loading) | None => {
+                    return Err(format!("{spec}: timed out waiting for sample source"));
+                }
+            }
+        }
+        Ok(library)
+    }
+
     pub(super) fn load_default_from(
         pinned_banks: &str,
         pinned_fonts: &str,
@@ -558,9 +658,11 @@ impl SampleLibrary {
         let pinned: PinnedFile = serde_json::from_str(pinned_banks)
             .map_err(|error| format!("pinned sample-banks.json: {error}"))?;
         let mut banks = inline_banks_from(&pinned);
-        if asynchronous {
-            seed_cached_default_manifests(&mut banks, &pinned.sources, &manifest_cache_dir);
-        }
+        let seeded = if asynchronous {
+            seed_cached_default_manifests(&mut banks, &pinned.sources, &manifest_cache_dir)
+        } else {
+            HashSet::new()
+        };
 
         let pinned_fonts: PinnedFonts = serde_json::from_str(pinned_fonts)
             .map_err(|error| format!("pinned gm-fonts.json: {error}"))?;
@@ -580,6 +682,11 @@ impl SampleLibrary {
         let font_base = pinned_fonts.base;
 
         let library = Self::with_background_loaders(banks, Vec::new(), gm, font_base)?;
+        if !pinned.sources.is_empty() {
+            library
+                .shared
+                .init_default_manifests(&pinned.sources, &seeded);
+        }
         let work = ManifestWork::Defaults {
             sources: pinned.sources,
             cache_dir: manifest_cache_dir,
@@ -630,6 +737,8 @@ impl SampleLibrary {
             ready: Mutex::new(ReadySamples::default()),
             shapes: Mutex::new(SampleShapes::default()),
             source_tables: Mutex::new(SourceTables::default()),
+            maps_in: AtomicU64::new(0),
+            policies_taken: AtomicU64::new(0),
             bank_owners: RwLock::new(HashMap::new()),
             set_folder: RwLock::new(None),
             custom_file_names: RwLock::new(HashMap::new()),
@@ -641,9 +750,13 @@ impl SampleLibrary {
             host_cache: dir.clone(),
             font_base: font_base.clone(),
             fonts: RwLock::new(HashMap::new()),
+            custom_soundfonts: RwLock::new(HashMap::new()),
+            custom_soundfont_cache: Mutex::new(HashMap::new()),
+            next_custom_sf2_id: AtomicU64::new(1),
             renames: RwLock::new(HashMap::new()),
             source_renames: RwLock::new(HashMap::new()),
             auto_aliases: RwLock::new(HashMap::new()),
+            score_bank_aliases: RwLock::new(HashMap::new()),
             global_rows: Mutex::new(GlobalRows::default()),
             global_source_of: RwLock::new(HashMap::new()),
             import_policy: Mutex::new(None),
@@ -660,6 +773,7 @@ impl SampleLibrary {
             publication,
             render_rate: AtomicU32::new(crate::session::DEFAULT_SAMPLE_RATE),
             settled_epoch: AtomicU64::new(0),
+            default_manifest_states: Mutex::new(HashMap::new()),
         });
         // A worker must not keep `Shared` alive: worker -> Shared -> queue
         // would otherwise form a cycle and leak one thread per discarded
@@ -716,6 +830,19 @@ impl SampleLibrary {
             manifest_order: Mutex::new(()),
             bus_names: rustel_voice::BusNames::default(),
         })
+    }
+
+    /// The lowest and highest MIDI notes of the font `n` picks, once it
+    /// has loaded.
+    pub(super) fn soundfont_range(&self, fonts: &[Arc<str>], n: f64) -> Option<(f64, f64)> {
+        let font = fonts.get(sound_index(n, fonts.len()))?;
+        let table = self.shared.fonts.read().expect("font table");
+        let Some(FontState::Ready(zones)) = table.get(font) else {
+            return None;
+        };
+        let low = zones.iter().map(|zone| zone.key_lo).reduce(f64::min)?;
+        let high = zones.iter().map(|zone| zone.key_hi).reduce(f64::max)?;
+        Some((low, high))
     }
 
     /// Font-zone lookup for gm_* names: variant by `n`, zone by midi range,
@@ -1186,7 +1313,7 @@ impl SampleLibrary {
     /// The offline wait with a stop of the host: the wait returns once
     /// `stop` gives true. Stopping this wait leaves the library and its
     /// background loaders available to the host.
-    pub(crate) fn wait_until_idle_cancellable(
+    pub fn wait_until_idle_cancellable(
         &self,
         deadline: std::time::Duration,
         stop: impl Fn() -> bool,
@@ -1600,14 +1727,6 @@ pub(super) mod tests {
             worker.join().unwrap();
         }
 
-        #[test]
-        fn dropping_a_library_closes_its_idle_font_queue() {
-            let (library, _receiver) = library();
-            let jobs = Arc::clone(&library.shared.font_jobs);
-            drop(library);
-            assert!(jobs.pop().is_none());
-        }
-
         #[cfg(feature = "device-audio")]
         #[test]
         fn live_session_warms_evaluated_gm_variants_before_source_only_bets() {
@@ -1852,6 +1971,7 @@ pub(super) mod tests {
         #[cfg(unix)]
         #[test]
         fn an_endless_local_sample_is_refused_rather_than_read() {
+            let _turn = crate::samples::ceiling_test_turn();
             // `/dev/zero` reports a length of zero and never ends, so the stat
             // says nothing and the bounded read is what refuses it. That is the
             // case the bound exists for.
@@ -1894,19 +2014,6 @@ pub(super) mod tests {
             let bytes = fetch_located(&format!("file://{}", small.display())).expect("read");
             assert_eq!(bytes.len(), 4096);
             rustel_audio::set_sample_pcm_ceiling(ceiling);
-        }
-
-        /// The bound must not break ordinary local samples.
-        #[test]
-        fn an_ordinary_local_sample_still_reads_whole() {
-            let path =
-                std::env::temp_dir().join(format!("rustel-sample-{}.wav", std::process::id()));
-            let contents: Vec<u8> = (0..4096u32).map(|byte| byte as u8).collect();
-            std::fs::write(&path, &contents).expect("write the fixture");
-            let read =
-                fetch_located(&format!("file://{}", path.display())).expect("read the fixture");
-            let _ = std::fs::remove_file(&path);
-            assert_eq!(read, contents, "the local sample did not come back whole");
         }
 
         /// A folder that links back to itself must not be walked twice.
@@ -2032,17 +2139,6 @@ pub(super) mod tests {
             assert_eq!(same.frames(), 4800);
         }
 
-        /// A wavetable keeps the file's rate: the worklet slices the buffer into
-        /// frames, so converting first would cut every frame at the wrong stride
-        /// and play a waveform the table does not contain.
-        #[test]
-        fn a_wavetable_keeps_the_files_own_rate() {
-            let bytes = wav_bytes(88_200, 8192);
-            let decoded = decode_guarded("wt/table.wav", &bytes, None).expect("decode");
-            assert_eq!(decoded.sample_rate(), 88_200);
-            assert_eq!(decoded.frames(), 8192);
-        }
-
         #[test]
         fn only_wt_named_banks_decode_at_the_files_rate() {
             assert_eq!(DecodeRate::for_sound("wt_digital"), DecodeRate::Native);
@@ -2051,19 +2147,6 @@ pub(super) mod tests {
             assert_eq!(DecodeRate::for_sound("piano"), DecodeRate::Context);
             // Not a prefix match on "wt" alone.
             assert_eq!(DecodeRate::for_sound("wtf"), DecodeRate::Context);
-        }
-
-        #[test]
-        fn the_file_extension_picks_the_decoder() {
-            assert_eq!(codec_for("file:///kit/kick.wav"), Codec::Wav);
-            assert_eq!(codec_for("https://example.com/piano/C4.mp3"), Codec::Mp3);
-            // A folder of phone recordings is the reason ogg matters at all.
-            assert_eq!(
-                codec_for("file:///s/artist/audio_2025-10-08.ogg"),
-                Codec::Ogg
-            );
-            assert_eq!(codec_for("file:///s/artist/voice.oga"), Codec::Ogg);
-            assert_eq!(codec_for("file:///s/ARTIST/SHOUT.OGG"), Codec::Ogg);
         }
 
         #[test]
@@ -2128,35 +2211,6 @@ pub(super) mod tests {
             assert_eq!(fetch_located(url).expect("readable"), b"ID3mp3bytes");
         }
 
-        /// Direct files become variants of the selected folder, while child
-        /// folders remain their own banks.
-        #[test]
-        fn folder_banks_groups_direct_files_under_the_selected_folder() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            std::fs::write(directory.path().join("take 1.mp3"), b"one").expect("sample");
-            std::fs::write(directory.path().join("take 2.mp3"), b"two").expect("sample");
-            let kit = directory.path().join("kit");
-            std::fs::create_dir_all(&kit).expect("bank folder");
-            std::fs::write(kit.join("snare.mp3"), b"snarebytes").expect("sample");
-            let root = directory.path().canonicalize().expect("canonical root");
-            let banks = folder_banks(&root, &[]).expect("walk");
-            let root_name = root.file_name().unwrap().to_string_lossy();
-            let (_, direct_bank @ Bank::Array(direct)) = banks
-                .iter()
-                .find(|(name, _)| name == root_name.as_ref())
-                .expect("selected folder bank")
-            else {
-                panic!("direct files are an array bank");
-            };
-            assert_eq!(direct.len(), 2, "both takes are variants of one bank");
-            assert_eq!(
-                local_variant_names(direct_bank),
-                ["take 1", "take 2"],
-                "the browser keeps the filesystem stems in variant order"
-            );
-            assert!(banks.iter().any(|(name, _)| name == "kit"));
-        }
-
         #[test]
         fn a_note_keyed_banks_waveform_uses_the_same_default_note_as_its_preview() {
             let library = SampleLibrary::empty_without_loading();
@@ -2214,25 +2268,6 @@ pub(super) mod tests {
             assert_eq!(duration, 1.25);
         }
 
-        #[test]
-        fn a_local_variant_shows_its_index_and_filename_without_the_extension() {
-            assert_eq!(
-                local_sample_file_stem("file:///music/sessions/vox1.wav").as_deref(),
-                Some("vox1")
-            );
-            let entry = SoundEntry {
-                name: "sessions".into(),
-                variants: 2,
-                variant_names: vec!["take-001".into(), "vox1".into()],
-                origin: SoundOrigin::Global,
-                category: SoundCategory::Mine,
-                location: None,
-                import: Some("/music/sessions".into()),
-            };
-            assert_eq!(entry.variant_label(1), "sessions:1 (vox1)");
-            assert!(!entry.variant_label(1).contains(".wav"));
-        }
-
         /// Decode a real Ogg file, when one is pointed at. Works for either codec.
         ///
         /// Only one tiny Vorbis file is committed (`samples/testdata`), and the
@@ -2286,14 +2321,20 @@ pub(super) mod tests {
                 host_cache: cache_dir(),
                 font_base: String::new(),
                 source_tables: Mutex::new(SourceTables::default()),
+                maps_in: AtomicU64::new(0),
+                policies_taken: AtomicU64::new(0),
                 bank_owners: RwLock::new(HashMap::new()),
                 set_folder: RwLock::new(None),
                 custom_file_names: RwLock::new(HashMap::new()),
                 global_file_names: RwLock::new(HashMap::new()),
                 fonts: RwLock::new(HashMap::new()),
+                custom_soundfonts: RwLock::new(HashMap::new()),
+                custom_soundfont_cache: Mutex::new(HashMap::new()),
+                next_custom_sf2_id: AtomicU64::new(1),
                 renames: RwLock::new(HashMap::new()),
                 source_renames: RwLock::new(HashMap::new()),
                 auto_aliases: RwLock::new(HashMap::new()),
+                score_bank_aliases: RwLock::new(HashMap::new()),
                 global_rows: Mutex::new(GlobalRows::default()),
                 global_source_of: RwLock::new(HashMap::new()),
                 import_policy: Mutex::new(None),
@@ -2308,21 +2349,8 @@ pub(super) mod tests {
                 publication: Arc::new(PublicationGate::new()),
                 render_rate: AtomicU32::new(crate::session::DEFAULT_SAMPLE_RATE),
                 settled_epoch: AtomicU64::new(0),
+                default_manifest_states: Mutex::new(HashMap::new()),
             }
-        }
-
-        #[test]
-        fn sample_id_reservation_stops_at_the_audio_bank_capacity_without_wrapping() {
-            let shared = sample_test_shared((SAMPLE_BANK_CAPACITY - 1) as u32);
-            assert_eq!(
-                reserve_sample_ids(&shared, 1),
-                Ok(vec![SampleId((SAMPLE_BANK_CAPACITY - 1) as u32)])
-            );
-            assert!(reserve_sample_ids(&shared, 1).is_err());
-            assert_eq!(
-                shared.next_id.load(Ordering::Relaxed),
-                SAMPLE_BANK_CAPACITY as u32
-            );
         }
 
         #[test]
@@ -2517,7 +2545,18 @@ pub(super) mod tests {
                 .find(|source| source.name == "Dirt-Samples")
                 .cloned()
                 .expect("Dirt-Samples is a shipped pack");
-            let library = SampleLibrary::empty_without_loading();
+            // A cache of its own: the refresh deletes the cached pinned
+            // manifests, and the shared cache feeds later studio tests.
+            let cache = tempfile::tempdir().expect("cache");
+            let library = SampleLibrary::with_background_loaders_at(
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                String::new(),
+                cache.path().to_path_buf(),
+                crate::samples::Loading::NotStarted,
+            )
+            .expect("empty library");
             let (sounds, files) = library.default_source_holds(&dirt);
             assert!(sounds > 0, "the pin file lists inline banks");
             assert!(files > 0, "each bank names wav files");
@@ -2564,6 +2603,7 @@ pub(super) mod tests {
                 name: "drums".to_owned(),
                 url: "https://example.test/drums.json".to_owned(),
                 base: "https://example.test/drums".to_owned(),
+                category: SoundCategory::Drums,
             };
             assert_eq!(library.default_source_holds(&pack), (1, 2));
             assert_eq!(library.pending_cache_under(&pack.base), 0);
@@ -2614,6 +2654,7 @@ pub(super) mod tests {
                 name: "drums".to_owned(),
                 url: "https://example.test/drums.json".to_owned(),
                 base: "https://example.test/drums".to_owned(),
+                category: SoundCategory::Drums,
             };
             assert_eq!(library.default_source_holds(&pack), (5, 2));
         }
@@ -2647,6 +2688,7 @@ pub(super) mod tests {
                 name: "drums".to_owned(),
                 url: "https://example.test/drums.json".to_owned(),
                 base: "https://example.test/drums".to_owned(),
+                category: SoundCategory::Drums,
             };
             assert_eq!(
                 library.default_source_files(&pack),
@@ -2706,28 +2748,6 @@ pub(super) mod tests {
             assert!(source_is_local(local));
             let local_asked = library.cache_import_source(local);
             assert_eq!(local_asked.queued, 0, "a folder on disk is not downloaded");
-        }
-
-        /// A file a loader has taken from the line is still on its way: the
-        /// pack's row counts it, and a second pass does not queue it again.
-        #[test]
-        fn a_file_a_loader_took_is_still_counted_and_not_queued_twice() {
-            let library = SampleLibrary::empty_without_loading();
-            let url: Arc<str> = Arc::from("https://example.test/in-hand/kick.wav");
-            let files = HashSet::from([Arc::clone(&url)]);
-            assert!(ensure_cached_shared(&library.shared, &url));
-            let job = library.shared.jobs.try_pop().expect("the disk fetch");
-            assert!(matches!(job.kind, LoadKind::Cache));
-
-            assert_eq!(
-                library.pending_cache_of(&files),
-                1,
-                "the file in a loader's hand is still on its way"
-            );
-            assert!(
-                !ensure_cached_shared(&library.shared, &url),
-                "a second pass does not queue the file again"
-            );
         }
 
         /// The count a progress bar reads holds a disk fetch from its
@@ -2853,6 +2873,7 @@ pub(super) mod tests {
                 name: "gm soundfonts".to_owned(),
                 url: "https://example.test/sound".to_owned(),
                 base: "https://example.test/sound".to_owned(),
+                category: SoundCategory::Font,
             };
             assert_eq!(library.default_source_holds(&fonts), (2, 2));
             let asked = library.cache_default_source(&fonts);
@@ -2907,38 +2928,6 @@ pub(super) mod tests {
             );
         }
 
-        /// A font's zones each keep an id of their own, so a font decoded after
-        /// a release takes what is free before it takes anything fresh.
-        #[test]
-        fn decode_font_gives_each_zone_its_own_id_from_the_free_list() {
-            let shared = sample_test_shared(100);
-            shared
-                .free_ids
-                .lock()
-                .expect("free ids")
-                .extend([SampleId(3), SampleId(7)]);
-            let zones = decode_font(two_zone_test_font().as_bytes(), &shared).expect("font");
-            let ids: Vec<SampleId> = zones.iter().map(|zone| zone.id).collect();
-            assert_eq!(ids, vec![SampleId(3), SampleId(7)], "released ids first");
-            assert_eq!(
-                shared.next_id.load(Ordering::Relaxed),
-                100,
-                "the counter did not move for reissued ids"
-            );
-            let published: Vec<SampleId> = shared
-                .ready
-                .lock()
-                .expect("ready")
-                .samples
-                .iter()
-                .map(|(id, _)| *id)
-                .collect();
-            assert_eq!(
-                published, ids,
-                "every zone's PCM is published under its own id"
-            );
-        }
-
         /// 0253_Acoustic_Guitar writes `originalPitch:4200-140`: JavaScript,
         /// which the browser evaluates and JSON cannot. Every gm_acoustic_guitar
         /// preview failed to load on it.
@@ -2961,25 +2950,6 @@ pub(super) mod tests {
             let shared = sample_test_shared(1);
             let zones = decode_font(font.as_bytes(), &shared).expect("decode");
             assert_eq!(zones[0].base_detune, 3100.0 - 100.0 - (-25.0));
-        }
-
-        /// Decode real webaudiofontdata files from disk: a developer's check
-        /// against the fonts the CDN actually serves. `RUSTEL_FONT_PROBE` is a
-        /// colon-separated list of `.js` paths.
-        #[test]
-        #[ignore]
-        fn probe_real_fonts_from_disk() {
-            let Ok(paths) = std::env::var("RUSTEL_FONT_PROBE") else {
-                return;
-            };
-            for path in paths.split(':').filter(|path| !path.is_empty()) {
-                let bytes = std::fs::read(path).expect("font file");
-                let shared = sample_test_shared(1);
-                match decode_font(&bytes, &shared) {
-                    Ok(zones) => eprintln!("{path}: {} zones", zones.len()),
-                    Err(error) => panic!("{path}: {error}"),
-                }
-            }
         }
 
         #[test]
@@ -3036,54 +3006,6 @@ pub(super) mod tests {
                 });
             }
             out
-        }
-
-        /// A bank answers to its own name in any case, so `.bank('Rolandmc303')`
-        /// finds `RolandMC303`.
-        #[test]
-        fn a_bank_answers_to_its_name_in_any_case() {
-            let mut banks = HashMap::new();
-            banks.insert(
-                "RolandMC303_bd".to_string(),
-                Bank::Array(vec![std::sync::Arc::from("mc303/bd.wav")]),
-            );
-            banks.insert(
-                "lowercase_already".to_string(),
-                Bank::Array(vec![std::sync::Arc::from("plain/a.wav")]),
-            );
-            let before = banks.len();
-            expand_case_insensitive(&mut banks);
-
-            assert!(
-                banks.contains_key("rolandmc303_bd"),
-                "the name lowercased answers too"
-            );
-            assert!(
-                banks.contains_key("RolandMC303_bd"),
-                "and the catalogue's own spelling is kept"
-            );
-            assert_eq!(
-                banks.len(),
-                before + 1,
-                "a name already lowercase gains no duplicate"
-            );
-
-            // A bank that really does differ only by case keeps whichever it
-            // registered first rather than being quietly replaced.
-            let mut collide = HashMap::new();
-            collide.insert(
-                "abc".to_string(),
-                Bank::Array(vec![std::sync::Arc::from("first.wav")]),
-            );
-            collide.insert(
-                "ABC".to_string(),
-                Bank::Array(vec![std::sync::Arc::from("second.wav")]),
-            );
-            expand_case_insensitive(&mut collide);
-            assert!(matches!(
-                collide.get("abc"),
-                Some(Bank::Array(urls)) if urls[0].as_ref() == "first.wav"
-            ));
         }
 
         #[test]

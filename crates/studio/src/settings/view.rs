@@ -196,6 +196,17 @@ impl Widget for SettingsSheetView<'_> {
                 Row::Brackets => on_off(self.settings.brackets),
                 Row::CaretShape => self.settings.caret_shape.label().to_owned(),
                 Row::SyntaxCheck => self.settings.syntax_check.label().to_owned(),
+                Row::FormatIndent => self.settings.format.indent_label(),
+                Row::FormatLineWidth => format!("{} cols", self.settings.format.options.line_width),
+                Row::FormatChainStyle => self.settings.format.options.chain_style.key().to_owned(),
+                Row::FormatLaneSpacing => self
+                    .settings
+                    .format
+                    .options
+                    .blank_lines_between_lanes
+                    .key()
+                    .to_owned(),
+                Row::FormatOnSave => on_off(self.settings.format.format_on_save),
                 Row::SliderSmoothing => on_off(self.settings.slider_smoothing),
                 Row::FrequencySliderLog => {
                     if self.settings.frequency_slider_log {
@@ -751,6 +762,7 @@ fn permission_label(row: &PermissionRow) -> String {
         } => format!("local: {folder}"),
         PermissionRow::LocalFolder { fixed: true, .. } => "local: --allow-local-samples".into(),
         PermissionRow::LocalFolder { .. } => "local: no folder".into(),
+        PermissionRow::WebSocket { address, .. } => address.clone(),
         PermissionRow::Csound { .. } => "native orchestras".into(),
     }
 }
@@ -761,6 +773,7 @@ fn permission_kind(row: &PermissionRow) -> &'static str {
     match row {
         PermissionRow::Source { .. } | PermissionRow::LocalFolder { .. } => "samples",
         PermissionRow::Origin { .. } => "scripts",
+        PermissionRow::WebSocket { .. } => "socket",
         PermissionRow::Csound { .. } => "csound",
     }
 }
@@ -781,7 +794,7 @@ pub(super) fn render_permissions(
         buffer.set_stringn(
             rows.x,
             rows.y,
-            "  none yet · a refused sample, import or orchestra puts its row here",
+            "  none yet · a refused sample, import, websocket or orchestra puts its row here",
             width,
             Style::default().fg(theme.muted),
         );
@@ -836,7 +849,8 @@ pub(super) fn render_permissions(
     let keys = match selected {
         Some(
             PermissionRow::Source { fixed: true, .. }
-            | PermissionRow::LocalFolder { fixed: true, .. },
+            | PermissionRow::LocalFolder { fixed: true, .. }
+            | PermissionRow::WebSocket { fixed: true, .. },
         ) => "set on the command line for this run · Tab pages",
         Some(PermissionRow::Source { allowed: true, .. }) => {
             "e edits · ←/→/Space off · d removes · Tab pages"
@@ -862,6 +876,9 @@ pub(super) fn render_permissions(
         }
         Some(PermissionRow::LocalFolder { .. }) => {
             "samples('local:...') and a Hydra file outside the set read this folder and nothing outside it."
+        }
+        Some(PermissionRow::WebSocket { .. }) => {
+            "websocket() connects to this ws:// server and reads its latest JSON message as a pattern."
         }
         Some(PermissionRow::Csound { .. }) => {
             "an orchestra runs native code that reads files and starts processes. The switch resets to on when Studio starts."

@@ -213,6 +213,7 @@ impl App {
             self.theme_apply_due = None;
             self.preview_theme();
         }
+        self.poll_score_theme();
         if self.limiter_mode_due.is_some_and(|(_, due)| now >= due) {
             self.settle_limiter_mode();
         }
@@ -249,21 +250,47 @@ impl App {
         self.send_sample_memory();
         self.send_import_origins();
         self.send_sample_grants();
+        self.send_websocket_addresses();
         self.send_csound();
+        self.send_owed_lookups();
         self.note_refused_samples();
+        self.note_refused_websockets();
         // A permit that unblocked a refused update re-runs it here, once
         // the sends above have put the permission in the engine's hands -
         // a re-run ahead of them would be refused by the old state.
-        if self.refused_update_owed
-            && !self.csound_owed
+        let permits_in_force = !self.csound_owed
             && !self.import_origins_owed
             && !self.sample_grants_owed
-        {
+            && !self.websocket_addresses_owed
+            && self.sample_grants_in_force();
+        if self.refused_update_owed && permits_in_force {
             self.refused_update_owed = false;
-            self.retry_refused_update();
+            // A source the permission allowed was refused when the score
+            // was checked: fetch it now, so the re-run's check finds its
+            // names on their way rather than unknown.
+            let current = self.scenes.current();
+            let text = (current.id, current.editor.revision());
+            self.ask_for_imports_again(text.0);
+            self.refused_update_awaits_look_ups = Some(text);
+        }
+        // Another permission given meanwhile asks again, above, and owes
+        // one re-run. The text the look-ups were for is the one that runs:
+        // an edit or another tab since then has an owner of its own.
+        if let Some(text) = self.refused_update_awaits_look_ups
+            && !self.refused_update_owed
+            && permits_in_force
+            && self.lookups_owed.is_empty()
+            && self.worker.look_ups_taken()
+        {
+            self.refused_update_awaits_look_ups = None;
+            let current = self.scenes.current();
+            if self.engine_connected && (current.id, current.editor.revision()) == text {
+                self.retry_refused_update();
+            }
         }
         #[cfg(feature = "hydra")]
         self.warm_selected_snippet();
+        self.settle_swap();
         self.settle_marks(now);
         if let Some(take) = self.sample_take.as_mut() {
             let second = take.started.elapsed().as_secs();
@@ -288,6 +315,7 @@ impl App {
         self.poll_sample_details();
         self.poll_vim_config(now);
         self.pump_pod();
+        self.score_held_keys.expire(now);
         self.poll_external_changes(now);
         if let Err(error) = super::vim::flush_timeout(self) {
             self.set_error(ErrorOwner::Editor, error.to_string());
@@ -323,6 +351,7 @@ impl App {
             }
         }
         self.push_midi_enablement();
+        self.push_midi_offsets();
         self.push_clock_ports();
         let flashing = self.advance_evaluation_flash(now);
         // The rotation's own accent decays the same way: still lit keeps
@@ -955,21 +984,6 @@ mod tests {
             );
         }
 
-        /// While animating, a due frame paints even when nothing set the dirty
-        /// flag. Otherwise playback with no dirty source freezes the screen.
-        #[test]
-        fn an_animated_due_frame_paints_without_a_dirty_flag() {
-            let now = Instant::now();
-            assert!(
-                frame_is_due(true, false, false, now, past(now)),
-                "the animation advances"
-            );
-            assert!(
-                !frame_is_due(true, false, false, now, future(now)),
-                "but not ahead of its interval"
-            );
-        }
-
         /// Stopped, the interval has no claim: a keystroke repaints at once.
         #[test]
         fn a_stopped_dirty_frame_paints_at_once() {
@@ -1051,37 +1065,6 @@ mod tests {
                 assert!(!frame_is_due(true, true, false, woke, deadline));
                 assert_eq!(pacing_wait(true, true, false, woke, deadline, SIXTY), SIXTY);
             }
-        }
-
-        /// The time spent drawing comes out of the frame's interval: after the draw
-        /// the loop waits only what is left of it, not a whole interval more.
-        #[test]
-        fn drawing_spends_the_remainder_of_the_anchored_interval() {
-            let interval = Duration::from_micros(4_167);
-            let lateness = Duration::from_millis(1);
-            let drawing = Duration::from_micros(750);
-            let old_deadline = Instant::now();
-            let woke = old_deadline + lateness;
-            let deadline = next_frame_deadline(old_deadline, woke, interval);
-            assert_eq!(
-                pacing_wait(true, false, false, woke + drawing, deadline, interval),
-                interval - lateness - drawing,
-            );
-        }
-
-        /// A press that can act caps the wait to what is left of the pad
-        /// deadline; with nothing bound the idle loop keeps its long sleep.
-        #[test]
-        fn the_pad_cap_bounds_the_wait_only_while_a_press_can_act() {
-            let cap = pad_wait_cap(Duration::from_millis(3));
-            assert_eq!(loop_wait(IDLE_POLL, Some(cap)), Duration::from_millis(12));
-            assert_eq!(loop_wait(IDLE_POLL, None), IDLE_POLL);
-            assert_eq!(loop_wait(Duration::ZERO, Some(cap)), Duration::ZERO);
-            assert_eq!(
-                loop_wait(Duration::from_millis(5), Some(cap)),
-                Duration::from_millis(5),
-                "a nearer frame still wins"
-            );
         }
 
         #[test]

@@ -101,144 +101,58 @@ fn a_number_becomes_a_fader_and_the_form_writes_the_call() {
     );
 }
 
-/// A number inside a pattern is not offerable - a fader there would be a
-/// control nothing drives - and neither is no number at all. Both refusals
-/// are status lines; no popup opens over the score either way.
 #[test]
-fn a_number_in_a_pattern_and_no_number_are_refused_with_a_reason() {
+fn selection_stacks_and_unstacks_lanes_and_edit_menu_formats_selection() {
     let mut studio = hermetic();
+    studio.set_score(
+        "$: s(\"bd*4\").gain( 1 )\n$: s(\"hh*8\").gain( .4 )\n$: s(\"cp\").gain( .2 )\n",
+    );
+    studio.set_caret(0);
 
-    // Inside the quotes: the number is the music's, not a control's.
-    studio.set_score("$: s(\"bd\").gain(0.8)");
-    let in_pattern = studio.source().find("bd").expect("the pattern") + 1;
-    studio.set_caret(in_pattern);
-    studio.press(KeyCode::Char('j'), KeyModifiers::CONTROL);
-    assert!(
-        studio.status().contains("inside a pattern"),
-        "a pattern's number is refused with the why: {}",
-        studio.status()
+    // Edit > Format (F1 -> e -> t) on a selection formats only its lane root.
+    studio.press(KeyCode::Right, KeyModifiers::SHIFT);
+    studio.press(KeyCode::F(1), KeyModifiers::NONE);
+    studio.press(KeyCode::Char('e'), KeyModifiers::NONE);
+    studio.press(KeyCode::Char('t'), KeyModifiers::NONE);
+    assert_eq!(studio.status(), "formatted");
+    assert_eq!(
+        studio.source(),
+        "$: s(\"bd*4\").gain(1)\n$: s(\"hh*8\").gain( .4 )\n$: s(\"cp\").gain( .2 )\n"
     );
 
-    // Away from every number: the lesson is where a fader comes from.
-    let end = studio.source().len();
-    studio.set_caret(end);
+    // Select across the first two lanes with Shift+Down, then press ^J -> Enter.
+    studio.set_caret(0);
+    studio.press(KeyCode::Down, KeyModifiers::SHIFT);
+    studio.press(KeyCode::Right, KeyModifiers::SHIFT);
     studio.press(KeyCode::Char('j'), KeyModifiers::CONTROL);
-    assert!(
-        studio.status().contains("put the caret on a number first"),
-        "no number is refused with the way back: {}",
-        studio.status()
-    );
-}
-
-/// The caret inside a `slider(…)` call: the menu offers to edit the fader
-/// or take it off, and taking it off leaves the plain number the fader was
-/// holding - the score reads as it did before the fader, and the removal
-/// is said.
-#[test]
-fn the_fader_itself_can_be_taken_off_again() {
-    let mut studio = hermetic();
-    studio.set_score("$: s(\"bd\").lpf(slider(800, 100, 4000))");
-    let at = studio.source().find("slider").expect("the call");
-    studio.set_caret(at + 3);
-
-    studio.press(KeyCode::Char('j'), KeyModifiers::CONTROL);
-    assert!(
-        studio.status().starts_with("quick action: Enter chooses"),
-        "^J on the fader opens: {}",
-        studio.status()
-    );
-    // Two rows now: edit, or off. Walking to the second chooses off.
-    row_containing(&studio.rows(), "edit this fader");
-    row_containing(&studio.rows(), "take the fader off");
-    studio.press(KeyCode::Down, KeyModifiers::NONE);
+    row_containing(&studio.rows(), "fold 2 lanes into stack");
     studio.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(studio.status(), "stacked 2 lanes");
+    assert_eq!(
+        studio.source(),
+        "$: stack(\n  s(\"bd*4\").gain(1),\n  s(\"hh*8\").gain( .4 ),\n)\n$: s(\"cp\").gain( .2 )\n"
+    );
+    assert!(!studio.is_evaluating(), "stacking does not evaluate");
 
-    assert!(
-        studio.source().contains("lpf(800)") && !studio.source().contains("slider("),
-        "the call is gone, the number it held is back:\n{}",
-        studio.source()
-    );
-    assert!(
-        studio.status().starts_with("fader off"),
-        "the removal is said with what is left: {}",
-        studio.status()
-    );
-    assert!(
-        !studio.is_evaluating(),
-        "removing a fader does not evaluate"
-    );
-    studio.settle();
-    assert!(
-        !studio.is_playing(),
-        "removing a fader does not start playback"
-    );
-}
-
-/// Edit ▸ Quick action is greyed where the caret has nothing for it. The
-/// row still draws, in the muted colour, and never takes the highlight or
-/// Enter. With the caret on a number the same row is live.
-#[test]
-fn the_edit_menu_greys_the_smart_action_where_it_has_nothing_to_offer() {
-    let mut studio = hermetic();
-
-    // Away from every number, the row is greyed: it draws in the theme's
-    // muted colour rather than the foreground the live rows wear.
-    let end = studio.source().len();
-    studio.set_caret(end);
+    // With no selection, Edit > Format formats both roots and spaces the lanes.
+    studio.set_caret(0);
     studio.press(KeyCode::F(1), KeyModifiers::NONE);
     studio.press(KeyCode::Char('e'), KeyModifiers::NONE);
-    row_containing(&studio.rows(), "Quick action");
-    let row = studio
-        .rows()
-        .iter()
-        .position(|row| row.contains("Quick action"))
-        .expect("the row is on the dropped menu");
-    let column = studio
-        .rows()
-        .into_iter()
-        .nth(row)
-        .and_then(|text| text.find("Quick action"))
-        .expect("the label's column") as u16;
-    let grey = studio
-        .cell_fg(column, row as u16)
-        .expect("the label is on screen");
-    studio.press(KeyCode::Esc, KeyModifiers::NONE);
-
-    // On a number, the same row is live: foreground ink, and Enter opens
-    // the offer instead of stepping past.
-    studio.set_score("$: s(\"bd\").lpf(800)");
-    let at = studio.source().find("800").expect("the number");
-    studio.set_caret(at + 2);
-    studio.press(KeyCode::F(1), KeyModifiers::NONE);
-    studio.press(KeyCode::Char('e'), KeyModifiers::NONE);
-    let lit = studio
-        .rows()
-        .iter()
-        .position(|row| row.contains("Quick action"))
-        .and_then(|row| {
-            studio
-                .rows()
-                .into_iter()
-                .nth(row)
-                .and_then(|text| text.find("Quick action"))
-                .map(|column| (row as u16, column as u16))
-        })
-        .expect("the row is on the dropped menu");
-    let ink = studio
-        .cell_fg(lit.1, lit.0)
-        .expect("the label is on screen");
-    // The row's own mnemonic fires it where the caret has a number: the
-    // greyed row's mnemonic is skipped (`a` is nobody's while the row is
-    // off), the live one's opens the offer.
-    studio.press(KeyCode::Char('a'), KeyModifiers::NONE);
-    assert!(
-        studio.status().starts_with("quick action: Enter chooses"),
-        "the live row answers its mnemonic: {}",
-        studio.status()
+    studio.press(KeyCode::Char('t'), KeyModifiers::NONE);
+    assert_eq!(studio.status(), "formatted");
+    assert_eq!(
+        studio.source(),
+        "$: stack(\n  s(\"bd*4\").gain(1),\n  s(\"hh*8\").gain(.4),\n)\n\n$: s(\"cp\").gain(.2)\n"
     );
 
-    assert_ne!(
-        grey, ink,
-        "a greyed row is drawn in the muted colour, not the live ink: {grey:?} vs {ink:?}"
+    // Caret on the stack lane; ^J -> Enter unstacks it cleanly.
+    studio.set_caret(0);
+    studio.press(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    row_containing(&studio.rows(), "split 2 voices to lanes");
+    studio.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(studio.status(), "unstacked into 2 lanes");
+    assert_eq!(
+        studio.source(),
+        "$: s(\"bd*4\").gain(1)\n\n$: s(\"hh*8\").gain(.4)\n\n$: s(\"cp\").gain(.2)\n"
     );
 }

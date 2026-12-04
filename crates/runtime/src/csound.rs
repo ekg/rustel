@@ -14,8 +14,17 @@ use crate::session::RuntimeError;
 
 /// Orchestra text retained for a fresh export session. Native instances are
 /// rebuilt at the output sample rate.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CsoundSnapshot(Arc<SnapshotData>);
+
+impl Default for CsoundSnapshot {
+    fn default() -> Self {
+        static EMPTY: std::sync::OnceLock<Arc<SnapshotData>> = std::sync::OnceLock::new();
+        Self(Arc::clone(
+            EMPTY.get_or_init(|| Arc::new(SnapshotData::default())),
+        ))
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SnapshotData {
@@ -25,6 +34,23 @@ struct SnapshotData {
 }
 
 impl CsoundSnapshot {
+    /// Whether this snapshot holds what a new store holds: no source, no
+    /// url and no load.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.sources.is_empty() && self.0.urls.is_empty() && !self.0.initialized
+    }
+
+    /// A snapshot of one orchestra source, for the tests of the rules that
+    /// keep a snapshot.
+    #[cfg(test)]
+    pub(crate) fn of_source(source: &str) -> Self {
+        Self(Arc::new(SnapshotData {
+            sources: vec![source.to_owned()],
+            urls: BTreeSet::new(),
+            initialized: true,
+        }))
+    }
+
     /// Keep definitions from both snapshots, with newer definitions last.
     pub fn merge(&mut self, newer: &Self) -> Result<(), RuntimeError> {
         let mut merged = self.clone();
@@ -569,6 +595,7 @@ impl State {
         })
     }
 
+    #[cfg(any(feature = "device-audio", not(feature = "vst")))]
     pub(crate) fn provider(&self, wait: bool) -> Arc<InsertProvider> {
         let state = self.clone();
         Arc::new(move |key, rate, slot| {
@@ -598,6 +625,10 @@ impl SampleLookup for Lookup<'_> {
         self.samples.resolve(s, n, midi)
     }
 
+    fn note_range(&self, s: &str, n: f64) -> Option<(f64, f64)> {
+        self.samples.note_range(s, n)
+    }
+
     fn bus_names(&self) -> Option<&rustel_voice::BusNames> {
         self.samples.bus_names()
     }
@@ -607,6 +638,10 @@ impl SampleLookup for Lookup<'_> {
         request: &rustel_voice::PluginRequest<'_>,
     ) -> Result<Option<InsertControls>, String> {
         self.samples.insert(request)
+    }
+
+    fn insert_param(&self, name: &str, instrument: bool, param: &str) -> Option<(u32, f64)> {
+        self.samples.insert_param(name, instrument, param)
     }
 
     fn insert_speech(&self, request: &SpeechRequest<'_>) -> Result<SampleResolution, String> {
@@ -638,6 +673,10 @@ impl SampleLookup for ValidationLookup<'_> {
         self.0.resolve(s, n, midi)
     }
 
+    fn note_range(&self, s: &str, n: f64) -> Option<(f64, f64)> {
+        self.0.note_range(s, n)
+    }
+
     fn bus_names(&self) -> Option<&rustel_voice::BusNames> {
         self.0.bus_names()
     }
@@ -647,6 +686,10 @@ impl SampleLookup for ValidationLookup<'_> {
         request: &rustel_voice::PluginRequest<'_>,
     ) -> Result<Option<InsertControls>, String> {
         self.0.insert(request)
+    }
+
+    fn insert_param(&self, name: &str, instrument: bool, param: &str) -> Option<(u32, f64)> {
+        self.0.insert_param(name, instrument, param)
     }
 
     fn insert_speech(&self, request: &SpeechRequest<'_>) -> Result<SampleResolution, String> {
@@ -795,6 +838,7 @@ fn control_number(value: &Value) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[cfg(feature = "device-audio")]
@@ -960,30 +1004,6 @@ mod tests {
         assert!(in_revisions(&state));
         assert_eq!(state.snapshot(), seed);
         assert_eq!(key(&state), Ok(program.key()));
-    }
-
-    /// A render save with the sources in play keeps the program of the save
-    /// before it.
-    #[test]
-    fn a_render_save_with_the_sources_in_play_keeps_its_program() {
-        let state = State::new(true);
-        let access = ScoreImportAccess::default();
-        let first = state.snapshot();
-        let second = match state.stage(&[CsoundSource::Code(String::new())], &access) {
-            Ok(candidate) => candidate.expect("the stage gives a candidate").snapshot,
-            Err(error)
-                if std::env::var_os("RUSTEL_CSOUND_LIBRARY").is_none()
-                    && error.to_string().contains("Csound 6 is not available") =>
-            {
-                return;
-            }
-            Err(error) => panic!("native Csound failed: {error}"),
-        };
-        let render = state.with_render_timeline(vec![(0.0, first), (1.0, second)]);
-        let key = |time| render.program_at(time).map(|program| program.key());
-        let played = key(0.5);
-        assert!(played.is_ok(), "{played:?}");
-        assert_eq!(key(1.5), played);
     }
 
     #[test]

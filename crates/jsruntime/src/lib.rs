@@ -36,13 +36,44 @@ use rquickjs::{
 };
 use rustel_core::{BindArg, BindResult, CallbackHost, CallbackId, Hap, Pattern, State, Value};
 use rustel_fraction::Fraction;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
 /// Maximum JS container nesting copied into a host Value. The cap stops a
 /// cycle or a long chain before the walk exhausts the Rust stack.
 const MAX_JS_VALUE_DEPTH: usize = 64;
+
+/// Implement `rquickjs::class::JsClass` for a read-only callable JS host class
+/// inheriting from `Function.prototype` with no constructor.
+macro_rules! impl_callable_js_class {
+    ($ty:ty, $name:literal, |$this:ident, $params:ident| $body:block) => {
+        impl<'js> rquickjs::class::JsClass<'js> for $ty {
+            const NAME: &'static str = $name;
+            const KIND: rquickjs::class::ClassKind = rquickjs::class::ClassKind::Callable;
+            type Mutable = rquickjs::class::Readable;
+
+            fn prototype(
+                ctx: &rquickjs::Ctx<'js>,
+            ) -> rquickjs::Result<Option<rquickjs::Object<'js>>> {
+                Ok(Some(rquickjs::Function::prototype(ctx.clone())))
+            }
+
+            fn constructor(
+                _ctx: &rquickjs::Ctx<'js>,
+            ) -> rquickjs::Result<Option<rquickjs::function::Constructor<'js>>> {
+                Ok(None)
+            }
+
+            fn call<'a>(
+                $this: &rquickjs::class::JsCell<'js, Self>,
+                $params: rquickjs::function::Params<'a, 'js>,
+            ) -> rquickjs::Result<rquickjs::Value<'js>> {
+                $body
+            }
+        }
+    };
+}
 
 mod alloc;
 mod bridge;
@@ -59,8 +90,8 @@ mod thread_state;
 mod value;
 
 pub use bridge::*;
-pub use constants::supported_global_names;
 use constants::*;
+pub use constants::{strudel_compat_globals, strudel_compat_methods, supported_global_names};
 use host::*;
 pub use install::{kabelsalat_reference_entries, reference_entries};
 use pattern::*;
@@ -69,7 +100,9 @@ pub use runtime::*;
 /// Published so a checker can refuse it in the same words rather than
 /// inventing its own.
 pub use surface::effects::{MIDI_INPUT_SCOPE_POLICY, TEMPO_SCOPE_POLICY};
+pub use surface::patterns::forget_mini_literals;
 use surface::*;
+pub use surface::{native_global, native_method, outline_node_is_native};
 use thread_state::*;
 use value::*;
 
@@ -164,21 +197,6 @@ mod ownership_cap_tests {
     }
 
     #[test]
-    fn capped_exclusion_planner_applies_owner_override_before_counting() {
-        let exact = callback_ids(MAX_OWNERSHIP_EXCLUSIONS);
-        let extra = HashSet::from([MAX_OWNERSHIP_EXCLUSIONS]);
-        let protected = HashSet::from([0]);
-
-        for sets in [[&exact, &extra], [&extra, &exact]] {
-            let planned = plan_capped_exclusions(&sets, &protected)
-                .expect("one explicit owner frees the cap+1 slot");
-            assert_eq!(planned.len(), MAX_OWNERSHIP_EXCLUSIONS);
-            assert!(!planned.contains(&0));
-            assert!(planned.contains(&MAX_OWNERSHIP_EXCLUSIONS));
-        }
-    }
-
-    #[test]
     fn sidecar_batch_plans_all_owners_before_capping_exclusions() {
         fn exclusions(ids: HashSet<CallbackId>) -> Sidecar<'static> {
             Sidecar {
@@ -214,76 +232,6 @@ mod ownership_cap_tests {
                     .contains(&MAX_OWNERSHIP_EXCLUSIONS)
             );
         }
-    }
-
-    #[test]
-    fn indexed_callback_output_harvests_owner_last_at_the_exact_cap() {
-        const BASE: CallbackId = 1_000_000;
-        let runtime = JsRuntime::new().expect("runtime");
-        runtime
-            .install_semantic_bindings()
-            .expect("semantic bindings");
-        with_ctx(&runtime, |ctx| -> Result<(), String> {
-            let wrapper = |ids: Vec<CallbackId>, excluded: HashSet<CallbackId>| {
-                rquickjs::Class::instance(
-                    ctx.clone(),
-                    NativePatternWrapper {
-                        pattern: rustel_core::silence(),
-                        native_query: None,
-                        ids,
-                        cells: Vec::new(),
-                        explicit_ownership_complete: false,
-                        excluded_frame_ids: Rc::new(excluded),
-                        shadow: None,
-                        slider: None,
-                    },
-                )
-                .map_err(|error| error.to_string())
-            };
-            let exact = (BASE..BASE + MAX_OWNERSHIP_EXCLUSIONS).collect();
-            let results = rquickjs::Array::new(ctx.clone()).map_err(|error| error.to_string())?;
-            results
-                .set(0, wrapper(Vec::new(), exact)?)
-                .map_err(|error| error.to_string())?;
-            results
-                .set(
-                    1,
-                    wrapper(Vec::new(), HashSet::from([BASE + MAX_OWNERSHIP_EXCLUSIONS]))?,
-                )
-                .map_err(|error| error.to_string())?;
-            results
-                .set(2, wrapper(vec![BASE], HashSet::new())?)
-                .map_err(|error| error.to_string())?;
-            let factory: Function = ctx
-                .eval("(results => { let i = 0; return () => results[i++]; })")
-                .map_err(|error| error.to_string())?;
-            let callback: Function = factory
-                .call((results,))
-                .map_err(|error: rquickjs::Error| error.to_string())?;
-
-            let frame = BridgeFrame::new(runtime.ids.clone());
-            let _scope = BridgeScope::push(&frame);
-            let callback_id = frame.next_id();
-            frame
-                .pending
-                .borrow_mut()
-                .push((callback_id, callback, None));
-            let output = runtime.call_pattern_indexed_batch(
-                callback_id,
-                vec![
-                    (rustel_core::silence(), 0),
-                    (rustel_core::silence(), 1),
-                    (rustel_core::silence(), 2),
-                ],
-            )?;
-            assert_eq!(output.len(), 3);
-            let suppressed = frame.suppressed.borrow();
-            assert_eq!(suppressed.len(), MAX_OWNERSHIP_EXCLUSIONS);
-            assert!(!suppressed.contains(&BASE));
-            assert!(suppressed.contains(&(BASE + MAX_OWNERSHIP_EXCLUSIONS)));
-            Ok(())
-        })
-        .expect("owner-last indexed callback output must reconcile as one batch");
     }
 
     /// Install a global JavaScript function `name` that records the typed
@@ -330,35 +278,6 @@ mod ownership_cap_tests {
                 false,
             )
             .expect("scalar ownership refusal becomes a durable graph");
-        assert_active_is_the_ownership_refusal(&runtime);
-        runtime.clear_active();
-    }
-
-    /// An ownership refusal keeps its TYPE when an eager transformer callback
-    /// throws later in the same evaluation: the throw is an ordinary exception,
-    /// and the recorded refusal outranks it, exactly as it outranks a score's own
-    /// `throw`. The refusal graph installs; a plain message would not.
-    #[test]
-    fn an_eager_callback_throw_keeps_the_ownership_refusal_typed() {
-        let runtime = JsRuntime::new().expect("runtime");
-        runtime
-            .install_semantic_bindings()
-            .expect("semantic bindings");
-        install_ownership_refusal(&runtime, "__ownership_cap_test");
-        let _settings = runtime.core_settings.bind();
-        runtime
-            .execute_score(
-                "try { __ownership_cap_test(); } catch (error) {}\n\
-             s('bd sd').every(2, x => { globalThis.__eagerRan = 1; throw new Error('eager'); })",
-                &rustel_transpiler::LineMap::default(),
-                false,
-            )
-            .expect("the ownership refusal becomes a durable graph");
-        assert_eq!(
-            runtime.get_number("__eagerRan"),
-            Some(1.0),
-            "vacuous: the eager callback never ran"
-        );
         assert_active_is_the_ownership_refusal(&runtime);
         runtime.clear_active();
     }

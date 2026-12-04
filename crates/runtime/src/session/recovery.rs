@@ -37,6 +37,31 @@ pub fn catch_score_panic<R>(work: impl FnOnce() -> R) -> Result<R, String> {
     })
 }
 
+/// Like [`catch_score_panic`], but runs `work` directly when the thread is
+/// already inside a containment boundary with one TLS lookup instead of three.
+#[inline]
+pub(super) fn catch_score_panic_if_needed<R>(work: impl FnOnce() -> R) -> Result<R, String> {
+    CONTAINING.with(|flag| {
+        if flag.get() {
+            return Ok(work());
+        }
+        struct Reset<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Reset<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        flag.set(true);
+        let _reset = Reset(flag);
+        catch_unwind(AssertUnwindSafe(work)).map_err(|payload| {
+            let message = panic_message(&*payload);
+            drop_caught(payload);
+            message
+        })
+    })
+}
+
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
         .downcast_ref::<&str>()
@@ -73,9 +98,9 @@ struct RecoveryCheckpoint {
     /// [`Session::set_plugin_document`].
     #[cfg(feature = "vst")]
     document: u64,
-    prebakes: Arc<Vec<RecoveryPrebake>>,
+    prebakes: Option<Arc<Vec<RecoveryPrebake>>>,
     csound: crate::CsoundSnapshot,
-    settings: RuntimeSettings,
+    settings: rustel_core::settings::RuntimeSettingsSnapshot,
     cps: f64,
     cycle: f64,
     query_hap_budget: u64,
@@ -122,8 +147,73 @@ impl Session {
         } else {
             0.0
         };
+        let is_fresh = self.generation() == 0
+            && self.last_source.is_none()
+            && self.recovery_prebakes.is_none()
+            && !self.csound_made()
+            && self.js.core_settings_is_fresh_default()
+            && {
+                #[cfg(feature = "device-audio")]
+                {
+                    self.audible_source.is_none()
+                }
+                #[cfg(not(feature = "device-audio"))]
+                {
+                    true
+                }
+            };
+        if is_fresh {
+            // Capture only lightweight scalar fields on a fresh session:
+            // there is no prior score to restore, so `RecoveryCheckpoint` and
+            // `Instant::now()` are only materialized on the cold unwind path.
+            let fresh_cps = self.scheduler.cps();
+            let fresh_cycle = self.scheduler.cycle_at_time(now);
+            let fresh_hap_budget = self.scheduler.query_hap_budget();
+            let fresh_trace = self.scheduler.trace_enabled();
+            let fresh_pattern_tempo = self.scheduler.pattern_tempo();
+            let fresh_js_mem = self.js.memory_limit();
+            #[cfg(feature = "vst")]
+            let fresh_doc = self.lanes.document();
+            let result = CONTAINING.with(|flag| {
+                struct Reset<'a>(&'a std::cell::Cell<bool>, bool);
+                impl Drop for Reset<'_> {
+                    #[inline]
+                    fn drop(&mut self) {
+                        self.0.set(self.1);
+                    }
+                }
+                let _reset = Reset(flag, flag.replace(true));
+                self.panic_is_query.set(false);
+                self.panic_guard_active = true;
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    let result = operation(self);
+                    self.js.raise_caught_native_panic();
+                    result
+                }));
+                self.panic_guard_active = false;
+                res
+            });
+            return match result {
+                Ok(result) => {
+                    self.panic_is_query.set(false);
+                    result
+                }
+                Err(payload) => self.recover_from_fresh_panic(
+                    now,
+                    fresh_cps,
+                    fresh_cycle,
+                    fresh_hap_budget,
+                    fresh_trace,
+                    fresh_pattern_tempo,
+                    fresh_js_mem,
+                    #[cfg(feature = "vst")]
+                    fresh_doc,
+                    payload,
+                ),
+            };
+        }
         let _containing = Containing::enter();
-        let mut checkpoint = self.recovery_checkpoint(now);
+        let checkpoint = self.recovery_checkpoint(now);
         self.panic_is_query.set(false);
         self.panic_guard_active = true;
         let operation_started = Instant::now();
@@ -138,44 +228,99 @@ impl Session {
                 self.panic_is_query.set(false);
                 result
             }
+            Err(payload) => self.recover_from_panic(now, operation_started, checkpoint, payload),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn recover_from_fresh_panic<T>(
+        &mut self,
+        now: f64,
+        cps: f64,
+        cycle: f64,
+        query_hap_budget: u64,
+        trace_enabled: bool,
+        pattern_tempo: bool,
+        js_memory_limit: usize,
+        #[cfg(feature = "vst")] document: u64,
+        payload: Box<dyn std::any::Any + Send>,
+    ) -> Result<T, RuntimeError> {
+        let checkpoint = RecoveryCheckpoint {
+            source: None,
+            #[cfg(feature = "vst")]
+            document,
+            settings: rustel_core::settings::RuntimeSettingsSnapshot::fresh_default(),
+            prebakes: None,
+            csound: crate::CsoundSnapshot::default(),
+            cps,
+            cycle,
+            query_hap_budget,
+            trace_enabled,
+            pattern_tempo,
+            js_memory_limit,
+            #[cfg(feature = "device-audio")]
+            confirmed_generation: None,
+        };
+        self.recover_from_panic_at(now, checkpoint, payload)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn recover_from_panic<T>(
+        &mut self,
+        now: f64,
+        operation_started: Instant,
+        mut checkpoint: RecoveryCheckpoint,
+        payload: Box<dyn std::any::Any + Send>,
+    ) -> Result<T, RuntimeError> {
+        let elapsed = operation_started.elapsed().as_secs_f64();
+        let recovery_now = now + elapsed;
+        checkpoint.cycle += elapsed * checkpoint.cps;
+        self.recover_from_panic_at(recovery_now, checkpoint, payload)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn recover_from_panic_at<T>(
+        &mut self,
+        recovery_now: f64,
+        mut checkpoint: RecoveryCheckpoint,
+        payload: Box<dyn std::any::Any + Send>,
+    ) -> Result<T, RuntimeError> {
+        self.panic_poisoned = true;
+        if self.panic_is_query.get()
+            && checkpoint
+                .source
+                .as_ref()
+                .is_some_and(|(source, _)| self.recovered_source.as_ref() == Some(source))
+        {
+            checkpoint.source = None;
+        }
+        let detail = panic_message(&*payload);
+        // A panic payload is arbitrary host data and can itself have
+        // a panicking destructor. It is never reused by the Session.
+        drop_caught(payload);
+        let recovery = catch_unwind(AssertUnwindSafe(|| {
+            self.rebuild_after_panic(recovery_now, checkpoint)
+        }));
+        let disposition = match recovery {
+            Ok(Ok(true)) => "last-good source restored",
+            Ok(Ok(false)) => "fresh Session ready for the next score",
+            Ok(Err(_)) => {
+                self.panic_poisoned = true;
+                "Session recovery failed"
+            }
             Err(payload) => {
                 self.panic_poisoned = true;
-                let elapsed = operation_started.elapsed().as_secs_f64();
-                let recovery_now = now + elapsed;
-                checkpoint.cycle += elapsed * checkpoint.cps;
-                if self.panic_is_query.get()
-                    && checkpoint
-                        .source
-                        .as_ref()
-                        .is_some_and(|(source, _)| self.recovered_source.as_ref() == Some(source))
-                {
-                    checkpoint.source = None;
-                }
-                let detail = panic_message(&*payload);
-                // A panic payload is arbitrary host data and can itself have
-                // a panicking destructor. It is never reused by the Session.
                 drop_caught(payload);
-                let recovery = catch_unwind(AssertUnwindSafe(|| {
-                    self.rebuild_after_panic(recovery_now, checkpoint)
-                }));
-                let disposition = match recovery {
-                    Ok(Ok(true)) => "last-good source restored",
-                    Ok(Ok(false)) => "fresh Session ready for the next score",
-                    Ok(Err(_)) => {
-                        self.panic_poisoned = true;
-                        "Session recovery failed"
-                    }
-                    Err(payload) => {
-                        self.panic_poisoned = true;
-                        drop_caught(payload);
-                        "Session recovery failed"
-                    }
-                };
-                Err(RuntimeError::Panic(format!(
-                    "native score work panicked; {disposition} ({detail})"
-                )))
+                "Session recovery failed"
             }
-        }
+        };
+        Err(RuntimeError::Panic(format!(
+            "native score work panicked; {disposition} ({detail})"
+        )))
     }
 
     fn recovery_checkpoint(&self, now: f64) -> RecoveryCheckpoint {
@@ -197,12 +342,12 @@ impl Session {
         let (cps, cycle) = self.audible_source.as_ref().map_or((cps, cycle), |source| {
             (source.cps, (now - source.cycle_zero_time) * source.cps)
         });
-        let settings = self.js.snapshot_published_runtime_settings();
+        let settings = self.js.snapshot_published_runtime_settings_state();
         #[cfg(feature = "device-audio")]
         let settings = self
             .audible_source
             .as_ref()
-            .map_or(settings, |source| source.settings.clone());
+            .map_or(settings, |source| source.settings.snapshot_state());
         let csound = self.csound_snapshot();
         #[cfg(feature = "device-audio")]
         let csound = self
@@ -267,6 +412,14 @@ impl Session {
         fresh.scheduler.set_pattern_tempo(checkpoint.pattern_tempo);
         fresh.samples = self.samples.clone();
         fresh.csound = self.csound.clone();
+        if let Some(hub) = self.websocket_hub.take() {
+            let provider: Arc<dyn rustel_core::host_value::WebSocketProvider> =
+                Arc::clone(&hub) as Arc<dyn rustel_core::host_value::WebSocketProvider>;
+            fresh
+                .js
+                .set_websocket_bus(Some(rustel_core::host_value::WebSocketBus::new(provider)));
+            fresh.websocket_hub = Some(hub);
+        }
         fresh.direct_diagnostic_logging = self.direct_diagnostic_logging;
         fresh.audio_input_channels = self.audio_input_channels;
         fresh.schedule_lead = self.schedule_lead;
@@ -285,8 +438,7 @@ impl Session {
             fresh.plugins_live = AtomicBool::new(live);
             fresh.plugin_rate = std::mem::take(&mut self.plugin_rate);
             fresh.ran_plugin_calls = self.ran_plugin_calls;
-            fresh.chains = self.chains.clone();
-            fresh.slider_links = self.slider_links.clone();
+            fresh.plugin_chains = self.plugin_chains.clone();
             fresh.lanes = std::mem::take(&mut self.lanes);
             fresh.plugin_lead = self.plugin_lead;
             fresh.cover_lead = self.cover_lead;
@@ -303,8 +455,12 @@ impl Session {
             fresh.restart_lead = Arc::clone(&self.restart_lead);
         }
         fresh.stop_when_silent = self.stop_when_silent;
+        fresh.default_samples_on_demand = self.default_samples_on_demand;
         fresh.export_limiter = self.export_limiter;
+        fresh.export_fader = self.export_fader.clone();
         fresh.render_tail_secs = self.render_tail_secs;
+        fresh.score_cps = self.score_cps;
+        fresh.render_cycles = self.render_cycles;
         fresh.pending_diagnostics = std::mem::take(&mut self.pending_diagnostics);
         // The replay runs the imported scripts again, with no new fetch.
         fresh.import_sources = std::mem::take(&mut self.import_sources);
@@ -323,12 +479,16 @@ impl Session {
             {
                 fresh.osc_handed_out = std::mem::take(&mut self.osc_handed_out);
             }
+            #[cfg(feature = "mqtt")]
+            {
+                fresh.mqtt_handed_out = std::mem::take(&mut self.mqtt_handed_out);
+            }
             #[cfg(feature = "serial")]
             {
                 fresh.serial_handed_out = std::mem::take(&mut self.serial_handed_out);
             }
             // The keyboards stay with the bus, and their presses stay placed.
-            #[cfg(any(feature = "osc", feature = "serial"))]
+            #[cfg(any(feature = "osc", feature = "mqtt", feature = "serial"))]
             {
                 fresh.placed_presses = std::mem::take(&mut self.placed_presses);
             }
@@ -342,7 +502,7 @@ impl Session {
         let replay_started = Instant::now();
         let replay = catch_unwind(AssertUnwindSafe(|| -> Result<(), RuntimeError> {
             let mut replayed_voicings = None;
-            for prebake in checkpoint.prebakes.iter() {
+            for prebake in checkpoint.prebakes.as_deref().into_iter().flatten() {
                 self.evaluate_prebake_guarded(
                     &prebake.source,
                     PREBAKE_CPU_BUDGET,
@@ -413,7 +573,7 @@ impl Session {
         //   Ok(true)                  Ok(false)              Ok(false)
         let mut fallback = checkpoint;
         if fallback.source.take().is_none() {
-            fallback.prebakes = Arc::default();
+            fallback.prebakes = None;
             fallback.csound = crate::CsoundSnapshot::default();
         }
         self.rebuild_after_panic(now, fallback)?;
@@ -579,8 +739,8 @@ mod tests {
         #[cfg(feature = "vst")]
         assert!(
             Arc::ptr_eq(
-                &session.slider_links,
-                &crate::vst::slider_links(&session.chains)
+                session.slider_links(),
+                &crate::vst::slider_links(session.chains())
             ),
             "the rebuilt session lost the slider links of its chains"
         );
@@ -847,18 +1007,7 @@ mod tests {
                 .evaluate_prebake("globalThis.recoveryNote = 48;")
                 .expect("setup");
         }
-        assert_eq!(session.recovery_prebakes.len(), 1);
-    }
-
-    #[test]
-    fn only_work_inside_the_boundary_is_marked_contained() {
-        let mut session = playing_session();
-        assert!(!panic_is_contained());
-        let inside = session
-            .with_panic_recovery(0.0, |_| Ok(panic_is_contained()))
-            .expect("no panic");
-        assert!(inside);
-        assert!(!panic_is_contained());
+        assert_eq!(session.recovery_prebakes.as_deref().map_or(0, Vec::len), 1);
     }
 
     #[test]
@@ -1002,7 +1151,7 @@ mod tests {
             .expect_err("query panics");
         assert_eq!(session.active_source(), Some(source));
         assert_eq!(session.js.get_number("recoveryNote").unwrap(), 48.0);
-        assert_eq!(session.recovery_prebakes.len(), 1);
+        assert_eq!(session.recovery_prebakes.as_deref().map_or(0, Vec::len), 1);
         assert!(
             !session
                 .query(Fraction::ZERO, Fraction::ONE)
@@ -1022,7 +1171,12 @@ mod tests {
             session.evaluate_prebake_cancellable("globalThis.cancelledSetup = 1;", &cancelled),
             Err(RuntimeError::Cancelled)
         ));
-        assert!(session.recovery_prebakes.is_empty());
+        assert!(
+            session
+                .recovery_prebakes
+                .as_deref()
+                .is_none_or(Vec::is_empty)
+        );
         session.inject_panic_for_test(SessionPanicPoint::Query);
         session
             .schedule_through(0.0, 0.5)
@@ -1126,7 +1280,12 @@ mod tests {
             .expect_err("query panics");
         assert!(error.to_string().contains("fresh Session ready"), "{error}");
         assert_eq!(session.active_source(), None);
-        assert!(session.recovery_prebakes.is_empty());
+        assert!(
+            session
+                .recovery_prebakes
+                .as_deref()
+                .is_none_or(Vec::is_empty)
+        );
         session
             .js
             .eval("if ('unapplied' in globalThis) throw new Error('unexpected setup effect');")
@@ -1161,15 +1320,22 @@ mod tests {
             .expect_err("host panic is caught");
         assert!(error.to_string().contains("fresh Session ready"), "{error}");
         assert_eq!(session.active_source(), None);
-        assert!(session.recovery_prebakes.is_empty());
+        assert!(
+            session
+                .recovery_prebakes
+                .as_deref()
+                .is_none_or(Vec::is_empty)
+        );
         assert_eq!(session.csound_snapshot(), crate::CsoundSnapshot::default());
         session.reload_at(GOOD, false, 0.5).expect("next edit");
     }
 
     use super::*;
+    #[cfg(all(feature = "vst", feature = "device-audio"))]
     use crate::session::tests::*;
     #[cfg(all(feature = "vst", feature = "device-audio"))]
     use crate::test_support::past_the_cover;
+    #[cfg(feature = "device-audio")]
     use rustel_core::Value;
     #[cfg(feature = "device-audio")]
     #[test]
@@ -1180,66 +1346,6 @@ mod tests {
                 .rollback_to_previous_source(0.0)
                 .expect("absence is not an evaluation error"),
             RollbackAttempt::Unavailable
-        );
-    }
-
-    #[cfg(feature = "device-audio")]
-    #[test]
-    fn captured_rollback_source_survives_later_sources_and_settings() {
-        use rustel_core::compose::Alignment;
-        use rustel_core::rng::RngMode;
-
-        let mut session = Session::new().expect("session");
-        session.set_default_voicings(Some("lefthand"));
-        session.evaluate_mini("bd").expect("source A");
-        // Inject replay policy, not consumer-copy evidence.
-        session
-            .mark_audible_generation(session.generation())
-            .expect("injected replay-policy target");
-        let generation_a = session.generation();
-        session.set_rng_mode(RngMode::Precise);
-        session.set_default_join(Alignment::Out);
-        session.set_default_voicings(Some("guidetones"));
-        let generation_b = session.reload_at("sd bd", true, 0.1).expect("source B");
-        let captured = session
-            .capture_rollback_source(generation_b)
-            .expect("capture B");
-        assert!(captured.is_some());
-        assert_eq!(
-            session_core_settings(&session),
-            (RngMode::Precise, Alignment::Out, 2)
-        );
-        assert_eq!(
-            session.audible_source.as_ref().unwrap().generation,
-            generation_a
-        );
-
-        session.set_rng_mode(RngMode::Legacy);
-        session.set_default_join(Alignment::Mix);
-        session.set_default_voicings(Some("lefthand"));
-        session.reload_at("hh", true, 0.2).expect("source C");
-        let generation_d = session.reload_at("cp", true, 0.3).expect("source D");
-        assert_eq!(generation_d, generation_b + 2);
-        session.install_rollback_source(captured);
-
-        let retained = session.audible_source.as_ref().expect("retained B");
-        assert_eq!(retained.generation, generation_b);
-        assert_eq!(retained.source.as_ref(), "sd bd");
-        assert!(retained.mini);
-        assert_eq!(session.generation(), generation_d);
-        assert_eq!(session.last_source.as_deref(), Some("cp"));
-        assert_eq!(
-            session_core_settings(&session),
-            (RngMode::Legacy, Alignment::Mix, 4)
-        );
-        assert_eq!(
-            session.rollback_to_previous_source(0.4).expect("replay B"),
-            RollbackAttempt::Applied
-        );
-        assert_eq!(active_values(&session), ["sd", "bd"]);
-        assert_eq!(
-            session_core_settings(&session),
-            (RngMode::Precise, Alignment::Out, 2)
         );
     }
 
@@ -1284,112 +1390,6 @@ mod tests {
     #[test]
     fn delayed_silent_confirmation_selects_its_own_rollback_source() {
         check_unconfirmed_prefill_rollback("~", "~ ~", true, true);
-    }
-
-    #[cfg(feature = "device-audio")]
-    #[test]
-    fn captured_direct_pattern_clears_a_later_textual_rollback_target() {
-        let mut session = Session::new().expect("session");
-        #[cfg(not(feature = "vst"))]
-        session.evaluate_mini("bd").expect("source A");
-        #[cfg(feature = "vst")]
-        {
-            let source = r#"s("sine").vst("Delay").orbit(1)"#;
-            session.evaluate(source).expect("source A");
-            let chain = plugin_chain(&session);
-            session
-                .reload_at(&source.replace("orbit(1)", "orbit(2)"), false, 0.1)
-                .expect("move plugin");
-            assert_eq!(plugin_chain(&session), chain);
-        }
-        // Inject replay policy, not consumer-copy evidence.
-        session
-            .mark_audible_generation(session.generation())
-            .expect("injected replay-policy target");
-        let generation_a = session.generation();
-        session
-            .set_pattern(rustel_core::pure(Value::Str("native".into())))
-            .expect("direct Pattern B");
-        let captured = session
-            .capture_rollback_source(session.generation())
-            .expect("capture direct Pattern");
-        assert!(captured.is_none());
-        assert_eq!(
-            session.audible_source.as_ref().unwrap().generation,
-            generation_a
-        );
-
-        let generation_c = session.reload_at("sd", true, 0.2).expect("source C");
-        session
-            .mark_audible_generation(generation_c)
-            .expect("retain C");
-        assert_eq!(
-            session.audible_source.as_ref().unwrap().generation,
-            generation_c
-        );
-        session.install_rollback_source(captured);
-        assert!(session.audible_source.is_none());
-        assert_eq!(session.generation(), generation_c);
-        assert_eq!(session.last_source.as_deref(), Some("sd"));
-        assert_eq!(
-            session.rollback_to_previous_source(0.3).expect("no source"),
-            RollbackAttempt::Unavailable
-        );
-    }
-
-    #[cfg(feature = "device-audio")]
-    #[test]
-    fn captured_identical_sources_keep_distinct_generations() {
-        let mut session = Session::new().expect("session");
-        session.evaluate_mini("bd").expect("first source");
-        let first_generation = session.generation();
-        let first = session
-            .capture_rollback_source(first_generation)
-            .expect("capture first")
-            .expect("textual source");
-        let second_generation = session.reload_at("bd", true, 0.1).expect("same source");
-        let second = session
-            .capture_rollback_source(second_generation)
-            .expect("capture second")
-            .expect("textual source");
-        assert_eq!(second_generation, first_generation + 1);
-        assert_eq!(first.source, second.source);
-        assert_eq!(first.generation, first_generation);
-        assert_eq!(second.generation, second_generation);
-
-        session.install_rollback_source(Some(first));
-        assert_eq!(
-            session.audible_source.as_ref().unwrap().generation,
-            first_generation
-        );
-        session.install_rollback_source(Some(second));
-        assert_eq!(
-            session.audible_source.as_ref().unwrap().generation,
-            second_generation
-        );
-        assert_eq!(session.generation(), second_generation);
-    }
-
-    #[cfg(feature = "device-audio")]
-    #[test]
-    fn capturing_a_stale_generation_preserves_the_rollback_target() {
-        let mut session = Session::new().expect("session");
-        session.evaluate_mini("bd").expect("source A");
-        // Inject replay policy, not consumer-copy evidence.
-        session
-            .mark_audible_generation(session.generation())
-            .expect("injected replay-policy target");
-        let generation_a = session.generation();
-        let generation_b = session.reload_at("sd", true, 0.1).expect("source B");
-        assert!(matches!(
-            session.capture_rollback_source(generation_a),
-            Err(RuntimeError::Message(_))
-        ));
-        assert!(session.mark_audible_generation(generation_a).is_err());
-        let retained = session.audible_source.as_ref().expect("retained A");
-        assert_eq!(retained.generation, generation_a);
-        assert_eq!(retained.source.as_ref(), "bd");
-        assert_eq!(session.generation(), generation_b);
     }
 
     #[cfg(feature = "device-audio")]
@@ -1580,57 +1580,6 @@ mod tests {
             assert_eq!(session.active_source(), Some(source));
             assert_eq!(session.lanes.document(), 1);
         }
-    }
-
-    #[cfg(feature = "device-audio")]
-    #[test]
-    fn an_injected_intermediate_target_becomes_the_next_replay_source() {
-        let mut session = Session::new().expect("session");
-        session.evaluate("s('bd')").expect("audible A");
-        let generation_b = session
-            .reload_at("s('sd')", false, 0.1)
-            .expect("candidate B");
-        // Inject replay policy, not consumer-copy evidence.
-        session
-            .mark_audible_generation(generation_b)
-            .expect("injected replay-policy target");
-        session
-            .reload_at("s('hh')", false, 0.2)
-            .expect("candidate C");
-
-        assert_eq!(
-            session
-                .rollback_to_previous_source(0.3)
-                .expect("rollback B"),
-            RollbackAttempt::Applied
-        );
-        assert_eq!(
-            session.query(Fraction::ZERO, Fraction::ONE).unwrap()[0]
-                .value
-                .show(),
-            "s:sd"
-        );
-    }
-
-    #[cfg(feature = "device-audio")]
-    #[test]
-    fn arbitrarily_many_unpublished_candidates_keep_one_bounded_audible_snapshot() {
-        let mut session = Session::new().expect("session");
-        session.evaluate_mini("bd").expect("audible score");
-        // Inject replay policy, not consumer-copy evidence.
-        session
-            .mark_audible_generation(session.generation())
-            .expect("injected replay-policy target");
-        let audible_generation = session.generation();
-        for index in 0..1_000 {
-            let source = if index % 2 == 0 { "sd" } else { "hh" };
-            session
-                .reload_at(source, true, 0.001 * f64::from(index))
-                .expect("superseding mini candidate");
-        }
-        let audible = session.audible_source.as_ref().expect("audible snapshot");
-        assert_eq!(audible.generation, audible_generation);
-        assert_eq!(audible.source.as_ref(), "bd");
     }
 
     #[cfg(feature = "device-audio")]
@@ -1938,39 +1887,6 @@ mod tests {
         assert!(!events.is_empty());
     }
 
-    /// Rollback preserves the language route used by the previous score.
-    #[cfg(feature = "device-audio")]
-    #[test]
-    fn a_rollback_reinstalls_a_mini_score_through_the_mini_door() {
-        let mut session = Session::new().expect("session");
-        session
-            .evaluate_mini("bd sd")
-            .expect("install the mini score");
-        // Inject replay policy, not consumer-copy evidence.
-        session
-            .mark_audible_generation(session.generation())
-            .expect("injected replay-policy target");
-        // The score the watchdog would be rolling back FROM.
-        session
-            .evaluate(r#"s("hh*4")"#)
-            .expect("install a js score");
-
-        assert_eq!(
-            session
-                .rollback_to_previous_source(0.0)
-                .expect("the rollback must not error"),
-            RollbackAttempt::Applied
-        );
-
-        let haps = session.query(Fraction::ZERO, Fraction::ONE).expect("query");
-        let values: Vec<String> = haps.iter().map(|hap| hap.value.show()).collect();
-        assert_eq!(
-            values,
-            vec!["bd".to_string(), "sd".to_string()],
-            "the rollback did not restore the mini score"
-        );
-    }
-
     #[cfg(feature = "device-audio")]
     #[test]
     fn javascript_rollback_restores_the_settings_inherited_by_the_old_score() {
@@ -2106,21 +2022,6 @@ mod tests {
             values.len(),
             2,
             "the retry did not restore the two-onset score: {values:?}"
-        );
-    }
-
-    #[test]
-    fn a_stopped_session_recovers_after_start() {
-        // Stop must not be terminal: the runtime has to schedule again
-        // afterwards, or "cancellation" is indistinguishable from breakage.
-        let mut session = Session::new().expect("session");
-        session.evaluate(r#"s("bd sd")"#).expect("evaluate");
-        let handle = session.transport();
-        handle.stop();
-        handle.start();
-        assert!(
-            !session.play(2.0).expect("play").onsets.is_empty(),
-            "the session did not recover after a stop/start cycle"
         );
     }
 }

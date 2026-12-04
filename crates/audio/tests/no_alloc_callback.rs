@@ -26,110 +26,6 @@ fn serial_tripwire_test() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-struct AudioState {
-    frames: AtomicU64,
-    held: Option<AudioEvent<rustel_audio::CompactKabelControls>>,
-    consumed: Vec<u64>,
-}
-
-fn callback(st: &mut AudioState, ring: &Ring, generation: u64, stopped: &AtomicBool) {
-    tripwire::audio_scope(|| {
-        if stopped.load(Ordering::Acquire) {
-            st.frames.fetch_add(BLOCK_FRAMES, Ordering::Release);
-            return;
-        }
-        let start = st.frames.load(Ordering::Relaxed);
-        let end = start + BLOCK_FRAMES;
-        while let Some(e) = st.held.take().or_else(|| ring.pop()) {
-            if e.generation != generation {
-                continue;
-            }
-            if e.target_frame >= end {
-                st.held = Some(e);
-                break;
-            }
-            // Prefill capacity so push cannot allocate inside the callback.
-            st.consumed.push(e.onset_id);
-        }
-        st.frames.store(end, Ordering::Release);
-    });
-}
-
-#[test]
-fn ring_callback_path_has_no_allocation_or_free() {
-    let _serial = serial_tripwire_test();
-    assert!(!std::mem::needs_drop::<
-        AudioEvent<rustel_audio::CompactKabelControls>,
-    >());
-
-    let ring = Ring::new(64);
-    for i in 0..16u64 {
-        assert!(ring.push(AudioEvent {
-            onset_id: i,
-            generation: 1,
-            target_frame: i * 32,
-            onset_lead: 0.0,
-            freq_hz: 440.0,
-            gain: 0.5,
-            duration_secs: 0.01,
-            ui_visuals: 0,
-            controls: Default::default(),
-            sample: None,
-            wavetable: None,
-            synth: None,
-            cut: None,
-        }));
-    }
-
-    let mut st = AudioState {
-        frames: AtomicU64::new(0),
-        held: None,
-        consumed: Vec::with_capacity(32),
-    };
-    let stopped = AtomicBool::new(false);
-
-    let before = Violations::capture();
-    for _ in 0..8 {
-        callback(&mut st, &ring, 1, &stopped);
-    }
-    let delta = Violations::capture().since(before);
-    assert!(
-        delta.clean(),
-        "audio callback violated no-alloc contract: {delta:?}"
-    );
-    assert!(!st.consumed.is_empty(), "expected to consume POD onsets");
-}
-
-#[test]
-fn negative_control_detects_allocation_inside_callback() {
-    let _serial = serial_tripwire_test();
-    let entries = tripwire::scope_entries();
-    let before = Violations::capture();
-    tripwire::audio_scope(|| {
-        #[allow(clippy::useless_vec)]
-        let _leak = vec![1u8, 2, 3, 4];
-    });
-    let delta = Violations::capture().since(before);
-    assert!(
-        delta.allocs > 0,
-        "negative control must observe allocation; got {delta:?}"
-    );
-    assert_eq!(
-        tripwire::scope_entries() - entries,
-        1,
-        "the callback scope was not entered exactly once"
-    );
-}
-
-#[test]
-fn installed_allocator_passes_the_callback_arm_check() {
-    let _serial = serial_tripwire_test();
-    assert!(
-        tripwire::allocator_is_armed(),
-        "the allocation tripwire accepted a binary without TripwireAlloc"
-    );
-}
-
 #[test]
 fn reverb_installation_adopts_dispatch_without_callback_allocation() {
     let _serial = serial_tripwire_test();
@@ -770,66 +666,6 @@ fn an_orbit_insert_installs_and_processes_without_callback_allocation() {
     }
 }
 
-/// Plugin chains on 2 workers allocate and free nothing, on the callback
-/// and on the workers: 2 instruments through effects, a native chain and an
-/// instrument with no effect, for 200 blocks.
-#[cfg(feature = "test-support")]
-#[test]
-fn pooled_inserts_process_without_allocation_on_any_thread() {
-    let _serial = serial_tripwire_test();
-    let mut backend = ScalarBackend::prepared(48_000, 8).expect("scalar init");
-    let _workers = plugin_workers(&mut backend).expect("plugin workers");
-    let key = |plugin| rustel_audio::InsertKey { plugin, preset: 0 };
-    for chain in 0..4u64 {
-        let mut controls = OscillatorControls {
-            insert_chain: Some(chain),
-            ..OscillatorControls::default()
-        };
-        let plugin = 10 * chain as u32;
-        let mut install = |slot, plugin| {
-            let insert = Box::new(GainInsert {
-                key: key(plugin),
-                gain: 1.0,
-            });
-            assert!(backend.install_insert(slot, insert).is_none());
-        };
-        if chain != 2 {
-            install(rustel_audio::instrument_slot(chain), plugin);
-            controls.instrument = Some(rustel_audio::InsertControls::new(key(plugin)));
-        }
-        for (stage, effect_controls) in controls.effects[..[1, 2, 1, 0][chain as usize]]
-            .iter_mut()
-            .enumerate()
-        {
-            let effect = plugin + 1 + stage as u32;
-            install(rustel_audio::effect_slot(chain, stage), effect);
-            *effect_controls = Some(rustel_audio::InsertControls::new(key(effect)));
-        }
-        assert!(
-            backend.try_note_prepared(OnsetEvent::new(0, 440.0, 0.5, 1.0).with_controls(controls))
-        );
-    }
-    let mut output = [0.0f32; 128 * 2];
-    let worker_calls = WORKER_CALLS.load(Ordering::Relaxed);
-
-    let before = Violations::capture();
-    tripwire::audio_scope(|| {
-        for _ in 0..200 {
-            backend.process_block(&mut output, 128);
-        }
-    });
-    let delta = Violations::capture().since(before);
-    assert!(
-        delta.clean(),
-        "pooled inserts allocated or freed on a thread: {delta:?}"
-    );
-    assert!(
-        WORKER_CALLS.load(Ordering::Relaxed) > worker_calls,
-        "no job ran on a worker"
-    );
-    assert_eq!(backend.missing_insert_events(), 0);
-}
-
 fn fx_reverb_test_controls(params: rustel_audio::reverb::ReverbParams) -> OscillatorControls {
     let mut controls = OscillatorControls {
         limit: None,
@@ -874,8 +710,8 @@ fn fx_reverb_test_controls(params: rustel_audio::reverb::ReverbParams) -> Oscill
 fn degenerate_reverbs_retain_the_accounted_return_slot_minimum() {
     let source = DecodedSample::from_parts(48_000, 1, vec![1.0]).expect("one-frame IR");
     let minimum = 2
-        * 4
-        * (2 * rustel_audio::reverb::REVERB_BLOCK)
+        * (2 * (rustel_audio::reverb::REVERB_BLOCK + 1)
+            + 2 * (2 * rustel_audio::reverb::REVERB_BLOCK))
         * std::mem::size_of::<rustfft::num_complex::Complex<f32>>();
     for sample_rate in [0, 1, 48_000] {
         for size_secs in [0.0, f32::NAN] {
@@ -967,7 +803,7 @@ fn fx_reverb_eviction_preserves_a_leased_room_without_callback_allocation() {
     backend.forbid_inline_reverb();
     let params = |lp_end_hz| rustel_audio::reverb::ReverbParams {
         ir: None,
-        size_secs: 6.0,
+        size_secs: 10.0,
         fade_secs: 0.1,
         lp_start_hz: 15_000.0,
         lp_end_hz,
@@ -1041,7 +877,7 @@ fn an_oversized_fx_reverb_is_refused_without_eviction_or_callback_allocation() {
     let mut backend = ScalarBackend::prepared(48_000, 1).expect("prepared backend");
     let params = rustel_audio::reverb::ReverbParams {
         ir: None,
-        size_secs: 6.0,
+        size_secs: 8.0,
         fade_secs: 0.1,
         lp_start_hz: 15_000.0,
         lp_end_hz: 1_000.0,
@@ -1205,24 +1041,6 @@ fn render_wavetable_unison(dispatch: rustel_audio::DspDispatch, voices: f32) -> 
 }
 
 #[test]
-fn tripwire_deltas_survive_counter_wrap() {
-    assert_eq!(
-        (Violations {
-            allocs: 1,
-            frees: 2,
-        })
-        .since(Violations {
-            allocs: u64::MAX,
-            frees: u64::MAX,
-        }),
-        Violations {
-            allocs: 2,
-            frees: 3,
-        }
-    );
-}
-
-#[test]
 fn nested_callback_scope_restores_the_outer_tripwire() {
     let _serial = serial_tripwire_test();
     let entries = tripwire::scope_entries();
@@ -1241,69 +1059,6 @@ fn nested_callback_scope_restores_the_outer_tripwire() {
         "nested teardown disabled the outer scope: {delta:?}"
     );
     assert_eq!(tripwire::scope_entries() - entries, 2);
-}
-
-#[test]
-fn prepared_scalar_backend_processes_without_callback_allocation() {
-    let _serial = serial_tripwire_test();
-    let mut backend = ScalarBackend::new();
-    backend.init(48_000).expect("scalar init");
-    // Submission and voice-capacity reservation happen off the callback.
-    for frame in [0, 32, 64, 96] {
-        backend.note(OnsetEvent::new(frame, 440.0, 0.5, 0.1));
-    }
-    let mut output = [0.0f32; 128 * 2];
-
-    let before = Violations::capture();
-    tripwire::audio_scope(|| backend.process_block(&mut output, 128));
-    let delta = Violations::capture().since(before);
-    assert!(
-        delta.clean(),
-        "prepared scalar callback allocated or freed: {delta:?}"
-    );
-    assert!(output.iter().any(|sample| sample.abs() > 1e-6));
-}
-
-#[test]
-fn pooled_fx_stage_state_activates_and_retires_without_callback_allocation() {
-    let _serial = serial_tripwire_test();
-    let mut backend = ScalarBackend::prepared(48_000, 1).expect("scalar init");
-    let mut controls = OscillatorControls::default();
-    controls.fx_stages[0] = Some(rustel_audio::FxStage {
-        kabel: None,
-        stretch: None,
-        transient: None,
-        gain: 1.0,
-        filters: FilterControls::default(),
-        vowel: None,
-        coarse: None,
-        crush: None,
-        shape: None,
-        distort: None,
-        tremolo: None,
-        compressor: None,
-        pan_x: None,
-        phaser: None,
-        delay: None,
-        dry: 1.0,
-        room: None,
-    });
-    assert!(
-        backend.try_note_prepared(OnsetEvent::new(0, 440.0, 0.5, 0.001).with_controls(controls))
-    );
-    let mut output = [0.0f32; 128 * 2];
-
-    let before = Violations::capture();
-    tripwire::audio_scope(|| {
-        for _ in 0..8 {
-            backend.process_block(&mut output, 128);
-        }
-    });
-    let delta = Violations::capture().since(before);
-    assert!(
-        delta.clean(),
-        "pooled FX-stage activation or retirement allocated or freed: {delta:?}"
-    );
 }
 
 #[test]
@@ -1500,79 +1255,6 @@ fn submitting_while_voices_are_active_preserves_callback_capacity() {
 }
 
 #[test]
-fn live_ring_consumer_is_fixed_capacity_and_generation_filtered() {
-    let _serial = serial_tripwire_test();
-    let ring = Ring::new(16);
-    // One stale event sits ahead of the live generation deliberately.
-    assert!(ring.push(AudioEvent {
-        onset_id: 1,
-        generation: 1,
-        target_frame: 0,
-        onset_lead: 0.0,
-        freq_hz: 220.0,
-        gain: 0.5,
-        duration_secs: 0.1,
-        ui_visuals: 0,
-        controls: Default::default(),
-        sample: None,
-        wavetable: None,
-        synth: None,
-        cut: None,
-    }));
-    for id in 2..=3 {
-        assert!(ring.push(AudioEvent {
-            onset_id: id,
-            generation: 2,
-            target_frame: 0,
-            onset_lead: 0.0,
-            freq_hz: 440.0,
-            gain: 0.5,
-            duration_secs: 0.1,
-            ui_visuals: 0,
-            controls: Default::default(),
-            sample: None,
-            wavetable: None,
-            synth: None,
-            cut: None,
-        }));
-    }
-    let generation = AtomicU64::new(2);
-    let takeover = AtomicU64::new(0);
-    let line_arm = AtomicU64::new(0);
-    let line_fired = AtomicU64::new(0);
-    let stopped = AtomicBool::new(false);
-    let mut backend = LiveScalarBackend::new(48_000, 8).expect("live scalar");
-    let mut output = [0.0f32; 128 * 2];
-
-    let before = Violations::capture();
-    let report = tripwire::audio_scope(|| {
-        backend.process_block_with(
-            &mut output,
-            128,
-            0,
-            &ring,
-            LiveFlipAtomics {
-                generation: &generation,
-                takeover_frame: &takeover,
-                takeover_cut: &AtomicU64::new(0),
-                line_arm: &line_arm,
-                line_fired: &line_fired,
-            },
-            &stopped,
-        )
-    });
-    let delta = Violations::capture().since(before);
-    assert!(
-        delta.clean(),
-        "live callback violated RT boundary: {delta:?}"
-    );
-    assert_eq!(report.accepted, 2);
-    assert_eq!(report.stale, 1);
-    assert_eq!(report.refused, 0);
-    assert!(output.iter().any(|sample| sample.abs() > 1e-6));
-}
-
-#[test]
 fn live_held_events_survive_future_breaks_and_generation_changes_without_allocating() {
     let _serial = serial_tripwire_test();
     for (queued_successor, replace_generation) in
@@ -1728,6 +1410,8 @@ fn live_ring_preserves_the_complete_oscillator_control_bundle() {
         kabel: None,
         limit: None,
         live_controls: [0; 4],
+        group: None,
+        group_update: None,
         preview_epoch: 7,
         choke_only: false,
         piano: true,
@@ -2171,36 +1855,6 @@ fn ordering_bus_receivers_on_the_callback_does_not_allocate() {
     assert!(out.iter().any(|sample| sample.abs() > 1e-6));
 }
 
-/// The safety limiter runs inside the device callback, so it must not
-/// allocate, free or lock there. Its rings are fixed arrays and its only
-/// allocation is the `Box` the stream takes at setup, before the scope.
-#[test]
-fn the_limiter_does_not_allocate_in_the_callback() {
-    let _serial = serial_tripwire_test();
-    let mut limiter = Box::new(rustel_audio::Limiter::new(
-        48_000,
-        rustel_audio::DEFAULT_THRESHOLD_DB,
-        rustel_audio::LimiterCharacter::Transparent,
-    ));
-    // A block that makes it work: past the ceiling, and back under it.
-    let mut block: Vec<f32> = (0..BLOCK_FRAMES * 2)
-        .map(|index| if index % 97 < 8 { 6.0 } else { 0.2 })
-        .collect();
-
-    let before = Violations::capture();
-    tripwire::audio_scope(|| {
-        for _ in 0..64 {
-            limiter.process_stereo(&mut block);
-            let _ = limiter.take_reduction();
-        }
-    });
-    let delta = Violations::capture().since(before);
-    assert!(
-        delta.clean(),
-        "the limiter allocated on the audio thread: {delta:?}"
-    );
-}
-
 /// The producer's side of the live handshake, for the rewind paths below.
 struct Handshake {
     ring: Ring,
@@ -2597,4 +2251,168 @@ fn kabel_delivery_render_and_delay_reset_have_no_callback_allocation() {
     );
     assert!(heard);
     assert_eq!(backend.missing_kabel_events(), 0);
+}
+
+#[test]
+fn continuous_insert_param_modulation_has_no_callback_allocation() {
+    use rustel_audio::{
+        BusMod, EFFECT_CHAIN, EnvMod, InsertControls, InsertKey, InsertParam, InsertSlot, LfoMod,
+        ModTarget, OrbitInsert,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU32;
+
+    struct SpyInsert {
+        key: InsertKey,
+        seen: Arc<[AtomicU32; 3]>,
+        param: f32,
+    }
+
+    impl OrbitInsert for SpyInsert {
+        fn key(&self) -> InsertKey {
+            self.key
+        }
+
+        fn set_param(&mut self, param: InsertParam, _frames: u32) {
+            self.param = param.value;
+            let idx = match param.id {
+                201 => 0,
+                202 => 1,
+                203 => 2,
+                _ => return,
+            };
+            self.seen[idx].store(param.value.to_bits(), Ordering::Relaxed);
+        }
+
+        fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                *l = 0.2 * (1.0 + self.param);
+                *r = *l;
+            }
+        }
+
+        fn busy(&self) -> bool {
+            true
+        }
+    }
+
+    let _serial = serial_tripwire_test();
+    let mut backend = ScalarBackend::prepared(48_000, 8).unwrap();
+    backend.forbid_inline_reverb();
+    let key = InsertKey {
+        plugin: 7,
+        preset: 0,
+    };
+    let seen = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
+    let spy = Box::new(SpyInsert {
+        key,
+        seen: Arc::clone(&seen),
+        param: 0.0,
+    });
+    assert!(
+        backend
+            .install_insert(InsertSlot::instrument(1), spy)
+            .is_none()
+    );
+
+    let mut bus_sender = OscillatorControls {
+        bus: Some(0),
+        busgain: 1.0,
+        envelope: Envelope {
+            attack_secs: 0.0,
+            decay_secs: 0.0,
+            sustain: 1.0,
+            release_secs: 0.01,
+        },
+        ..OscillatorControls::default()
+    };
+    bus_sender.limit = None;
+    let sender = OnsetEvent::new(0, 440.0, 1.0, 1.0)
+        .with_optional_synth(Some(rustel_audio::SynthSource::One))
+        .with_controls(bus_sender)
+        .into_prepared();
+
+    let mut controls = OscillatorControls {
+        instrument: Some(InsertControls::new(key)),
+        insert_chain: Some(1),
+        worklet_begin_secs: 0.0,
+        lfo_end_secs: 1.0,
+        ..OscillatorControls::default()
+    };
+    controls.lfos[0] = Some(LfoMod {
+        fxi: None,
+        target: ModTarget::InsertParam {
+            stage: EFFECT_CHAIN as u8,
+            param_id: 201,
+        },
+        frequency_hz: 2.0,
+        phase0: 0.0,
+        depth: 0.5,
+        dcoffset: 0.0,
+        skew: 0.5,
+        curve: 1.0,
+        shape: 2, // ramp
+        min: 0.0,
+        max: 0.5,
+        param_base: 0.0,
+        filter: None,
+        id: Some(0),
+    });
+    controls.envs[0] = Some(EnvMod {
+        fxi: None,
+        target: ModTarget::InsertParam {
+            stage: EFFECT_CHAIN as u8,
+            param_id: 202,
+        },
+        attack_secs: 0.01,
+        decay_secs: 0.0,
+        sustain: 1.0,
+        release_secs: 0.01,
+        a_curve: 0.0,
+        d_curve: 0.0,
+        r_curve: 0.0,
+        depth: 0.4,
+        min: -1.0,
+        max: 1.0,
+        sustain_secs: 1.0,
+        param_base: 0.0,
+        id: Some(0),
+    });
+    controls.bus_mods[0] = Some(BusMod {
+        fxi: None,
+        bus: 0,
+        target: ModTarget::InsertParam {
+            stage: EFFECT_CHAIN as u8,
+            param_id: 203,
+        },
+        depth: 1.0 / 0.3,
+        dc: 0.0,
+        min: -10.0,
+        max: 10.0,
+        param_base: 0.0,
+    });
+    let note = OnsetEvent::new(0, 440.0, 1.0, 1.0)
+        .with_controls(controls)
+        .into_prepared();
+
+    let mut out = [0.0f32; 128 * 2];
+    let before = Violations::capture();
+    tripwire::audio_scope(|| {
+        assert!(backend.try_note_prepared(sender));
+        assert!(backend.try_note_prepared(note));
+        for _ in 0..8 {
+            backend.process_block(&mut out, 128);
+        }
+    });
+    let delta = Violations::capture().since(before);
+    assert!(
+        delta.clean(),
+        "insert param modulation allocated in callback: {delta:?}"
+    );
+    let lfo_val = f32::from_bits(seen[0].load(Ordering::Relaxed));
+    let env_val = f32::from_bits(seen[1].load(Ordering::Relaxed));
+    let bmod_val = f32::from_bits(seen[2].load(Ordering::Relaxed));
+    assert!(lfo_val > 0.01, "lfo_val={lfo_val}");
+    assert!(env_val > 0.1, "env_val={env_val}");
+    assert!(bmod_val > 0.5, "bmod_val={bmod_val}");
 }

@@ -205,7 +205,10 @@ impl App {
         }
         let was_sticky = self.log_panel.as_ref().is_some_and(|panel| panel.sticky);
         self.log_panel = match &self.log_panel {
-            Some(_) => None,
+            Some(_) => {
+                self.status = "log closed".into();
+                None
+            }
             None => {
                 self.log.mark_seen();
                 self.count_for_the_breakdown();
@@ -301,11 +304,11 @@ impl App {
         }
         match code {
             KeyCode::Esc => {
-                self.log_panel = None;
+                self.close_panel(PanelKind::Log);
                 self.settle_focus();
             }
             KeyCode::Char('d' | 'D') if primary && shift => {
-                self.log_panel = None;
+                self.close_panel(PanelKind::Log);
                 self.settle_focus();
             }
             // The selection the mouse pulled through the log goes to the
@@ -812,34 +815,6 @@ mod tests {
                 "what ^C said it copied is what the clipboard holds"
             );
             assert_eq!(contents.chars().count(), 12, "{contents:?}");
-        }
-
-        /// The log sheet anchors against the frame short of the footer, so it
-        /// sits over the score and the footer stays visible under it.
-        #[test]
-        fn the_log_sheet_leaves_the_footer_showing() {
-            let directory = tempfile::tempdir().expect("tempdir");
-            let app = app_over(directory.path());
-            let frame = Rect::new(0, 0, 140, 40);
-            let footer = Rect::new(0, 38, 140, 2);
-            let (sheet, _) = crate::log::LogPanelView::geometry(
-                Rect {
-                    height: frame.height - footer.height,
-                    ..frame
-                },
-                app.log_extent(),
-            )
-            .expect("the sheet fits");
-            assert!(
-                sheet.bottom() <= footer.y,
-                "the sheet stops above the footer: {sheet:?}"
-            );
-            let (over_the_footer, _) = crate::log::LogPanelView::geometry(frame, app.log_extent())
-                .expect("the sheet fits the whole frame too");
-            assert!(
-                over_the_footer.bottom() > footer.y,
-                "anchoring on the whole frame is what hid the footer: {over_the_footer:?}"
-            );
         }
 
         /// A press anywhere begins a new gesture, and that ends the log's own

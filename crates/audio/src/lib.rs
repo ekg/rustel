@@ -14,6 +14,7 @@ pub use live::TakeoverCut;
 pub mod assets;
 pub mod backend;
 mod biquad;
+mod biquad_kernel;
 mod buffer;
 pub mod bytebeat;
 pub mod confirmation;
@@ -31,6 +32,7 @@ pub mod live_control;
 pub mod meter;
 #[cfg(windows)]
 pub mod mmcss;
+mod oscillator_kernel;
 mod output_options;
 mod partials;
 mod periodic_wave;
@@ -62,11 +64,11 @@ pub use backend::{
     AudioBackend, BYTEBEAT_EXPRESSIONS, BusMod, CompactKabelControls, CompressorControls,
     DelayControls, DuckControls, DuckTarget, EnvMod, Envelope, EnvelopeParam, FilterControls,
     FilterEnvelope, FilterLfoKind, FilterStages, FmControls, FmOperator, FmRoute, FmWave, FxStage,
-    KabelControls, LfoMod, MAX_BUSES, MAX_DUCK_TARGETS, MAX_FM_OPERATORS, MAX_FM_ROUTES,
-    MAX_FX_STAGES, MAX_VOICE_MODS, ModTarget, ModulatorParam, OnsetEvent, OscillatorControls,
-    PartialsControls, PhaserControls, PitchEnvControls, PulseWidthLfoControls, ReverbControls,
-    ShapeControls, StaticBiquad, SynthSource, TransientControls, TremoloControls, VibratoControls,
-    VowelControls, Waveform, WavetableControls, fm_operator_slot,
+    GroupUpdate, KabelControls, LfoMod, MAX_BUSES, MAX_DUCK_TARGETS, MAX_FM_OPERATORS,
+    MAX_FM_ROUTES, MAX_FX_STAGES, MAX_VOICE_MODS, ModTarget, ModulatorParam, OnsetEvent,
+    OscillatorControls, PartialsControls, PhaserControls, PitchEnvControls, PulseWidthLfoControls,
+    ReverbControls, ShapeControls, StaticBiquad, SynthSource, TransientControls, TremoloControls,
+    VibratoControls, VowelControls, Waveform, WavetableControls, fm_operator_slot,
 };
 pub use buffer::{AudioBufferError, AudioBufferPreference, AudioBufferRange};
 pub use convolution_kernel::{ConvolutionKernelKind, selected_convolution_kernel_kind};

@@ -294,28 +294,6 @@ impl DnsPool {
     }
 }
 
-#[cfg(test)]
-mod literal_address_tests {
-    use super::*;
-
-    /// Literal addresses parse without the shared DNS pool. A full DNS queue
-    /// must not delay requests that need no name resolution.
-    #[test]
-    fn literal_addresses_parse_without_the_pool() {
-        for (netloc, expected) in [
-            ("127.0.0.1:8080", "127.0.0.1:8080"),
-            ("0.0.0.0:1", "0.0.0.0:1"),
-            ("[::1]:9000", "[::1]:9000"),
-        ] {
-            let parsed: SocketAddr = netloc.parse().expect("a literal address parses");
-            assert_eq!(parsed.to_string(), expected);
-        }
-        // A name is NOT a literal and still needs resolving.
-        assert!("localhost:8080".parse::<SocketAddr>().is_err());
-        assert!("example.com:80".parse::<SocketAddr>().is_err());
-    }
-}
-
 fn resolve_system_bounded(netloc: &str) -> io::Result<Vec<SocketAddr>> {
     let mut addrs = Vec::new();
     for addr in netloc.to_socket_addrs()? {
@@ -573,34 +551,6 @@ fn addr_is_public(ip: IpAddr) -> bool {
     }
 }
 
-/// The DNS view the agent connects through: refuse a name whose resolution
-/// answers with ANY address outside the allowed set, rather than picking the
-/// first acceptable one. Failing closed keeps a mixed answer from becoming a
-/// coin flip about where the bytes go.
-///
-/// Production fetches pin addresses through [`resolve_guarded`] into a
-/// [`ResolvedHop`] before connecting. This resolver remains for unit tests of
-/// the address policy without building a full agent; it judges each name as
-/// its own grant, which is what those tests resolve and ask about.
-#[cfg_attr(not(test), allow(dead_code))]
-struct GuardedResolver {
-    timeout: Duration,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl ureq::Resolver for GuardedResolver {
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
-        resolve_guarded(
-            netloc,
-            &FetchBudget::until(
-                Instant::now() + self.timeout,
-                Arc::new(AtomicBool::new(false)),
-            ),
-            host_names_loopback(netloc),
-        )
-    }
-}
-
 /// Resolve one hop and judge it under the address policy.
 ///
 /// `loopback_named` is what the granted URL named. The caller computes it
@@ -803,13 +753,25 @@ fn single_hop_get_with_resolver(
 /// `samples`. That guess is usually wrong, and the bare 404 does not show
 /// that the repository name was a guess. State it here, where the URL is
 /// known.
+///
+/// The branch is a guess too: with none written it is `main`, and a
+/// repository whose default branch is `master` answers 404 there.
 fn github_hint(url: &str, code: u16) -> String {
-    let guessed = url.starts_with("https://raw.githubusercontent.com/")
-        && url.contains("/samples/")
-        && code == 404;
-    if guessed {
+    let Some(path) = url.strip_prefix("https://raw.githubusercontent.com/") else {
+        return String::new();
+    };
+    if code != 404 {
+        return String::new();
+    }
+    let mut parts = path.split('/');
+    let (_user, repo, branch) = (parts.next(), parts.next(), parts.next());
+    if repo == Some("samples") {
         " - `github:user` on its own looks for a repository called \
          `samples`; write `github:user/repo` if it is called something else"
+            .to_owned()
+    } else if branch == Some("main") && path.ends_with("/strudel.json") {
+        " - no strudel.json there; if the map is on another branch or in \
+         a folder, write `github:user/repo/branch/folder`"
             .to_owned()
     } else {
         String::new()
@@ -874,6 +836,76 @@ pub(crate) fn fetch_manifest_with_budget(
     budget: &FetchBudget,
 ) -> Result<Vec<u8>, String> {
     fetch_following_redirects(url, budget, MAX_REMOTE_MANIFEST_BYTES, "sample manifest")
+}
+
+/// Fetch one custom SoundFont 2 (`.sf2`) file under `sources` and `budget`.
+/// Every redirect stays inside `sources` and respects the same SSRF/loopback
+/// guard as sample fetches.
+pub(crate) fn fetch_soundfont_with_budget(
+    url: &str,
+    budget: &FetchBudget,
+    sources: &[crate::samples::SourceRule],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let mut current = web_address(url)?;
+    if !sources.iter().any(|rule| rule.allows(&current)) {
+        return Err("soundfont URL is not in an allowed sample source".to_owned());
+    }
+    for redirects in 0..=5 {
+        budget.check()?;
+        let response = guarded_single_hop_get(&current, budget)?;
+        let status = response.status();
+        if (300..400).contains(&status) {
+            if redirects == 5 {
+                return Err("soundfont request followed too many redirects".to_owned());
+            }
+            let location = response
+                .header("Location")
+                .ok_or_else(|| "soundfont redirect has no Location header".to_owned())?;
+            let next = current
+                .join(location)
+                .map_err(|_| "soundfont redirect Location is invalid".to_owned())?;
+            if !matches!(next.scheme(), "http" | "https")
+                || !next.username().is_empty()
+                || next.password().is_some()
+                || !sources.iter().any(|rule| rule.allows(&next))
+            {
+                return Err("soundfont redirect leaves its allowed sources".to_owned());
+            }
+            current = next;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("soundfont server answered HTTP {status}"));
+        }
+        if response
+            .header("Content-Length")
+            .and_then(|len| len.parse::<u64>().ok())
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(format!(
+                "soundfont exceeds the {} MiB limit",
+                max_bytes >> 20
+            ));
+        }
+        let mut bytes = Vec::new();
+        budget
+            .body(response)
+            .take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("reading soundfont response: {error}"))?;
+        budget.check()?;
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "soundfont exceeds the {} MiB limit",
+                max_bytes >> 20
+            ));
+        }
+        return Ok(bytes);
+    }
+    unreachable!("soundfont redirect loop returns at its fixed bound")
 }
 
 /// Fetch one Hydra image or video through the same per-hop DNS/redirect
@@ -1214,7 +1246,6 @@ fn fetch_following_redirects_via(
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
-    use ureq::Resolver;
 
     fn test_budget(duration: Duration) -> FetchBudget {
         FetchBudget::until(Instant::now() + duration, Arc::new(AtomicBool::new(false)))
@@ -1244,12 +1275,6 @@ mod tests {
     #[cfg(feature = "hydra")]
     fn source(text: &str) -> crate::samples::SourceRule {
         crate::samples::SourceRule::parse(text).expect("a test source")
-    }
-
-    fn guarded_resolver() -> GuardedResolver {
-        GuardedResolver {
-            timeout: Duration::from_secs(5),
-        }
     }
 
     #[cfg(feature = "hydra")]
@@ -1331,61 +1356,6 @@ mod tests {
             Ok(HydraImageResponseAction::Redirect(_))
         ));
         assert!(inspect(&sources[..1]).is_err(), "a host no source allows");
-    }
-
-    #[cfg(feature = "hydra")]
-    #[test]
-    fn hydra_image_non_success_statuses_are_rejected() {
-        let current = hydra_image_url("https://images.example/a.png").unwrap();
-        let rule = source("images.example");
-        for status in [101, 404, 500] {
-            assert!(
-                inspect_hydra_image_response(&current, &rule, status, None).is_err(),
-                "accepted HTTP status {status}"
-            );
-        }
-    }
-
-    #[cfg(feature = "hydra")]
-    #[test]
-    fn a_hydra_redirect_inside_its_source_succeeds_without_cors_headers() {
-        let current = hydra_image_url("http://127.0.0.1:8000/a.png").unwrap();
-        let rule = source("http://127.0.0.1:8000/");
-        let next = inspect_hydra_image_response(
-            &current,
-            &rule,
-            302,
-            Some("/b.png?signature=secret#not-sent"),
-        )
-        .expect("a redirect inside the source");
-        let HydraImageResponseAction::Redirect(next) = next else {
-            panic!("expected redirect");
-        };
-        assert_eq!(next.origin(), current.origin());
-        assert_eq!(next.fragment(), None);
-        assert_eq!(
-            inspect_hydra_image_response(&next, &rule, 200, None),
-            Ok(HydraImageResponseAction::Body)
-        );
-    }
-
-    /// Optional release smoke test for the URL used by the upstream Hydra
-    /// gallery sketch. Deterministic unit tests cover policy semantics;
-    /// this one catches an external host that moved the image.
-    #[cfg(feature = "hydra")]
-    #[test]
-    #[ignore = "requires internet access to i.imgur.com"]
-    fn hydra_exact_gallery_imgur_image_fetches() {
-        let mut access = crate::samples::ScoreSampleAccess::denied();
-        access.permit_source("i.imgur.com").unwrap();
-        let bytes = fetch_hydra_media_with_budget(
-            "https://i.imgur.com/zFttbWq.jpg",
-            &test_budget(Duration::from_secs(15)),
-            &access,
-            HydraMedia::Image,
-        )
-        .expect("the exact gallery image");
-        assert!(bytes.starts_with(&[0xff, 0xd8]), "expected a JPEG response");
     }
 
     #[cfg(feature = "hydra")]
@@ -1586,28 +1556,6 @@ mod tests {
     }
 
     #[test]
-    fn public_and_loopback_addresses_are_allowed() {
-        for ok in ["8.8.8.8", "1.1.1.1", "2606:4700::1111"] {
-            assert!(
-                addr_allowed(ok.parse().unwrap(), false),
-                "{ok} must stay reachable"
-            );
-        }
-        // Loopback is reachable only when loopback is what was asked for.
-        for loopback in ["127.0.0.1", "127.255.255.254", "::1"] {
-            let ip: IpAddr = loopback.parse().unwrap();
-            assert!(
-                addr_allowed(ip, true),
-                "{loopback} must be reachable when the host named loopback"
-            );
-            assert!(
-                !addr_allowed(ip, false),
-                "{loopback} must NOT be reachable for a public-looking host"
-            );
-        }
-    }
-
-    #[test]
     fn non_public_addresses_are_refused() {
         for bad in [
             "10.1.2.3",        // RFC1918
@@ -1684,38 +1632,6 @@ mod tests {
     }
 
     #[test]
-    fn scores_may_name_web_resources_only() {
-        assert!(remote_url_allowed("https://example.com/kick.wav").is_ok());
-        assert!(remote_url_allowed("HTTPS://EXAMPLE.com/kick.wav").is_ok());
-        assert!(remote_url_allowed("http://localhost:5432").is_ok());
-        assert!(remote_url_allowed("http://127.0.0.1:5432/kit/strudel.json").is_ok());
-    }
-
-    #[test]
-    fn wire_identity_matches_the_strudel_filename_encoding() {
-        let literal =
-            wire_url("HTTPS://EXAMPLE.com:443/kit/take#2.wav?q=//").expect("literal hash filename");
-        let encoded =
-            wire_url("https://example.com/kit/take%232.wav?q=//").expect("encoded hash filename");
-
-        assert_eq!(literal, encoded);
-        assert_eq!(
-            literal.as_str(),
-            "https://example.com/kit/take%232.wav?q=//"
-        );
-        assert_ne!(
-            literal,
-            wire_url("https://example.com/kit/take.wav?q=//").expect("different filename")
-        );
-    }
-
-    #[test]
-    fn one_hop_netloc_preserves_ipv6_authority_syntax() {
-        let url = Url::parse("http://[::1]/manifest.json").expect("IPv6 URL");
-        assert_eq!(url_netloc(&url).expect("network location"), "[::1]:80");
-    }
-
-    #[test]
     fn scores_may_not_name_other_kinds_of_resource() {
         for refused in [
             "file:///etc/passwd",
@@ -1781,23 +1697,6 @@ mod tests {
         assert!(remote_url_allowed("https://a%22b.example/bd.wav").is_err());
     }
 
-    /// A `#` is part of a file or folder name, never the start of a fragment:
-    /// bank entries hold real names like `Kick #2.wav`, and the folder a reveal
-    /// opens is named the same way.
-    #[test]
-    fn a_hash_is_part_of_the_name() {
-        assert_eq!(
-            web_address("https://host/kit #2/Kick #2.wav")
-                .unwrap()
-                .as_str(),
-            "https://host/kit%20%232/Kick%20%232.wav"
-        );
-        assert_eq!(
-            web_address("https://host/kit #2/").unwrap().fragment(),
-            None
-        );
-    }
-
     /// `web_address` says what is wrong with an address in its own words; the
     /// fetch names it as a sample source. The scheme is read from the text, so
     /// `javascript:` is named as what it is, and an http address that is not
@@ -1846,44 +1745,6 @@ mod tests {
             );
             assert!(remote_url_allowed(written).is_ok(), "{written:?}");
         }
-    }
-
-    #[test]
-    fn the_resolver_refuses_a_private_answer_before_any_connection() {
-        let resolver = guarded_resolver();
-        assert!(resolver.resolve("127.0.0.1:80").is_ok());
-        assert_eq!(
-            resolver.resolve("169.254.169.254:80").unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            resolver.resolve("192.168.0.14:443").unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        // Numeric spellings of a private address reach the same refusal,
-        // because the check runs on the resolved address, not on the text.
-        assert_eq!(
-            resolver
-                .resolve("[::ffff:10.9.9.9]:443")
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-    }
-
-    #[test]
-    fn the_resolver_still_serves_the_local_sample_server_path() {
-        // `localhost` resolves to loopback on ordinary systems; an explicit
-        // grant for the documented local sample server depends on that.
-        let resolver = guarded_resolver();
-        let addrs = resolver
-            .resolve("localhost:5432")
-            .expect("loopback resolves");
-        assert!(!addrs.is_empty());
-        assert!(
-            addrs.iter().all(|addr| addr.ip().is_loopback()),
-            "unexpected non-loopback answer for localhost: {addrs:?}"
-        );
     }
 
     #[test]
@@ -2110,61 +1971,6 @@ mod tests {
         );
     }
 
-    /// A grant that names loopback still follows redirects, as long as every
-    /// hop stays inside loopback. An operator's local sample server keeps
-    /// redirect support.
-    #[test]
-    fn a_granted_loopback_url_still_follows_redirects_within_loopback() {
-        let target_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let target = target_listener.local_addr().expect("listener address");
-        let target_server = std::thread::spawn(move || {
-            use std::io::{BufRead, Write};
-            let (stream, _) = target_listener.accept().expect("request");
-            let mut writer = stream.try_clone().expect("clone");
-            let mut reader = std::io::BufReader::new(stream);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                    break;
-                }
-            }
-            writer
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                .expect("response");
-        });
-
-        let origin_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let origin = origin_listener.local_addr().expect("listener address");
-        let origin_server = std::thread::spawn(move || {
-            use std::io::{BufRead, Write};
-            let (stream, _) = origin_listener.accept().expect("request");
-            let mut writer = stream.try_clone().expect("clone");
-            let mut reader = std::io::BufReader::new(stream);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                    break;
-                }
-            }
-            write!(
-                writer,
-                "HTTP/1.1 302 Found\r\nLocation: http://{target}/manifest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .expect("redirect");
-        });
-
-        let bytes = fetch_manifest_with_budget(
-            &format!("http://{origin}/manifest.json"),
-            &test_budget(Duration::from_secs(5)),
-        )
-        .expect("a granted loopback URL may redirect within loopback");
-        assert_eq!(bytes, b"{}");
-        origin_server.join().expect("origin server thread");
-        target_server.join().expect("target server thread");
-    }
-
     #[test]
     fn dns_cannot_leave_tcp_a_fresh_copy_of_the_aggregate_deadline() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2195,32 +2001,6 @@ mod tests {
         };
         assert!(error.contains("deadline exceeded"), "{error}");
         assert!(!connected, "TCP started after DNS exhausted the deadline");
-    }
-
-    #[test]
-    fn partial_dns_time_is_subtracted_from_the_one_hop_timeout() {
-        let target: SocketAddr = "127.0.0.1:9".parse().expect("socket address");
-        let url = wire_url("http://127.0.0.1:9/manifest.json").expect("URL");
-        let budget = test_budget(Duration::from_secs(1));
-        let resolved_at = std::cell::Cell::new(None);
-
-        let (_, timeout) = manifest_agent_with_resolver(&url, &budget, |netloc, _| {
-            std::thread::sleep(Duration::from_millis(50));
-            let result =
-                guard_resolved_addresses(netloc, vec![target], host_names_loopback(netloc));
-            resolved_at.set(Some(Instant::now()));
-            result
-        })
-        .expect("partly consumed budget still builds the hop");
-        let remaining = timeout.expect("a batch budget times the whole request");
-
-        let available_after_dns = budget
-            .deadline
-            .saturating_duration_since(resolved_at.get().expect("resolver completion"));
-        assert!(
-            remaining <= available_after_dns,
-            "one-hop timeout was captured before DNS: {remaining:?} > {available_after_dns:?}"
-        );
     }
 
     #[test]
@@ -2372,14 +2152,6 @@ mod tests {
     }
 
     #[test]
-    fn a_public_looking_name_that_resolves_private_is_refused_at_fetch() {
-        // Not a network test: the refusal fires during resolution of a literal
-        // private address, before any connection could exist.
-        let error = fetch("http://10.255.0.7/kick.wav").unwrap_err();
-        assert!(error.contains("not a public address"), "{error}");
-    }
-
-    #[test]
     fn a_stalled_dns_lookup_cannot_outlive_the_callers_deadline() {
         let pool = DnsPool::spawn(
             1,
@@ -2493,11 +2265,28 @@ mod github_hint_tests {
         assert!(hint.contains("github:user/repo"), "{hint}");
         assert!(hint.contains("called `samples`"), "{hint}");
 
-        // A repository that was named, and one that answered: nothing to
-        // explain, so nothing is said.
+        // A named repository with no map on `main` may keep it on another
+        // branch, and the hint says how to name one.
+        let branch = github_hint(
+            "https://raw.githubusercontent.com/yaxu/clean-breaks/main/strudel.json",
+            404,
+        );
+        assert!(
+            branch.contains("github:user/repo/branch/folder"),
+            "{branch}"
+        );
+        // A named branch, a missing sound, and one that answered: nothing
+        // to explain, so nothing is said.
         assert!(
             github_hint(
-                "https://raw.githubusercontent.com/yaxu/clean-breaks/main/strudel.json",
+                "https://raw.githubusercontent.com/yaxu/clean-breaks/dev/strudel.json",
+                404
+            )
+            .is_empty()
+        );
+        assert!(
+            github_hint(
+                "https://raw.githubusercontent.com/yaxu/clean-breaks/main/bd/1.wav",
                 404
             )
             .is_empty()

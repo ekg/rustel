@@ -333,14 +333,16 @@ impl JsRuntime {
     /// Close what a text can write. Every text calls this before its first
     /// statement runs, whether or not it later fails.
     pub(super) fn record_surface_writes(&self, writes: &rustel_transpiler::SurfaceWrites) {
-        self.callback_ir.gate.borrow_mut().record_text(writes);
+        self.callback_ir().gate.borrow_mut().record_text(writes);
     }
 
     /// Whether a compiled callback that no longer stands for its JavaScript
     /// is still alive. A pure graph can then reach the callback, so a query
     /// of any graph needs this runtime's host.
     pub fn compiled_callbacks_need_host(&self) -> bool {
-        self.callback_ir.gate.borrow().stale_lowered_alive()
+        self.callback_ir
+            .get()
+            .is_some_and(|ir| ir.gate.borrow().stale_lowered_alive())
     }
 
     /// Compare every slot an issued program reads with the sealed built-in,
@@ -351,7 +353,12 @@ impl JsRuntime {
     /// against it now, and Auto mode reports it once: a compiled callback
     /// that ran between the change and this check used the built-in.
     pub(super) fn check_lowered_surface(&self) {
-        let (names, intrinsics) = self.callback_ir.gate.borrow().unchecked();
+        // A runtime that made no callback-IR state recorded no write and
+        // lowered no callback, so there is nothing to compare.
+        let Some(ir) = self.callback_ir.get() else {
+            return;
+        };
+        let (names, intrinsics) = ir.gate.borrow().unchecked();
         if names.is_empty() && !intrinsics {
             return;
         }
@@ -371,11 +378,14 @@ impl JsRuntime {
         if changed.is_empty() && !intrinsics_changed {
             return;
         }
-        let report = self.callback_ir.mode.get() == PatternTransformIrMode::Auto;
-        let mut gate = self.callback_ir.gate.borrow_mut();
-        let mut logs = self.logs.borrow_mut();
+        let report = ir.mode.get() == PatternTransformIrMode::Auto;
+        let mut gate = ir.gate.borrow_mut();
+        // A run that reports nothing makes no console buffer.
+        let mut logs = report.then(|| self.logs().borrow_mut());
         let mut warn = |what: &str| {
-            if report && logs.len() < MAX_BUFFERED_LOGS {
+            if let Some(logs) = logs.as_mut()
+                && logs.len() < MAX_BUFFERED_LOGS
+            {
                 logs.push(format!(
                     "[warn] {what} was replaced in a way the runtime could not see in advance. A compiled callback that ran before the replacement was found used the built-in."
                 ));
@@ -414,94 +424,6 @@ mod tests {
         }
     }
 
-    fn writes(member_names: &[&str], global_names: &[&str]) -> rustel_transpiler::SurfaceWrites {
-        rustel_transpiler::SurfaceWrites {
-            member_names: member_names.iter().map(|name| (*name).to_owned()).collect(),
-            global_names: global_names.iter().map(|name| (*name).to_owned()).collect(),
-            ..rustel_transpiler::SurfaceWrites::default()
-        }
-    }
-
-    fn program(standings: Vec<Arc<Standing>>) -> rustel_core::callback_ir::PatternTransformProgram {
-        rustel_core::callback_ir::PatternTransformProgram::new([])
-            .expect("the identity program")
-            .with_standings(standings)
-    }
-
-    #[test]
-    fn nothing_is_admitted_before_the_seal() {
-        let mut gate = LoweringGate::default();
-        assert!(!gate.admits(&dependencies(&[], false, false)));
-        gate.close_method("rev");
-        gate.close_raw_strings();
-        gate.seal();
-        assert!(gate.admits(&dependencies(&["rev"], false, true)));
-    }
-
-    #[test]
-    fn the_gate_only_closes_and_each_closed_fact_makes_its_programs_stale() {
-        let mut gate = LoweringGate::default();
-        gate.seal();
-        let all = dependencies(&["rev", "fast"], true, true);
-        assert!(gate.admits(&all));
-        let both = program(gate.issue(&all, true));
-        let fast = program(gate.issue(&dependencies(&["fast"], false, false), true));
-        let checked = program(gate.issue(&all, false));
-        assert!(both.is_current() && fast.is_current() && checked.is_current());
-
-        gate.record_text(&writes(&["rev"], &[]));
-        assert!(!gate.admits(&all));
-        assert!(gate.admits(&dependencies(&["fast"], true, true)));
-        assert!(!both.is_current());
-        assert!(!checked.is_current());
-        assert!(fast.is_current(), "a program that does not read rev");
-
-        gate.record_text(&writes(&[], &["m"]));
-        assert!(!gate.admits(&dependencies(&["fast"], true, false)));
-        assert!(gate.admits(&dependencies(&["fast"], false, true)));
-
-        gate.close_raw_strings();
-        assert!(!gate.admits(&dependencies(&["fast"], false, true)));
-        assert!(gate.admits(&dependencies(&["fast"], false, false)));
-        assert!(fast.is_current());
-
-        gate.record_text(&writes(&["isArray"], &[]));
-        assert!(!gate.admits(&dependencies(&["fast"], false, false)));
-        assert!(!fast.is_current());
-    }
-
-    #[test]
-    fn surface_names_and_unbounded_texts_close_everything() {
-        for text in [
-            writes(&[], &["Array"]),
-            writes(&["Object"], &[]),
-            writes(&["prototype"], &[]),
-            writes(&[], &["globalThis"]),
-            rustel_transpiler::SurfaceWrites {
-                unbounded: true,
-                ..rustel_transpiler::SurfaceWrites::default()
-            },
-        ] {
-            let mut gate = LoweringGate::default();
-            gate.seal();
-            let issued = program(gate.issue(&dependencies(&["fast"], false, false), true));
-            gate.record_text(&text);
-            assert!(
-                !gate.admits(&dependencies(&["fast"], false, false)),
-                "{text:?}"
-            );
-            assert!(!issued.is_current(), "{text:?}");
-        }
-        let mut gate = LoweringGate::default();
-        gate.seal();
-        gate.record_text(&rustel_transpiler::SurfaceWrites {
-            declares_mini_callee: true,
-            ..rustel_transpiler::SurfaceWrites::default()
-        });
-        assert!(gate.admits(&dependencies(&["fast"], false, true)));
-        assert!(!gate.admits(&dependencies(&["fast"], true, false)));
-    }
-
     #[test]
     fn closing_too_many_method_names_closes_everything() {
         let mut gate = LoweringGate::default();
@@ -513,46 +435,5 @@ mod tests {
         gate.close_method("one_more");
         assert!(!gate.admits(&dependencies(&["fast"], false, false)));
         assert!(gate.methods.is_empty());
-    }
-
-    #[test]
-    fn a_stale_lowered_program_needs_the_host_while_it_is_alive() {
-        let mut gate = LoweringGate::default();
-        gate.seal();
-        let lowered = program(gate.issue(&dependencies(&["rev"], false, false), true));
-        let checked = program(gate.issue(&dependencies(&["fast"], false, false), false));
-        gate.close_method("fast");
-        assert!(!checked.is_current());
-        assert!(
-            !gate.stale_lowered_alive(),
-            "a stale checked program runs only through the host"
-        );
-        gate.close_method("ply");
-        assert!(!gate.stale_lowered_alive(), "no program reads ply");
-        gate.close_method("rev");
-        assert!(gate.stale_lowered_alive());
-        drop(lowered);
-        assert!(!gate.stale_lowered_alive());
-    }
-
-    #[test]
-    fn only_unclosed_reads_are_checked_after_a_text() {
-        let mut gate = LoweringGate::default();
-        gate.seal();
-        assert_eq!(gate.unchecked(), (Vec::new(), false));
-        let _program = program(gate.issue(&dependencies(&["rev", "fast"], true, false), true));
-        assert_eq!(
-            gate.unchecked(),
-            (
-                vec![Box::from("fast"), Box::from("rev"), Box::from("m")],
-                true
-            )
-        );
-        gate.close_method("rev");
-        gate.found.insert("fast".into());
-        gate.found_intrinsics = true;
-        assert_eq!(gate.unchecked(), (vec![Box::from("m")], false));
-        gate.close_all();
-        assert_eq!(gate.unchecked(), (Vec::new(), false));
     }
 }

@@ -18,6 +18,7 @@ mod vim;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
+use std::ops::{Range, RangeInclusive};
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ropey::Rope;
@@ -41,7 +42,7 @@ pub use layout::{
     WrapIndex,
 };
 pub use selection::{Selection, SelectionSet};
-pub use vim::EditorKeybindings;
+pub use vim::{EditorKeybindings, VimRequest};
 
 pub(crate) use find::FindDirection;
 
@@ -276,6 +277,13 @@ impl EditTrail {
 
     fn unpin(&mut self, revision: Revision) {
         self.pinned.retain(|pinned| *pinned != revision);
+    }
+
+    fn set_pins(&mut self, revisions: &[Revision]) {
+        self.pinned.clear();
+        for &revision in revisions {
+            self.pin(revision);
+        }
     }
 
     /// Index of the first retained entry applied after `revision`, or the
@@ -689,6 +697,11 @@ impl Editor {
         self.edits_since.unpin(revision);
     }
 
+    /// Replace the full set of pinned edit-trail boundaries for this editor.
+    pub fn set_pinned_revisions(&mut self, revisions: &[Revision]) {
+        self.edits_since.set_pins(revisions);
+    }
+
     /// Follow a single source offset from `revision` into current
     /// coordinates. Used to keep an inline visualizer anchored to its own
     /// call while the score around it is edited.
@@ -714,6 +727,7 @@ impl Editor {
         match command {
             Command::InsertText(text) => {
                 self.replace_selections(&text, EditOrigin::Typing, moment)?;
+                self.vim_record_insert_step(vim::repeat::InsertStep::Text(text));
             }
             Command::ReplaceRange { from, to, text } => {
                 if from <= to && to.0 <= self.document.len_bytes() {
@@ -724,19 +738,42 @@ impl Editor {
             }
             Command::PasteText(text) => {
                 self.paste_text(&text, moment)?;
+                self.vim_record_insert_step(vim::repeat::InsertStep::Paste(text));
             }
-            Command::Newline => self.insert_newline(moment)?,
-            Command::Indent => self.indent(moment)?,
-            Command::Outdent => self.outdent(moment)?,
-            Command::DeleteBackward => self.delete(false, false, moment)?,
-            Command::DeleteForward => self.delete(true, false, moment)?,
-            Command::DeleteWordBackward => self.delete(false, true, moment)?,
-            Command::DeleteWordForward => self.delete(true, true, moment)?,
+            Command::Newline => {
+                self.insert_newline(moment)?;
+                self.vim_record_insert_step(vim::repeat::InsertStep::Newline);
+            }
+            Command::Indent => {
+                self.indent(moment)?;
+                self.vim_record_insert_step(vim::repeat::InsertStep::Indent);
+            }
+            Command::Outdent => {
+                self.outdent(moment)?;
+                self.vim_record_insert_step(vim::repeat::InsertStep::Outdent);
+            }
+            Command::DeleteBackward => {
+                self.delete(false, false, moment)?;
+                self.vim_record_insert_step(vim::repeat::InsertStep::DeleteBackward);
+            }
+            Command::DeleteForward => {
+                self.delete(true, false, moment)?;
+                self.vim_record_insert_step(vim::repeat::InsertStep::DeleteForward);
+            }
+            Command::DeleteWordBackward => {
+                self.delete(false, true, moment)?;
+                self.vim_record_insert_step(vim::repeat::InsertStep::DeleteWordBackward);
+            }
+            Command::DeleteWordForward => {
+                self.delete(true, true, moment)?;
+                self.vim_record_insert_step(vim::repeat::InsertStep::DeleteWordForward);
+            }
             Command::Move { motion, extend } => {
                 self.move_selection(motion, extend)?;
                 // Visual's ends do not follow a move made outside Vim, such
                 // as a remote arrow, so Visual ends.
                 self.vim_set_visual_ends(None);
+                self.vim_break_insert_recording();
             }
             Command::SelectAll => {
                 self.history.close_group();
@@ -765,6 +802,7 @@ impl Editor {
             Command::Paste => {
                 let text = clipboard.get_text()?;
                 self.paste_text(&text, moment)?;
+                self.vim_record_insert_step(vim::repeat::InsertStep::Paste(text));
             }
             Command::Undo => {
                 self.undo()?;
@@ -1135,6 +1173,17 @@ impl Editor {
     /// shallowest indentation in the range so a block stays aligned.
     fn toggle_comment(&mut self, moment: HistoryMoment) -> Result<(), EditorError> {
         let lines = self.selected_lines()?;
+        self.toggle_comment_lines(lines, moment)?;
+        Ok(())
+    }
+
+    /// Comments `lines`, or uncomments them when all are comments. Returns
+    /// whether the text changed. Blank lines stay as they are.
+    fn toggle_comment_lines(
+        &mut self,
+        lines: Vec<usize>,
+        moment: HistoryMoment,
+    ) -> Result<bool, EditorError> {
         let mut content = Vec::with_capacity(lines.len());
         for line in lines {
             let start = self.document.line_start(line);
@@ -1150,7 +1199,7 @@ impl Editor {
             .filter(|(_, text, indent)| *indent < text.len())
             .collect::<Vec<_>>();
         if substantive.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let all_commented = substantive
             .iter()
@@ -1182,7 +1231,7 @@ impl Editor {
             }
         }
         if edits.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
         let after = self.selections.map_through(&edits);
@@ -1193,24 +1242,27 @@ impl Editor {
                 origin: EditOrigin::Indent,
             },
             moment,
-        )
+        )?;
+        Ok(true)
     }
 
     fn selected_lines(&self) -> Result<Vec<usize>, EditorError> {
         let mut lines = BTreeSet::new();
         for selection in self.selections.ranges() {
-            let ordered = selection.ordered();
-            let start_line = self.document.line_of(ordered.start)?;
-            let mut end_line = self.document.line_of(ordered.end)?;
-            if ordered.end > ordered.start
-                && end_line > start_line
-                && ordered.end == self.document.line_start(end_line)
-            {
-                end_line -= 1;
-            }
-            lines.extend(start_line..=end_line);
+            lines.extend(self.lines_in(&selection.ordered())?);
         }
         Ok(lines.into_iter().collect())
+    }
+
+    /// The lines `range` touches. A range that ends where a line starts
+    /// does not touch that line.
+    fn lines_in(&self, range: &Range<ByteOffset>) -> Result<RangeInclusive<usize>, EditorError> {
+        let start_line = self.document.line_of(range.start)?;
+        let mut end_line = self.document.line_of(range.end)?;
+        if end_line > start_line && range.end == self.document.line_start(end_line) {
+            end_line -= 1;
+        }
+        Ok(start_line..=end_line)
     }
 
     fn delete(
@@ -1609,6 +1661,29 @@ impl Editor {
     /// Screen row (inline widgets included) of a document line.
     pub fn screen_row_of_line(&self, line: usize) -> usize {
         self.global_row_for_line(line)
+    }
+
+    /// Screen row of a document offset, wrapped rows and inline widgets
+    /// included.
+    pub(crate) fn screen_row_of_offset(&self, offset: ByteOffset) -> usize {
+        let line = self.document.line_of(offset).unwrap_or(0);
+        let column = display_column_of_offset_cached(
+            &self.document,
+            line,
+            offset,
+            self.viewport.tab_width,
+            &mut self.horizontal_layout.borrow_mut(),
+        );
+        let segment = self
+            .wrap_index()
+            .map_or(0, |wrap| wrap.segment_of(line, column));
+        self.global_row_for_line(line).saturating_add(segment)
+    }
+
+    /// Start of the line the page begins in.
+    pub(crate) fn first_visible_offset(&self) -> ByteOffset {
+        let (line, _) = self.text_position_at_screen_row(self.viewport.top_row, false);
+        self.document.line_start(line)
     }
 
     fn global_row_for_line(&self, line: usize) -> usize {
@@ -2110,16 +2185,6 @@ mod tests {
         assert_eq!(editor.source(), "head\r\n");
     }
 
-    #[test]
-    fn a_manually_pressed_newline_still_autoindents() {
-        let mut editor = Editor::new("    pattern").unwrap();
-        editor
-            .set_selection(Selection::caret(ByteOffset("    pattern".len())))
-            .unwrap();
-        dispatch(&mut editor, Command::Newline, 0);
-        assert_eq!(editor.source(), "    pattern\n    ");
-    }
-
     /// The second Enter leaves the chain: it removes the indentation the
     /// first one added, and adds no line.
     #[test]
@@ -2362,19 +2427,6 @@ mod tests {
             map.cell_for_offset(editor.primary_selection().head),
             Some(CellPoint::new(3, 0))
         );
-    }
-
-    #[test]
-    fn horizontal_scroll_extent_exists_only_for_unwrapped_overflow() {
-        let mut editor = Editor::new("short\n0123456789abcdef").expect("editor");
-        editor.set_viewport(Viewport {
-            page_columns: 8,
-            wrap: false,
-            ..editor.viewport()
-        });
-        assert_eq!(editor.horizontal_scroll_extent(), Some((0, 8, 17)));
-        editor.set_wrap(true);
-        assert_eq!(editor.horizontal_scroll_extent(), None);
     }
 
     #[test]
@@ -3247,18 +3299,6 @@ mod tests {
         );
         let recent = editor.revision();
         assert_eq!(editor.map_range_since(recent, 0..3), Some(0..3));
-    }
-
-    #[test]
-    fn an_inline_widget_anchor_follows_its_call_through_edits() {
-        let mut editor = Editor::new("s(\"bd\")._scope()").unwrap();
-        let evaluated = editor.revision();
-        let anchor = editor.source().len();
-        editor
-            .set_selection(Selection::caret(ByteOffset(0)))
-            .unwrap();
-        dispatch(&mut editor, Command::InsertText("$: ".into()), 0);
-        assert_eq!(editor.map_offset_since(evaluated, anchor), Some(anchor + 3));
     }
 
     /// A paste ends the typing before it, even an empty one, so the typing

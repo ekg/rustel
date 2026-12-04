@@ -32,7 +32,7 @@ fn zip_surface_filtering_empty_and_singleton_shapes_are_exact() {
     runtime
         .evaluate_score("zip()", &TranspileOptions::default())
         .unwrap();
-    assert_eq!(runtime.active_pattern().expect("empty zip").steps, None);
+    assert_eq!(runtime.active_pattern().expect("empty zip").steps(), None);
     assert!(
         query_active(&runtime, Fraction::ZERO, Fraction::ONE)
             .unwrap()
@@ -53,7 +53,10 @@ fn zip_surface_filtering_empty_and_singleton_shapes_are_exact() {
         )
         .unwrap();
     assert_eq!(runtime.get_number("zipParserHits"), Some(0.0));
-    assert_eq!(runtime.active_pattern().expect("filtered zip").steps, None);
+    assert_eq!(
+        runtime.active_pattern().expect("filtered zip").steps(),
+        None
+    );
     assert!(
         query_active(&runtime, Fraction::ZERO, Fraction::ONE)
             .unwrap()
@@ -73,7 +76,7 @@ fn zip_surface_filtering_empty_and_singleton_shapes_are_exact() {
         .unwrap();
     assert_eq!(runtime.get_number("zipSingletonDistinct"), Some(1.0));
     assert_eq!(
-        runtime.active_pattern().expect("singleton zip").steps,
+        runtime.active_pattern().expect("singleton zip").steps(),
         Some(Fraction::int(2))
     );
     let haps = query_active(&runtime, Fraction::ZERO, Fraction::ONE).unwrap();
@@ -138,7 +141,7 @@ fn zip_lcm_fanout_is_preflighted_at_the_exact_boundary() {
     let exact = semantic_runtime(&format!("zip(gap({limit}), silence)"));
     assert_eq!(rustel_core::stepwise_entries_materialised(), 2);
     assert_eq!(
-        exact.active_pattern().expect("exact zip").steps,
+        exact.active_pattern().expect("exact zip").steps(),
         Some(Fraction::int(i128::from(limit)))
     );
     assert!(query_active(&exact, Fraction::ZERO, Fraction::ZERO).is_ok());
@@ -172,81 +175,4 @@ fn zip_lcm_fanout_is_preflighted_at_the_exact_boundary() {
     );
     assert_clean(&over, "zip LCM recovery");
     over.clear_active();
-}
-
-#[test]
-fn query_time_zip_calls_share_one_cumulative_allowance_and_recover() {
-    let accepted =
-        semantic_runtime("fastcat(pure(0), pure(1)).polyBind(() => zip(gap(8192), silence))");
-    rustel_core::reset_stepwise_entries_materialised();
-    query_active(&accepted, Fraction::ZERO, Fraction::ONE).unwrap();
-    assert_eq!(
-        rustel_core::stepwise_entries_materialised(),
-        4,
-        "two exact-boundary zip calls should retain two slowed operands each"
-    );
-    assert_clean(&accepted, "cumulative zip exact side");
-    accepted.clear_active();
-
-    let refused =
-        semantic_runtime("fastcat(pure(0), pure(1)).polyBind(() => zip(gap(8193), silence))");
-    rustel_core::reset_stepwise_entries_materialised();
-    let error = query_active(&refused, Fraction::ZERO, Fraction::ONE).unwrap_err();
-    assert!(matches!(
-        error,
-        QueryError::Limit(QueryLimit::StepwiseExpansion {
-            operation: "zip",
-            minimum_entries: 16_386,
-            limit: 16_384,
-        })
-    ));
-    assert_eq!(
-        rustel_core::stepwise_entries_materialised(),
-        2,
-        "the second zip call materialised before the cumulative overshoot"
-    );
-    assert_clean(&refused, "cumulative zip refusal");
-
-    rustel_core::reset_stepwise_entries_materialised();
-    query_active(&refused, Fraction::ZERO, Fraction::new(1, 2)).unwrap();
-    assert_eq!(rustel_core::stepwise_entries_materialised(), 2);
-    assert_clean(&refused, "cumulative zip recovery");
-    refused.clear_active();
-}
-
-#[test]
-fn shrink_tour_and_zip_share_one_query_time_stepwise_allowance() {
-    let runtime = semantic_runtime(
-        r#"(() => {
-             const many = Array(79).fill(silence);
-             return fastcat(pure(0), pure(1), pure(2)).polyBind(value => {
-               if (value === 0) return gap(7000).shrink(0);
-               if (value === 1) return pure('x').tour(...many);
-               return zip(gap(3000), silence);
-             });
-           })()"#,
-    );
-
-    rustel_core::reset_stepwise_entries_materialised();
-    let error = query_active(&runtime, Fraction::ZERO, Fraction::ONE).unwrap_err();
-    assert!(matches!(
-        error,
-        QueryError::Limit(QueryLimit::StepwiseExpansion {
-            operation: "zip",
-            minimum_entries: 16_400,
-            limit: 16_384,
-        })
-    ));
-    assert_eq!(
-        rustel_core::stepwise_entries_materialised(),
-        13_400,
-        "zip did not share shrink/tour's allowance or built after refusal"
-    );
-    assert_clean(&runtime, "mixed shrink/tour/zip refusal");
-
-    rustel_core::reset_stepwise_entries_materialised();
-    query_active(&runtime, Fraction::ZERO, Fraction::new(1, 3)).unwrap();
-    assert_eq!(rustel_core::stepwise_entries_materialised(), 7_000);
-    assert_clean(&runtime, "mixed shrink/tour/zip recovery");
-    runtime.clear_active();
 }

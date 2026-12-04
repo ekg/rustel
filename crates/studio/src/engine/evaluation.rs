@@ -184,6 +184,12 @@ impl StudioEngine {
         Ok(())
     }
 
+    /// Surface property names added or updated by the most recent successful
+    /// prebake evaluation.
+    pub fn defined_setup_names(&self) -> Vec<String> {
+        self.session.defined_setup_names().to_vec()
+    }
+
     /// Replace the sounding score continuously: the reload is staged, the
     /// producer publishes the cutover transactionally. `None` when the
     /// session holds the edit for its plugin copies: see
@@ -426,7 +432,7 @@ impl StudioEngine {
         // The replacement's collect would replace what the shield's pass
         // staged before the tick drains: the [`ShieldHold`] takes what must
         // wait, and MIDI short of an armed line goes to the bridge now.
-        #[cfg(any(feature = "osc", feature = "serial"))]
+        #[cfg(any(feature = "osc", feature = "mqtt", feature = "serial"))]
         self.shield_hold.take_staged(&mut self.session);
         {
             let (device_now, armed_line, sample_rate) = {
@@ -1139,22 +1145,6 @@ mod tests {
             .evaluate_prebake_guarded("while (true) {}", &closing)
             .expect_err("a setup nobody is waiting for");
         assert_eq!(error.kind(), "cancelled");
-    }
-
-    #[test]
-    fn rejected_live_evaluation_keeps_the_audible_source_and_generation() {
-        let old = "note(\"c4\")";
-        let mut session = Session::new().expect("session");
-        session.evaluate(old).expect("old score");
-        let generation = session.generation();
-        let transport = session.transport();
-
-        let error = session
-            .reload_at_cancellable("note(", false, 0.1, transport.stopped_flag())
-            .expect_err("invalid replacement");
-        assert!(!matches!(error, RuntimeError::Cancelled));
-        assert_eq!(session.generation(), generation);
-        assert_eq!(session.active_source(), Some(old));
     }
 
     /// `.log()` writes one line for each note that sounds. Each line

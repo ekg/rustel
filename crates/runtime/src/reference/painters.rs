@@ -14,6 +14,29 @@ use rustel_core::reference::{ReferenceEntry, ReferenceParam};
 /// The painters' entries, in the order the renderer dispatches them.
 pub const PAINTER_REFERENCE_ENTRIES: &[ReferenceEntry] = &[
     ReferenceEntry {
+        name: "_print",
+        synonyms: &[],
+        summary: "Shows the time and the values of each event under the call.",
+        description: "Shows each event that has sounded, with its time in cycles and its values. `print` writes the same text to the log.",
+        params: &[
+            ReferenceParam {
+                name: "round",
+                r#type: "number",
+                description: "decimal digits for the event time. defaults to 4. `0` shows only the cycle",
+            },
+            ReferenceParam {
+                name: "padding",
+                r#type: "number",
+                description: "integer digits reserved for the cycle. defaults to 3",
+            },
+        ],
+        examples: &["s(\"bd sd hh cp\")._print()"],
+        tags: &["visualization"],
+        no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
         name: "pianoroll",
         synonyms: &[],
         summary: "Visualises a pattern as a scrolling 'pianoroll', displayed in the background of the editor.",
@@ -377,6 +400,54 @@ pub const PAINTER_REFERENCE_ENTRIES: &[ReferenceEntry] = &[
             },
         ],
         examples: &["s(\"sawtooth\")._scope()"],
+        tags: &["visualization"],
+        no_autocomplete: false,
+        deprecated: false,
+        origin: "rustel",
+    },
+    ReferenceEntry {
+        name: "fscope",
+        synonyms: &[],
+        summary: "Renders a frequency-domain oscilloscope for the audio signal.",
+        description: "Renders a frequency-domain oscilloscope across FFT bins. `pos` places the baseline, `lean` shifts bars above or below the baseline (0.5 centered, 1 upward, 0 downward), `scale` scales bar height, and `min`/`max` set the decibel range.",
+        params: &[
+            ReferenceParam {
+                name: "config",
+                r#type: "object",
+                description: "optional config with color, scale, pos, lean, min, max",
+            },
+            ReferenceParam {
+                name: "color",
+                r#type: "string",
+                description: "bar color as hex, hsl(), or color name.",
+            },
+            ReferenceParam {
+                name: "scale",
+                r#type: "number",
+                description: "scales bar height (default 1 in terminal panes).",
+            },
+            ReferenceParam {
+                name: "pos",
+                r#type: "number",
+                description: "baseline y-position from 0 (top) to 1 (bottom).",
+            },
+            ReferenceParam {
+                name: "lean",
+                r#type: "number",
+                description: "vertical alignment around pos (0.5 symmetric, 1 up, 0 down).",
+            },
+            ReferenceParam {
+                name: "min",
+                r#type: "number",
+                description: "minimum dB floor (default -100).",
+            },
+            ReferenceParam {
+                name: "max",
+                r#type: "number",
+                description: "maximum dB ceiling (default 0).",
+            },
+        ],
+        examples: &["s(\"sawtooth\")._fscope()", "s(\"sawtooth\").fscope()"],
         tags: &["visualization"],
         no_autocomplete: false,
         deprecated: false,

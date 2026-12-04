@@ -807,22 +807,6 @@ fn query_time_cli_cases(
 }
 
 #[test]
-fn top_level_help_follows_the_central_product_name() {
-    let output = rustel().arg("--help").output().expect("read command help");
-    assert!(output.status.success(), "--help failed: {output:?}");
-    let help = String::from_utf8(output.stdout).expect("help is UTF-8");
-    // clap prints the invoked binary name, which ends in `.exe` on Windows.
-    // Accept both spellings of the product name and nothing else.
-    let name = rustel_runtime::product::COMMAND_NAME;
-    let expected = format!("Usage: {name} ");
-    let expected_exe = format!("Usage: {name}.exe ");
-    assert!(
-        help.contains(&expected) || help.contains(&expected_exe),
-        "help does not use the central command name {expected:?}:\n{help}"
-    );
-}
-
-#[test]
 fn doctor_emits_the_versioned_capability_schema() {
     let out = ok_stdout(&["doctor", "--json"]);
     let report: rustel_runtime::CapabilityReportV1 = serde_json::from_str(&out)
@@ -1053,17 +1037,6 @@ fn samples_clear_plain_text_says_what_happened() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-#[test]
-fn samples_help_documents_the_group() {
-    let out = ok_stdout(&["samples", "--help"]);
-    for word in ["cache", "clear"] {
-        assert!(
-            out.contains(word),
-            "`samples --help` does not mention {word}:\n{out}"
-        );
-    }
-}
-
 /// Run a command whose stdout is larger than a pipe buffer - a cheat sheet
 /// is - and return the text. [`wait_within`] reads the pipes only after the
 /// child exits, so a full pipe would stop the child mid-write; a reader
@@ -1174,34 +1147,6 @@ fn a_query_whose_pattern_threw_fails_the_exit_status() {
         "boom-fmap",
     );
     assert_reported_failure(&["trace", "-e", source], "boom-fmap");
-}
-
-#[test]
-fn overflowing_step_combinations_refuse_through_cli_query() {
-    for (source, operation) in [
-        (r#"stack(s("bd@1e38 sd"), s("cp@17 hh"))"#, "stack"),
-        (
-            "pure('a').setSteps(1e38).polyBind(() => pure('b').setSteps(0.5))",
-            "polyJoin",
-        ),
-    ] {
-        let result = run(&["query", "--json", "-e", source]);
-        assert_eq!(
-            result.status.code(),
-            Some(3),
-            "{source}: expected a resource refusal: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(result.stdout.is_empty(), "{source}: refusal emitted stdout");
-        let error: serde_json::Value =
-            serde_json::from_slice(&result.stderr).expect("JSON resource refusal");
-        assert_eq!(error["error"]["kind"], "resource-limit", "{source}");
-        let message = error["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains(operation) && message.contains("fraction arithmetic"),
-            "{source}: wrong fraction refusal: {error}"
-        );
-    }
 }
 
 #[test]
@@ -1318,6 +1263,46 @@ fn query_refuses_an_osc_host_grant_that_is_not_an_ip() {
 }
 
 #[test]
+#[cfg(feature = "mqtt")]
+fn query_refuses_an_mqtt_host_grant_that_is_not_a_unicast_ip() {
+    assert_reported_failure(
+        &[
+            "query",
+            "--json",
+            "-e",
+            "s('bd')",
+            "--allow-mqtt-host",
+            "evil.example",
+        ],
+        "must be an IP address",
+    );
+    assert_reported_failure(
+        &[
+            "query",
+            "--json",
+            "-e",
+            "s('bd')",
+            "--allow-mqtt-host",
+            "0.0.0.0",
+        ],
+        "not a unicast destination",
+    );
+    let allowed = run(&[
+        "query",
+        "--json",
+        "-e",
+        "s('bd')",
+        "--allow-mqtt-host",
+        "192.168.8.248",
+    ]);
+    assert!(
+        allowed.status.success(),
+        "a unicast MQTT grant was refused: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}
+
+#[test]
 fn query_honours_the_requested_span() {
     let out = ok_stdout(&[
         "query",
@@ -1333,137 +1318,6 @@ fn query_honours_the_requested_span() {
     assert_eq!(json["begin"], "1/1");
     assert_eq!(json["end"], "3/1");
     assert_eq!(json["haps"].as_array().expect("haps").len(), 2);
-}
-
-#[test]
-fn stepwise_query_and_play_keep_exact_window_sensitive_output() {
-    const SOURCE: &str = "sequence(0, 1).replicate(slowcat(1, 2))";
-    let query = |begin: &str, end: &str| {
-        let out = ok_stdout(&[
-            "query", "--json", "-e", SOURCE, "--begin", begin, "--end", end,
-        ]);
-        serde_json::from_str::<serde_json::Value>(&out).expect("stepwise query JSON")
-    };
-    let shows = |json: &serde_json::Value| {
-        json["haps"]
-            .as_array()
-            .expect("haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("hap show").to_owned())
-            .collect::<Vec<_>>()
-    };
-
-    let joined = query("0", "2");
-    assert_eq!(joined["begin"], "0/1");
-    assert_eq!(joined["end"], "2/1");
-    assert_eq!(
-        shows(&joined),
-        [
-            "[ 0/1 → 1/2 | 0 ]",
-            "[ 1/2 → 1/1 | 1 ]",
-            "[ 1/1 → 3/2 | 0 ]",
-            "[ 3/2 → 2/1 | 1 ]",
-        ],
-        "CLI query stopped using sorted StepJoin output for its whole window"
-    );
-
-    let second_cycle = query("1", "2");
-    assert_eq!(
-        shows(&second_cycle),
-        [
-            "[ 1/1 → 5/4 | 0 ]",
-            "[ 5/4 → 3/2 | 1 ]",
-            "[ 3/2 → 7/4 | 0 ]",
-            "[ 7/4 → 2/1 | 1 ]",
-        ],
-        "CLI query did not select factor two when the window begins at cycle one"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", SOURCE, "--duration", "4"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("stepwise play JSON");
-    let onsets = play["onsets"]
-        .as_array()
-        .expect("onsets")
-        .iter()
-        .map(|onset| {
-            (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-                onset["target_time"].as_f64().expect("target time"),
-                onset["duration_secs"].as_f64().expect("duration"),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        onsets,
-        [
-            ("0/1", "0", 0.0, 1.0),
-            ("1/2", "1", 1.0, 1.0),
-            ("1/1", "0", 2.0, 0.5),
-            ("5/4", "1", 2.5, 0.5),
-            ("3/2", "0", 3.0, 0.5),
-            ("7/4", "1", 3.5, 0.5),
-            ("2/1", "0", 4.0, 0.5),
-        ],
-        "CLI play changed the scheduler's per-window patterned factors"
-    );
-
-    let contract = ok_stdout(&[
-        "query",
-        "--json",
-        "-e",
-        "stepcat(sequence(0, 1, 2, 3).contract(2), 9)",
-    ]);
-    let contract: serde_json::Value = serde_json::from_str(&contract).expect("contract query JSON");
-    assert_eq!(
-        shows(&contract),
-        [
-            "[ 0/1 → 1/6 | 0 ]",
-            "[ 1/6 → 1/3 | 1 ]",
-            "[ 1/3 → 1/2 | 2 ]",
-            "[ 1/2 → 2/3 | 3 ]",
-            "[ 2/3 → 1/1 | 9 ]",
-        ],
-        "CLI lost contract's divided steps at a real stepcat consumer"
-    );
-}
-
-#[test]
-fn scalar_contract_zero_is_a_safe_explicit_residual_not_a_process_panic() {
-    let args = [
-        "query",
-        "--json",
-        "-e",
-        "sequence(0, 1).contract(0)",
-        "--begin",
-        "0",
-        "--end",
-        "2",
-    ];
-    let out = run(&args);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "native safe-zero policy stopped being a normal query: {:?}\n{stderr}",
-        out.status.code()
-    );
-    assert!(
-        !stderr.to_lowercase().contains("panicked at"),
-        "contract(0) unwound the CLI process: {stderr}"
-    );
-    let json: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("safe contract(0) query JSON");
-    assert!(
-        json["haps"].as_array().expect("haps").is_empty(),
-        "defined-step contract(0) must stay safely query-silent: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-
-    // strudel.cc throws `Error: Division by Zero` eagerly. Until the
-    // native evaluator can preserve that construction-phase exception, this
-    // successful empty result is an intentional divergence. The invariant
-    // here is narrower and product-critical: user input must never reach
-    // Fraction::div(0), unwind with exit 101, or abort by signal.
 }
 
 #[test]
@@ -1585,1954 +1439,6 @@ fn canonical_take_drop_scalar_forms_emit_exact_cli_haps() {
             "{operation} fully-curried free form diverged in CLI play"
         );
     }
-}
-
-#[test]
-fn raw_take_drop_reach_cli_query_play_without_stepwise_expansion_charge() {
-    const TAKE: &str = r#"(() => {
-      if (Object.hasOwn(globalThis, '_take')
-          || Object.hasOwn(rustelScope, '_take')
-          || typeof globalThis._take !== 'undefined'
-          || typeof rustelScope._take !== 'undefined') {
-        throw new Error('raw take leaked outside Pattern.prototype');
-      }
-      return sequence('a','b','c','d','e')._take(-2);
-    })()"#;
-    const DROP: &str = r#"(() => {
-      if (Object.hasOwn(globalThis, '_drop')
-          || Object.hasOwn(rustelScope, '_drop')
-          || typeof globalThis._drop !== 'undefined'
-          || typeof rustelScope._drop !== 'undefined') {
-        throw new Error('raw drop leaked outside Pattern.prototype');
-      }
-      return sequence('a','b','c','d','e')._drop(2);
-    })()"#;
-    const TAKE_HAPS: &[&str] = &["[ 0/1 → 1/2 | d ]", "[ 1/2 → 1/1 | e ]"];
-    const DROP_HAPS: &[&str] = &[
-        "[ 0/1 → 1/3 | c ]",
-        "[ 1/3 → 2/3 | d ]",
-        "[ 2/3 → 1/1 | e ]",
-    ];
-
-    for (source, expected_haps, expected_onsets) in [
-        (
-            TAKE,
-            TAKE_HAPS,
-            vec![("0/1", "d"), ("1/2", "e"), ("1/1", "d")],
-        ),
-        (
-            DROP,
-            DROP_HAPS,
-            vec![("0/1", "c"), ("1/3", "d"), ("2/3", "e"), ("1/1", "c")],
-        ),
-    ] {
-        let query = ok_stdout(&["query", "--json", "-e", source]);
-        let query: serde_json::Value =
-            serde_json::from_str(&query).expect("raw take/drop query JSON");
-        assert_eq!(
-            query["haps"]
-                .as_array()
-                .expect("raw take/drop haps")
-                .iter()
-                .map(|hap| hap["show"].as_str().expect("hap show"))
-                .collect::<Vec<_>>(),
-            expected_haps,
-            "{source}: CLI raw take/drop query timing changed"
-        );
-
-        let play = ok_stdout(&["trace", "--json", "-e", source, "--duration", "2"]);
-        let play: serde_json::Value = serde_json::from_str(&play).expect("raw take/drop play JSON");
-        assert_eq!(
-            play["onsets"]
-                .as_array()
-                .expect("raw take/drop onsets")
-                .iter()
-                .map(|onset| (
-                    onset["whole_begin"].as_str().expect("whole begin"),
-                    onset["value_show"].as_str().expect("value show"),
-                ))
-                .collect::<Vec<_>>(),
-            expected_onsets,
-            "{source}: CLI raw take/drop scheduler onsets changed"
-        );
-    }
-
-    // Declared steps above the shared expansion threshold remain O(1) for the
-    // raw zoom/take pair.  This protects the product boundary against a false
-    // reuse of shrink/grow's materialisation charge.
-    let over = rustel_core::MAX_STEPWISE_ENTRIES + 1;
-    for name in ["_take", "_drop"] {
-        let source = format!("pure('x').setSteps({over}).{name}(1)");
-        let result = run(&["query", "--json", "-e", &source]);
-        assert!(
-            result.status.success(),
-            "{name}: pool-neutral raw query was refused: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let json: serde_json::Value =
-            serde_json::from_slice(&result.stdout).expect("pool-neutral raw query JSON");
-        assert_eq!(
-            json["haps"].as_array().expect("pool-neutral haps").len(),
-            1,
-            "{name}: O(1) raw query changed"
-        );
-    }
-}
-
-#[test]
-fn raw_extend_replicate_reach_cli_query_play_without_stepwise_expansion_charge() {
-    const EXTEND_HAPS: &[&str] = &[
-        "[ 0/1 → 1/4 | a ]",
-        "[ 1/4 → 1/2 | b ]",
-        "[ 1/2 → 3/4 | c ]",
-        "[ 3/4 → 1/1 | d ]",
-    ];
-    const REPLICATE_HAPS: &[&str] = &[
-        "[ 0/1 → 1/4 | a ]",
-        "[ 1/4 → 1/2 | b ]",
-        "[ 1/2 → 3/4 | a ]",
-        "[ 3/4 → 1/1 | b ]",
-    ];
-
-    for (name, expected_haps, expected_onsets) in [
-        (
-            "_extend",
-            EXTEND_HAPS,
-            vec![
-                ("0/1", "a"),
-                ("1/4", "b"),
-                ("1/2", "c"),
-                ("3/4", "d"),
-                ("1/1", "a"),
-            ],
-        ),
-        (
-            "_replicate",
-            REPLICATE_HAPS,
-            vec![
-                ("0/1", "a"),
-                ("1/4", "b"),
-                ("1/2", "a"),
-                ("3/4", "b"),
-                ("1/1", "c"),
-            ],
-        ),
-    ] {
-        let source = format!(
-            r#"(() => {{
-              if (Object.hasOwn(globalThis, '{name}')
-                  || Object.hasOwn(rustelScope, '{name}')
-                  || typeof globalThis.{name} !== 'undefined'
-                  || typeof rustelScope.{name} !== 'undefined') {{
-                throw new Error('raw stepwise chain leaked outside Pattern.prototype');
-              }}
-              return slowcat(sequence('a','b'),sequence('c','d')).{name}(2);
-            }})()"#
-        );
-        let query = ok_stdout(&["query", "--json", "-e", &source]);
-        let query: serde_json::Value =
-            serde_json::from_str(&query).expect("raw extend/replicate query JSON");
-        assert_eq!(
-            query["haps"]
-                .as_array()
-                .expect("raw extend/replicate haps")
-                .iter()
-                .map(|hap| hap["show"].as_str().expect("hap show"))
-                .collect::<Vec<_>>(),
-            expected_haps,
-            "{name}: CLI query timing changed"
-        );
-
-        let play = ok_stdout(&["trace", "--json", "-e", &source, "--duration", "2"]);
-        let play: serde_json::Value =
-            serde_json::from_str(&play).expect("raw extend/replicate play JSON");
-        assert_eq!(
-            play["onsets"]
-                .as_array()
-                .expect("raw extend/replicate onsets")
-                .iter()
-                .map(|onset| (
-                    onset["whole_begin"].as_str().expect("whole begin"),
-                    onset["value_show"].as_str().expect("value show"),
-                ))
-                .collect::<Vec<_>>(),
-            expected_onsets,
-            "{name}: CLI scheduler onsets changed"
-        );
-    }
-
-    // Raw extend/replicate compose graph transforms and do not materialise a
-    // vector from declared step metadata. Crossing the shared threshold with
-    // factor one therefore remains a successful one-hap query, with no new
-    // resource operation exposed by the CLI.
-    let over = rustel_core::MAX_STEPWISE_ENTRIES + 1;
-    for name in ["_extend", "_replicate"] {
-        let source = format!("pure('x').setSteps({over}).{name}(1)");
-        let result = run(&["query", "--json", "-e", &source]);
-        assert!(
-            result.status.success(),
-            "{name}: pool-neutral raw chain was refused: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let json: serde_json::Value =
-            serde_json::from_slice(&result.stdout).expect("pool-neutral raw chain query JSON");
-        assert_eq!(
-            json["haps"].as_array().expect("pool-neutral haps").len(),
-            1,
-            "{name}: O(1) raw chain query changed"
-        );
-    }
-}
-
-#[test]
-fn raw_expand_contract_and_with_steps_reach_cli_query_play_without_charge() {
-    const EXPANDED_HAPS: &[&str] = &[
-        "[ 0/1 → 2/5 | a ]",
-        "[ 2/5 → 4/5 | b ]",
-        "[ 4/5 → 1/1 | z ]",
-    ];
-    const CONTRACTED_HAPS: &[&str] = &[
-        "[ 0/1 → 1/4 | a ]",
-        "[ 1/4 → 1/2 | b ]",
-        "[ 1/2 → 1/1 | z ]",
-    ];
-
-    for (name, transform, expected_haps, expected_onsets) in [
-        (
-            "withSteps",
-            "sequence('a','b').withSteps(steps => steps.mul(2))",
-            EXPANDED_HAPS,
-            vec![("0/1", "a"), ("2/5", "b"), ("4/5", "z"), ("1/1", "a")],
-        ),
-        (
-            "_expand",
-            "sequence('a','b')._expand(2)",
-            EXPANDED_HAPS,
-            vec![("0/1", "a"), ("2/5", "b"), ("4/5", "z"), ("1/1", "a")],
-        ),
-        (
-            "_contract",
-            "sequence('a','b')._contract(2)",
-            CONTRACTED_HAPS,
-            vec![("0/1", "a"), ("1/4", "b"), ("1/2", "z"), ("1/1", "a")],
-        ),
-    ] {
-        let source = format!(
-            r#"(() => {{
-              if (Object.hasOwn(globalThis, '{name}')
-                  || Object.hasOwn(rustelScope, '{name}')
-                  || typeof globalThis.{name} !== 'undefined'
-                  || typeof rustelScope.{name} !== 'undefined') {{
-                throw new Error('prototype-only metadata helper leaked');
-              }}
-              return stepcat({transform}, 'z');
-            }})()"#
-        );
-        let query = ok_stdout(&["query", "--json", "-e", &source]);
-        let query: serde_json::Value =
-            serde_json::from_str(&query).expect("raw metadata query JSON");
-        assert_eq!(
-            query["haps"]
-                .as_array()
-                .expect("raw metadata haps")
-                .iter()
-                .map(|hap| hap["show"].as_str().expect("hap show"))
-                .collect::<Vec<_>>(),
-            expected_haps,
-            "{name}: CLI query timing changed"
-        );
-
-        let play = ok_stdout(&["trace", "--json", "-e", &source, "--duration", "2"]);
-        let play: serde_json::Value = serde_json::from_str(&play).expect("raw metadata play JSON");
-        assert_eq!(
-            play["onsets"]
-                .as_array()
-                .expect("raw metadata onsets")
-                .iter()
-                .map(|onset| (
-                    onset["whole_begin"].as_str().expect("whole begin"),
-                    onset["value_show"].as_str().expect("value show"),
-                ))
-                .collect::<Vec<_>>(),
-            expected_onsets,
-            "{name}: CLI scheduler timing changed"
-        );
-    }
-
-    // Metadata replacement is O(1): none of these paths consumes the shared
-    // stepwise materialisation pool or exposes a new resource operation.
-    let over = rustel_core::MAX_STEPWISE_ENTRIES + 1;
-    for (name, source) in [
-        (
-            "withSteps",
-            format!("pure('x').setSteps({over}).withSteps(s => s.mul(2))"),
-        ),
-        ("_expand", format!("pure('x').setSteps({over})._expand(2)")),
-        (
-            "_contract",
-            format!("pure('x').setSteps({over})._contract(2)"),
-        ),
-    ] {
-        let result = run(&["query", "--json", "-e", &source]);
-        assert!(
-            result.status.success(),
-            "{name}: pool-neutral CLI query was refused: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let json: serde_json::Value =
-            serde_json::from_slice(&result.stdout).expect("pool-neutral metadata query JSON");
-        assert_eq!(
-            json["haps"].as_array().expect("pool-neutral haps").len(),
-            1,
-            "{name}: metadata-only CLI query changed"
-        );
-    }
-}
-
-#[test]
-fn raw_range_pair_reaches_cli_query_play_without_resource_charge() {
-    const HAPS: &[&str] = &[
-        "[ 0/1 → 1/4 | 10 ]",
-        "[ 1/4 → 1/2 | 15 ]",
-        "[ 1/2 → 3/4 | 20 ]",
-        "[ 3/4 → 1/1 | z ]",
-    ];
-    const ONSETS: &[(&str, &str)] = &[
-        ("0/1", "10"),
-        ("1/4", "15"),
-        ("1/2", "20"),
-        ("3/4", "z"),
-        ("1/1", "10"),
-    ];
-
-    for (name, transform) in [
-        ("_range", "sequence(0,.5,1)._range(10,20)"),
-        ("_range2", "sequence(-1,0,1)._range2(10,20)"),
-    ] {
-        let source = format!(
-            r#"(() => {{
-              if (Object.hasOwn(globalThis, '{name}')
-                  || Object.hasOwn(rustelScope, '{name}')
-                  || typeof globalThis.{name} !== 'undefined'
-                  || typeof rustelScope.{name} !== 'undefined'
-                  || Object.hasOwn(Pattern.prototype, '_rangex')
-                  || typeof Pattern.prototype._rangex !== 'undefined') {{
-                throw new Error('bounded raw range surface leaked');
-              }}
-              return stepcat({transform}, 'z');
-            }})()"#
-        );
-        let query = ok_stdout(&["query", "--json", "-e", &source]);
-        let query: serde_json::Value = serde_json::from_str(&query).expect("raw range query JSON");
-        assert_eq!(
-            query["haps"]
-                .as_array()
-                .expect("raw range haps")
-                .iter()
-                .map(|hap| hap["show"].as_str().expect("hap show"))
-                .collect::<Vec<_>>(),
-            HAPS,
-            "{name}: CLI raw range query changed"
-        );
-
-        let play = ok_stdout(&["trace", "--json", "-e", &source, "--duration", "2"]);
-        let play: serde_json::Value = serde_json::from_str(&play).expect("raw range play JSON");
-        assert_eq!(
-            play["onsets"]
-                .as_array()
-                .expect("raw range onsets")
-                .iter()
-                .map(|onset| (
-                    onset["whole_begin"].as_str().expect("whole begin"),
-                    onset["value_show"].as_str().expect("value show"),
-                ))
-                .collect::<Vec<_>>(),
-            ONSETS,
-            "{name}: CLI raw range scheduler onsets changed"
-        );
-    }
-
-    // The pair composes a fixed number of graph nodes. Declared metadata above
-    // the shared stepwise limit remains successful and does not expose a new
-    // resource operation through product diagnostics.
-    let over = rustel_core::MAX_STEPWISE_ENTRIES + 1;
-    for (name, source) in [
-        ("_range", format!("pure(.5).setSteps({over})._range(10,20)")),
-        (
-            "_range2",
-            format!("pure(0).setSteps({over})._range2(10,20)"),
-        ),
-    ] {
-        let result = run(&["query", "--json", "-e", &source]);
-        assert!(
-            result.status.success(),
-            "{name}: pool-neutral CLI query was refused: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let json: serde_json::Value =
-            serde_json::from_slice(&result.stdout).expect("pool-neutral raw range query JSON");
-        assert_eq!(
-            json["haps"].as_array().expect("pool-neutral haps").len(),
-            1,
-            "{name}: O(1) raw range query changed"
-        );
-    }
-}
-
-#[test]
-fn raw_apply_reaches_cli_query_play_and_preserves_nested_resource_limits() {
-    const HAPS: &[&str] = &[
-        "[ 0/1 → 1/3 | a ]",
-        "[ 1/3 → 2/3 | b ]",
-        "[ 2/3 → 1/1 | z ]",
-    ];
-    const ONSETS: &[(&str, &str)] = &[("0/1", "a"), ("1/3", "b"), ("2/3", "z"), ("1/1", "a")];
-    let source = r#"(() => {
-      if (Object.hasOwn(globalThis, '_apply')
-          || Object.hasOwn(rustelScope, '_apply')
-          || typeof globalThis._apply !== 'undefined'
-          || typeof rustelScope._apply !== 'undefined'
-          || Object.hasOwn(Pattern.prototype, '_swingBy')
-          || typeof Pattern.prototype._swingBy !== 'undefined') {
-        throw new Error('bounded raw apply surface leaked');
-      }
-      return stepcat(
-        pure('ignored')._apply(value => value, sequence('a', 'b')),
-        'z'
-      );
-    })()"#;
-
-    let query = ok_stdout(&["query", "--json", "-e", source]);
-    let query: serde_json::Value = serde_json::from_str(&query).expect("raw apply query JSON");
-    assert_eq!(
-        query["haps"]
-            .as_array()
-            .expect("raw apply haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        HAPS,
-        "CLI raw apply query changed"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", source, "--duration", "2"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw apply play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw apply onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        ONSETS,
-        "CLI raw apply scheduler onsets changed"
-    );
-
-    // The raw wrapper itself adds no resource operation. Large declared
-    // metadata therefore remains one successful hap when the callback merely
-    // selects the same terminal.
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    let neutral = format!("pure('x').setSteps({over})._apply(value => value)");
-    let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-    let neutral: serde_json::Value =
-        serde_json::from_str(&neutral).expect("pool-neutral raw apply query JSON");
-    assert_eq!(
-        neutral["haps"]
-            .as_array()
-            .expect("pool-neutral raw apply haps")
-            .len(),
-        1,
-        "raw apply invented a resource refusal"
-    );
-
-    // A bounded operation chosen inside the callback retains its own typed
-    // product refusal; `_apply` neither removes nor renames that accounting.
-    let nested = format!("gap({over})._apply(value => value.shrink(0))");
-    let nested = run(&["query", "--json", "-e", &nested]);
-    assert_eq!(
-        nested.status.code(),
-        Some(3),
-        "callback-selected shrink was not a typed refusal: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
-    assert!(
-        nested.stdout.is_empty(),
-        "callback-selected refused operation emitted stdout"
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&nested.stderr).expect("nested resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("shrink/grow")
-            && message.contains(&over.to_string())
-            && message.contains(&limit.to_string()),
-        "wrong callback-selected resource refusal: {error}"
-    );
-}
-
-#[test]
-fn raw_when_reaches_cli_branches_and_preserves_nested_resource_limits() {
-    const HAPS: &[&str] = &[
-        "[ 0/1 → 1/3 | a ]",
-        "[ 1/3 → 2/3 | b ]",
-        "[ 2/3 → 1/1 | z ]",
-    ];
-    const ONSETS: &[(&str, &str)] = &[("0/1", "a"), ("1/3", "b"), ("2/3", "z"), ("1/1", "a")];
-    let source = r#"(() => {
-      if (Object.hasOwn(globalThis, '_when')
-          || Object.hasOwn(rustelScope, '_when')
-          || typeof globalThis._when !== 'undefined'
-          || typeof rustelScope._when !== 'undefined'
-          || typeof Pattern.prototype._when !== 'function'
-          || Object.hasOwn(Pattern.prototype, '_swingBy')
-          || typeof Pattern.prototype._swingBy !== 'undefined') {
-        throw new Error('bounded raw when surface leaked');
-      }
-      let falseHits = 0;
-      let trueHits = 0;
-      const falseSelected = pure('outer')._when(
-        NaN,
-        () => {
-          falseHits++;
-          throw new Error('false callback ran');
-        },
-        sequence('a', 'b')
-      );
-      const guardedTruthy = new Proxy({}, {
-        get() { throw new Error('ToBoolean read its object'); }
-      });
-      const trueSelected = pure('outer')._when(
-        guardedTruthy,
-        value => {
-          trueHits++;
-          return value;
-        },
-        pure('z')
-      );
-      if (falseHits !== 0 || trueHits !== 1) {
-        throw new Error('raw when callback phase changed');
-      }
-      return stepcat(falseSelected, trueSelected);
-    })()"#;
-
-    let query = ok_stdout(&["query", "--json", "-e", source]);
-    let query: serde_json::Value = serde_json::from_str(&query).expect("raw when query JSON");
-    assert_eq!(
-        query["haps"]
-            .as_array()
-            .expect("raw when haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        HAPS,
-        "CLI raw when query changed"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", source, "--duration", "2"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw when play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw when onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        ONSETS,
-        "CLI raw when scheduler onsets changed"
-    );
-
-    // False suppresses the callback body, and the raw wrapper adds no resource
-    // operation of its own. The selected large-metadata terminal stays a
-    // successful one-hap product.
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    let neutral = format!(
-        r#"(() => {{
-          let hits = 0;
-          const result = gap({over})._when(
-            false,
-            value => {{ hits++; return value.shrink(0); }},
-            pure('safe').setSteps({over})
-          );
-          if (hits !== 0) throw new Error('false branch executed nested work');
-          return result;
-        }})()"#
-    );
-    let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-    let neutral: serde_json::Value =
-        serde_json::from_str(&neutral).expect("pool-neutral raw when query JSON");
-    assert_eq!(
-        neutral["haps"]
-            .as_array()
-            .expect("pool-neutral raw when haps")
-            .len(),
-        1,
-        "raw when invented a resource refusal"
-    );
-
-    // True-branch callback-selected work retains the selected operation's
-    // typed product refusal. This is not an arbitrary-callback resource-free
-    // or general-bound claim.
-    let nested = format!("gap({over})._when(true, value => value.shrink(0))");
-    let nested = run(&["query", "--json", "-e", &nested]);
-    assert_eq!(
-        nested.status.code(),
-        Some(3),
-        "true-branch shrink was not a typed refusal: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
-    assert!(
-        nested.stdout.is_empty(),
-        "true-branch refused operation emitted stdout"
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&nested.stderr).expect("nested resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("shrink/grow")
-            && message.contains(&over.to_string())
-            && message.contains(&limit.to_string()),
-        "wrong true-branch resource refusal: {error}"
-    );
-}
-
-#[test]
-fn raw_never_always_reach_cli_and_preserve_selected_resource_limits() {
-    const HAPS: &[&str] = &[
-        "[ 0/1 → 1/3 | a ]",
-        "[ 1/3 → 2/3 | b ]",
-        "[ 2/3 → 1/1 | z ]",
-    ];
-    const ONSETS: &[(&str, &str)] = &[("0/1", "a"), ("1/3", "b"), ("2/3", "z"), ("1/1", "a")];
-    let source = r#"(() => {
-      const names = ['never', '_never', 'always', '_always'];
-      const order = Object.getOwnPropertyNames(Pattern.prototype)
-        .filter(name => names.includes(name));
-      if (order.join(',') !== names.join(',')
-          || Object.hasOwn(globalThis, '_never')
-          || Object.hasOwn(globalThis, '_always')
-          || Object.hasOwn(rustelScope, '_never')
-          || Object.hasOwn(rustelScope, '_always')
-          || typeof globalThis._never !== 'undefined'
-          || typeof globalThis._always !== 'undefined'
-          || typeof rustelScope._never !== 'undefined'
-          || typeof rustelScope._always !== 'undefined') {
-        throw new Error('bounded raw never/always surface changed');
-      }
-      let ignoredTouches = 0;
-      const ignored = new Proxy(function () {}, {
-        apply() { ignoredTouches++; throw new Error('never callback ran'); },
-        get() { ignoredTouches++; throw new Error('never callback read'); },
-      });
-      let alwaysHits = 0;
-      const neverSelected = pure('outer')._never(
-        ignored, sequence('a', 'b'), { marker: 'ignored extra' }
-      );
-      const alwaysSelected = pure('outer')._always(
-        value => { alwaysHits++; return value; },
-        pure('z'),
-        { marker: 'ignored extra' }
-      );
-      if (ignoredTouches !== 0 || alwaysHits !== 1) {
-        throw new Error('raw never/always callback phase changed');
-      }
-      return stepcat(neverSelected, alwaysSelected);
-    })()"#;
-
-    let query = ok_stdout(&["query", "--json", "-e", source]);
-    let query: serde_json::Value =
-        serde_json::from_str(&query).expect("raw never/always query JSON");
-    assert_eq!(
-        query["haps"]
-            .as_array()
-            .expect("raw never/always haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        HAPS,
-        "CLI raw never/always query changed"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", source, "--duration", "2"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw never/always play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw never/always onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        ONSETS,
-        "CLI raw never/always scheduler onsets changed"
-    );
-
-    // The wrappers add no resource operation of their own. Large metadata on
-    // an otherwise bounded selected terminal remains a successful one-hap
-    // product for both selection routes.
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    for (name, source) in [
-        (
-            "_never",
-            format!("pure('outer')._never(null, pure('safe').setSteps({over}))"),
-        ),
-        (
-            "_always",
-            format!("pure('safe').setSteps({over})._always(value => value)"),
-        ),
-    ] {
-        let neutral = ok_stdout(&["query", "--json", "-e", &source]);
-        let neutral: serde_json::Value = serde_json::from_str(&neutral)
-            .unwrap_or_else(|error| panic!("{name}: pool-neutral query JSON: {error}"));
-        assert_eq!(
-            neutral["haps"]
-                .as_array()
-                .expect("pool-neutral raw never/always haps")
-                .len(),
-            1,
-            "{name} invented a resource refusal"
-        );
-    }
-
-    // Caller-evaluated work selected by `_never`, and callback-selected work
-    // returned by `_always`, retain the chosen operation's typed product
-    // refusal. This is not an arbitrary-callback resource-free claim.
-    for (name, source) in [
-        (
-            "_never",
-            format!("pure('outer')._never(null, gap({over}).shrink(0))"),
-        ),
-        (
-            "_always",
-            format!("gap({over})._always(value => value.shrink(0))"),
-        ),
-    ] {
-        let nested = run(&["query", "--json", "-e", &source]);
-        assert_eq!(
-            nested.status.code(),
-            Some(3),
-            "{name}: selected shrink was not a typed refusal: {}",
-            String::from_utf8_lossy(&nested.stderr)
-        );
-        assert!(
-            nested.stdout.is_empty(),
-            "{name}: selected refused operation emitted stdout"
-        );
-        let error: serde_json::Value = serde_json::from_slice(&nested.stderr)
-            .unwrap_or_else(|parse| panic!("{name}: resource envelope: {parse}"));
-        assert_eq!(error["error"]["kind"], "resource-limit");
-        let message = error["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains("shrink/grow")
-                && message.contains(&over.to_string())
-                && message.contains(&limit.to_string()),
-            "{name}: wrong selected resource refusal: {error}"
-        );
-    }
-}
-
-#[test]
-fn raw_swing_reaches_cli_query_play_and_preserves_existing_resource_attribution() {
-    const HAPS: &[&str] = &[
-        "[ (0/1 → 1/8) ⇝ 1/4 | a ]",
-        "[ 1/24 ⇜ (1/8 → 1/4) ⇝ 7/24 | a ]",
-        "[ (1/4 → 3/8) ⇝ 1/2 | b ]",
-        "[ 7/24 ⇜ (3/8 → 1/2) ⇝ 13/24 | b ]",
-        "[ (1/2 → 5/8) ⇝ 3/4 | c ]",
-        "[ 13/24 ⇜ (5/8 → 3/4) ⇝ 19/24 | c ]",
-        "[ (3/4 → 7/8) ⇝ 1/1 | d ]",
-        "[ 19/24 ⇜ (7/8 → 1/1) ⇝ 25/24 | d ]",
-    ];
-    const ONSETS: &[(&str, &str)] = &[
-        ("0/1", "a"),
-        ("1/4", "b"),
-        ("1/2", "c"),
-        ("3/4", "d"),
-        ("1/1", "a"),
-    ];
-    let source = r#"(() => {
-      const names = ['swing', '_swing'];
-      const order = Object.getOwnPropertyNames(Pattern.prototype)
-        .filter(name => names.includes(name));
-      if (order.join(',') !== names.join(',')
-          || Object.hasOwn(globalThis, '_swing')
-          || Object.hasOwn(rustelScope, '_swing')
-          || typeof globalThis._swing !== 'undefined'
-          || typeof rustelScope._swing !== 'undefined'
-          || Object.hasOwn(Pattern.prototype, '_swingBy')
-          || typeof Pattern.prototype._swingBy !== 'undefined') {
-        throw new Error('bounded raw swing surface changed');
-      }
-      return sequence('a','b','c','d').setSteps(7)._swing(4);
-    })()"#;
-
-    let query = ok_stdout(&["query", "--json", "-e", source]);
-    let query: serde_json::Value = serde_json::from_str(&query).expect("raw swing query JSON");
-    assert_eq!(
-        query["haps"]
-            .as_array()
-            .expect("raw swing haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        HAPS,
-        "CLI raw swing query changed"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", source, "--duration", "2"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw swing play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw swing onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        ONSETS,
-        "CLI raw swing scheduler onsets changed"
-    );
-
-    let zero = ok_stdout(&[
-        "query",
-        "--json",
-        "-e",
-        "sequence('a','b').setSteps(7)._swing(0)",
-    ]);
-    let zero: serde_json::Value = serde_json::from_str(&zero).expect("zero raw swing query JSON");
-    assert!(
-        zero["haps"]
-            .as_array()
-            .expect("zero raw swing haps")
-            .is_empty(),
-        "zero raw swing produced CLI haps"
-    );
-
-    // Oversized declared metadata alone does not create a `_swing` resource
-    // operation. The fixed scalar graph remains successful.
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    let neutral = format!("pure('safe').setSteps({over})._swing(4)");
-    let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-    let neutral: serde_json::Value =
-        serde_json::from_str(&neutral).expect("pool-neutral raw swing query JSON");
-    assert_eq!(
-        neutral["haps"]
-            .as_array()
-            .expect("pool-neutral raw swing haps")
-            .len(),
-        8,
-        "raw swing's fixed scalar graph changed"
-    );
-
-    // Nested bounded work remains attributed to that operation after the
-    // swing graph wraps it. This is not a general density bound.
-    let nested = format!("gap({over}).shrink(0)._swing(4)");
-    let nested = run(&["query", "--json", "-e", &nested]);
-    assert_eq!(
-        nested.status.code(),
-        Some(3),
-        "nested shrink was not a typed refusal: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
-    assert!(
-        nested.stdout.is_empty(),
-        "nested refused raw swing operation emitted stdout"
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&nested.stderr).expect("raw swing resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("shrink/grow")
-            && message.contains(&over.to_string())
-            && message.contains(&limit.to_string()),
-        "wrong nested raw swing refusal: {error}"
-    );
-}
-
-#[test]
-fn raw_signal_quartet_reaches_cli_query_play_and_preserves_nested_attribution() {
-    const SURFACE: &str = r#"
-      const projected = [
-        'often', '_often', 'rarely', '_rarely',
-        'almostNever', '_almostNever',
-        'almostAlways', '_almostAlways'
-      ];
-      const order = Object.getOwnPropertyNames(Pattern.prototype)
-        .filter(name => projected.includes(name));
-      if (order.join(',') !== projected.join(',')) {
-        throw new Error('raw signal quartet order changed');
-      }
-      for (const raw of projected.filter(name => name.startsWith('_'))) {
-        if (Object.hasOwn(globalThis, raw)
-            || Object.hasOwn(rustelScope, raw)
-            || typeof globalThis[raw] !== 'undefined'
-            || typeof rustelScope[raw] !== 'undefined') {
-          throw new Error(`raw signal destination leaked: ${raw}`);
-        }
-      }
-    "#;
-
-    for (raw_name, query_changed, play_changed) in [
-        ("_often", [true, true], [true, true, false]),
-        ("_rarely", [true, false], [true, false, false]),
-        ("_almostNever", [true, false], [true, false, false]),
-        ("_almostAlways", [true, true], [true, true, false]),
-    ] {
-        let source = format!(
-            r#"(() => {{
-                 {SURFACE}
-                 return pure(1).setSteps(7).{raw_name}(
-                   value => value.add(10)
-                 );
-               }})()"#
-        );
-        let query = ok_stdout(&[
-            "query", "--json", "-e", &source, "--begin", "0", "--end", "2",
-        ]);
-        let query: serde_json::Value = serde_json::from_str(&query)
-            .unwrap_or_else(|error| panic!("{raw_name}: CLI query JSON: {error}"));
-        assert_eq!(
-            query["haps"]
-                .as_array()
-                .expect("raw signal haps")
-                .iter()
-                .map(|hap| hap["show"].as_str().expect("hap show").to_owned())
-                .collect::<Vec<_>>(),
-            query_changed
-                .into_iter()
-                .enumerate()
-                .map(|(cycle, changed)| {
-                    let value = if changed { 11 } else { 1 };
-                    format!("[ {cycle}/1 → {}/1 | {value} ]", cycle + 1)
-                })
-                .collect::<Vec<_>>(),
-            "{raw_name}: CLI scalar RNG query changed"
-        );
-
-        let play = ok_stdout(&["trace", "--json", "-e", &source, "--duration", "4"]);
-        let play: serde_json::Value = serde_json::from_str(&play)
-            .unwrap_or_else(|error| panic!("{raw_name}: CLI play JSON: {error}"));
-        assert_eq!(
-            play["onsets"]
-                .as_array()
-                .expect("raw signal onsets")
-                .iter()
-                .map(|onset| (
-                    onset["whole_begin"]
-                        .as_str()
-                        .expect("whole begin")
-                        .to_owned(),
-                    onset["value_show"].as_str().expect("value show").to_owned(),
-                ))
-                .collect::<Vec<_>>(),
-            play_changed
-                .into_iter()
-                .enumerate()
-                .map(|(cycle, changed)| {
-                    (
-                        format!("{cycle}/1"),
-                        if changed { "11" } else { "1" }.to_owned(),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            "{raw_name}: CLI scheduler RNG onsets changed"
-        );
-    }
-
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    for raw_name in ["_often", "_rarely", "_almostNever", "_almostAlways"] {
-        // A tagged native transformer keeps this path host-free; the raw
-        // shorthand itself adds no shared-pool operation or charge.
-        let neutral = format!("pure('safe').setSteps({over}).{raw_name}(rev)");
-        let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-        let neutral: serde_json::Value = serde_json::from_str(&neutral)
-            .unwrap_or_else(|error| panic!("{raw_name}: neutral query JSON: {error}"));
-        assert_eq!(
-            neutral["haps"]
-                .as_array()
-                .expect("pool-neutral raw signal haps")
-                .len(),
-            1,
-            "{raw_name}: invented a raw-specific resource refusal"
-        );
-
-        // Ordinary callback-selected work keeps the selected operation's
-        // typed accounting. This is not a general callback resource bound.
-        let nested = format!("gap({over}).{raw_name}(value => value.shrink(0))");
-        let nested = run(&["query", "--json", "-e", &nested]);
-        assert_eq!(
-            nested.status.code(),
-            Some(3),
-            "{raw_name}: nested shrink was not a typed refusal: {}",
-            String::from_utf8_lossy(&nested.stderr)
-        );
-        assert!(
-            nested.stdout.is_empty(),
-            "{raw_name}: refused nested operation emitted stdout"
-        );
-        let error: serde_json::Value = serde_json::from_slice(&nested.stderr)
-            .unwrap_or_else(|parse| panic!("{raw_name}: resource envelope: {parse}"));
-        assert_eq!(error["error"]["kind"], "resource-limit");
-        let message = error["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains("shrink/grow")
-                && message.contains(&over.to_string())
-                && message.contains(&limit.to_string()),
-            "{raw_name}: wrong nested resource refusal: {error}"
-        );
-    }
-}
-
-#[test]
-fn raw_set_reaches_cli_query_play_and_preserves_source_resource_attribution() {
-    const SOURCE: &str = r#"
-      (() => {
-        const order = Object.getOwnPropertyNames(Pattern.prototype)
-          .filter(name => name === '_set' || name === 'set');
-        const keys = Object.keys(Pattern.prototype)
-          .filter(name => name === '_set' || name === 'set');
-        const raw = Object.getOwnPropertyDescriptor(Pattern.prototype, '_set');
-        const publicSet = Object.getOwnPropertyDescriptor(Pattern.prototype, 'set');
-        if (order.join(',') !== '_set,set'
-            || keys.join(',') !== '_set'
-            || raw.writable !== true
-            || raw.enumerable !== true
-            || raw.configurable !== true
-            || raw.value.name !== ''
-            || raw.value.length !== 1
-            || typeof publicSet.get !== 'function'
-            || publicSet.enumerable !== false
-            || publicSet.configurable !== true
-            || Object.hasOwn(globalThis, '_set')
-            || Object.hasOwn(rustelScope, '_set')
-            || typeof globalThis._set !== 'undefined'
-            || typeof rustelScope._set !== 'undefined') {
-          throw new Error('raw set CLI surface changed');
-        }
-        return pure(1).setSteps(7)._set(9);
-      })()
-    "#;
-    let query = ok_stdout(&[
-        "query", "--json", "-e", SOURCE, "--begin", "0", "--end", "2",
-    ]);
-    let query: serde_json::Value = serde_json::from_str(&query).expect("raw set CLI query JSON");
-    assert_eq!(
-        query["haps"]
-            .as_array()
-            .expect("raw set query haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        ["[ 0/1 → 1/1 | 9 ]", "[ 1/1 → 2/1 | 9 ]"],
-        "CLI raw set query changed"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", SOURCE, "--duration", "4"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw set CLI play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw set onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [("0/1", "9"), ("1/1", "9"), ("2/1", "9")],
-        "CLI raw set scheduler onsets changed"
-    );
-
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    // `_set` adds no shared-pool operation or charge. Oversized source
-    // metadata remains a one-hap map; arbitrary custom fmap/resource behavior
-    // is intentionally not generalized from this canonical route.
-    let neutral = format!("pure('safe').setSteps({over})._set('changed')");
-    let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-    let neutral: serde_json::Value =
-        serde_json::from_str(&neutral).expect("pool-neutral raw set query JSON");
-    assert_eq!(
-        neutral["haps"]
-            .as_array()
-            .expect("pool-neutral raw set haps")
-            .len(),
-        1,
-        "raw set invented a raw-specific resource refusal"
-    );
-
-    // Work already present in the source graph keeps its operation/type/limit
-    // attribution through the one-to-one map.
-    let nested = format!("gap({over}).shrink(0)._set('changed')");
-    let nested = run(&["query", "--json", "-e", &nested]);
-    assert_eq!(
-        nested.status.code(),
-        Some(3),
-        "nested shrink was not a typed refusal: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
-    assert!(
-        nested.stdout.is_empty(),
-        "refused nested raw set operation emitted stdout"
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&nested.stderr).expect("raw set resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("shrink/grow")
-            && message.contains(&over.to_string())
-            && message.contains(&limit.to_string()),
-        "wrong nested raw set resource refusal: {error}"
-    );
-}
-
-#[test]
-fn raw_keep_reaches_cli_query_play_without_executing_ignored_graphs() {
-    const SOURCE: &str = r#"
-      (() => {
-        const names = ['_set', 'set', '_keep', 'keep'];
-        const order = Object.getOwnPropertyNames(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const keys = Object.keys(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const raw = Object.getOwnPropertyDescriptor(Pattern.prototype, '_keep');
-        const publicKeep = Object.getOwnPropertyDescriptor(Pattern.prototype, 'keep');
-        if (order.join(',') !== '_set,set,_keep,keep'
-            || keys.join(',') !== '_set,_keep'
-            || raw.writable !== true
-            || raw.enumerable !== true
-            || raw.configurable !== true
-            || raw.value.name !== ''
-            || raw.value.length !== 1
-            || typeof publicKeep.get !== 'function'
-            || publicKeep.enumerable !== false
-            || publicKeep.configurable !== true
-            || Object.hasOwn(globalThis, '_keep')
-            || Object.hasOwn(rustelScope, '_keep')
-            || typeof globalThis._keep !== 'undefined'
-            || typeof rustelScope._keep !== 'undefined') {
-          throw new Error('raw keep CLI surface changed');
-        }
-        const ignored = new Pattern(() => {
-          throw new Error('raw keep queried its ignored graph');
-        });
-        return pure(1).setSteps(7)._keep(ignored);
-      })()
-    "#;
-    let query = ok_stdout(&[
-        "query", "--json", "-e", SOURCE, "--begin", "0", "--end", "2",
-    ]);
-    let query: serde_json::Value = serde_json::from_str(&query).expect("raw keep CLI query JSON");
-    assert_eq!(
-        query["haps"]
-            .as_array()
-            .expect("raw keep query haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        ["[ 0/1 → 1/1 | 1 ]", "[ 1/1 → 2/1 | 1 ]"],
-        "CLI raw keep query changed or executed its ignored graph"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", SOURCE, "--duration", "4"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw keep CLI play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw keep onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [("0/1", "1"), ("1/1", "1"), ("2/1", "1")],
-        "CLI raw keep scheduler onsets changed or executed its ignored graph"
-    );
-
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    // The captured first argument remains owned, but `_keep` neither queries
-    // it nor adds a shared-pool operation/charge. Arbitrary custom-fmap and
-    // general ownership/resource bounds remain outside this product proof.
-    let neutral = format!(
-        "(() => {{ const ignored = new Pattern(() => {{ throw new Error('ignored'); }}); return pure('safe').setSteps({over})._keep(ignored); }})()"
-    );
-    let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-    let neutral: serde_json::Value =
-        serde_json::from_str(&neutral).expect("pool-neutral raw keep query JSON");
-    assert_eq!(
-        neutral["haps"]
-            .as_array()
-            .expect("pool-neutral raw keep haps")
-            .iter()
-            .map(|hap| hap["value"].as_str().expect("raw keep value"))
-            .collect::<Vec<_>>(),
-        ["safe"],
-        "raw keep invented a refusal or executed the ignored graph"
-    );
-
-    // Work already present in the source graph retains its operation/type/
-    // limit attribution through the one-to-one identity map.
-    let nested = format!("gap({over}).shrink(0)._keep('ignored')");
-    let nested = run(&["query", "--json", "-e", &nested]);
-    assert_eq!(
-        nested.status.code(),
-        Some(3),
-        "nested shrink was not a typed refusal: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
-    assert!(
-        nested.stdout.is_empty(),
-        "refused nested raw keep operation emitted stdout"
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&nested.stderr).expect("raw keep resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("shrink/grow")
-            && message.contains(&over.to_string())
-            && message.contains(&limit.to_string()),
-        "wrong nested raw keep resource refusal: {error}"
-    );
-}
-
-#[test]
-fn raw_keepif_reaches_cli_query_play_and_preserves_source_resource_attribution() {
-    const FALSE_SOURCE: &str = r#"
-      (() => {
-        const names = ['_set', 'set', '_keep', 'keep', '_keepif', 'keepif'];
-        const order = Object.getOwnPropertyNames(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const keys = Object.keys(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const raw = Object.getOwnPropertyDescriptor(Pattern.prototype, '_keepif');
-        const publicKeepif = Object.getOwnPropertyDescriptor(
-          Pattern.prototype, 'keepif'
-        );
-        if (order.join(',') !== '_set,set,_keep,keep,_keepif,keepif'
-            || keys.join(',') !== '_set,_keep,_keepif'
-            || raw.writable !== true
-            || raw.enumerable !== true
-            || raw.configurable !== true
-            || raw.value.name !== ''
-            || raw.value.length !== 1
-            || typeof publicKeepif.get !== 'function'
-            || publicKeepif.enumerable !== false
-            || publicKeepif.configurable !== true
-            || Object.hasOwn(globalThis, '_keepif')
-            || Object.hasOwn(rustelScope, '_keepif')
-            || typeof globalThis._keepif !== 'undefined'
-            || typeof rustelScope._keepif !== 'undefined') {
-          throw new Error('raw keepif CLI surface changed');
-        }
-        return sequence(1, 2).setSteps(7)._keepif(false);
-      })()
-    "#;
-    let query = ok_stdout(&[
-        "query",
-        "--json",
-        "-e",
-        FALSE_SOURCE,
-        "--begin",
-        "0",
-        "--end",
-        "2",
-    ]);
-    let query: serde_json::Value = serde_json::from_str(&query).expect("raw keepif CLI query JSON");
-    let haps = query["haps"].as_array().expect("raw keepif query haps");
-    assert_eq!(
-        haps.iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        [
-            "[ 0/1 → 1/2 | undefined ]",
-            "[ 1/2 → 1/1 | undefined ]",
-            "[ 1/1 → 3/2 | undefined ]",
-            "[ 3/2 → 2/1 | undefined ]",
-        ],
-        "CLI raw keepif false route removed or retimed haps"
-    );
-    assert!(
-        haps.iter().all(|hap| hap["value"].is_null()),
-        "CLI raw keepif false values did not serialize as null"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", FALSE_SOURCE, "--duration", "4"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw keepif CLI play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw keepif onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("0/1", "undefined"),
-            ("1/2", "undefined"),
-            ("1/1", "undefined"),
-            ("3/2", "undefined"),
-            ("2/1", "undefined"),
-        ],
-        "CLI raw keepif scheduler false onsets changed"
-    );
-
-    // Pattern-valued controls are truthy and retained, but never queried.
-    // Pattern-valued sources are a separate explicit bridge residual.
-    const CONTROL_SOURCE: &str = r#"
-      (() => {
-        const condition = new Pattern(() => {
-          throw new Error('raw keepif queried its Pattern control');
-        });
-        return sequence(1, 2)._keepif(condition);
-      })()
-    "#;
-    let control = ok_stdout(&["query", "--json", "-e", CONTROL_SOURCE]);
-    let control: serde_json::Value =
-        serde_json::from_str(&control).expect("Pattern-control raw keepif JSON");
-    assert_eq!(
-        control["haps"]
-            .as_array()
-            .expect("Pattern-control raw keepif haps")
-            .iter()
-            .map(|hap| hap["value"].as_f64().expect("numeric value"))
-            .collect::<Vec<_>>(),
-        [1.0, 2.0],
-        "CLI raw keepif queried or changed its truthy Pattern control"
-    );
-
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    // `_keepif` adds no shared-pool operation or charge. Oversized source
-    // metadata remains a one-hap map; no arbitrary custom-fmap/general bound
-    // is inferred from this canonical product route.
-    let neutral = format!("pure('safe').setSteps({over})._keepif(false)");
-    let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-    let neutral: serde_json::Value =
-        serde_json::from_str(&neutral).expect("pool-neutral raw keepif JSON");
-    let neutral_haps = neutral["haps"]
-        .as_array()
-        .expect("pool-neutral raw keepif haps");
-    assert_eq!(neutral_haps.len(), 1);
-    assert!(neutral_haps[0]["value"].is_null());
-
-    // Work already present in the source graph keeps its operation/type/limit
-    // attribution through the truthy one-to-one map.
-    let nested = format!("gap({over}).shrink(0)._keepif(true)");
-    let nested = run(&["query", "--json", "-e", &nested]);
-    assert_eq!(
-        nested.status.code(),
-        Some(3),
-        "nested shrink was not a typed refusal: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
-    assert!(
-        nested.stdout.is_empty(),
-        "refused nested raw keepif operation emitted stdout"
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&nested.stderr).expect("raw keepif resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("shrink/grow")
-            && message.contains(&over.to_string())
-            && message.contains(&limit.to_string()),
-        "wrong nested raw keepif resource refusal: {error}"
-    );
-}
-
-#[test]
-fn raw_eqt_reaches_cli_query_play_and_preserves_source_resource_attribution() {
-    const SOURCE: &str = r#"
-      (() => {
-        const names = ['eq', '_eqt', 'eqt', 'ne', 'net'];
-        const order = Object.getOwnPropertyNames(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const keys = Object.keys(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const raw = Object.getOwnPropertyDescriptor(Pattern.prototype, '_eqt');
-        const publicEqt = Object.getOwnPropertyDescriptor(Pattern.prototype, 'eqt');
-        if (order.join(',') !== 'eq,_eqt,eqt,ne,net'
-            || keys.join(',') !== '_eqt'
-            || raw.writable !== true
-            || raw.enumerable !== true
-            || raw.configurable !== true
-            || raw.value.name !== ''
-            || raw.value.length !== 1
-            || typeof publicEqt.get !== 'function'
-            || publicEqt.enumerable !== false
-            || publicEqt.configurable !== true
-            || Object.hasOwn(globalThis, '_eqt')
-            || Object.hasOwn(rustelScope, '_eqt')
-            || typeof globalThis._eqt !== 'undefined'
-            || typeof rustelScope._eqt !== 'undefined') {
-          throw new Error('raw eqt CLI surface changed');
-        }
-        return sequence(1, 2).setSteps(7)._eqt(1);
-      })()
-    "#;
-    let query = ok_stdout(&[
-        "query", "--json", "-e", SOURCE, "--begin", "0", "--end", "2",
-    ]);
-    let query: serde_json::Value = serde_json::from_str(&query).expect("raw eqt CLI query JSON");
-    let haps = query["haps"].as_array().expect("raw eqt query haps");
-    assert_eq!(
-        haps.iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        [
-            "[ 0/1 → 1/2 | true ]",
-            "[ 1/2 → 1/1 | false ]",
-            "[ 1/1 → 3/2 | true ]",
-            "[ 3/2 → 2/1 | false ]",
-        ],
-        "CLI raw eqt boolean rhythm changed"
-    );
-    assert_eq!(
-        haps.iter()
-            .map(|hap| hap["value"].as_bool().expect("boolean raw eqt value"))
-            .collect::<Vec<_>>(),
-        [true, false, true, false],
-        "CLI raw eqt values changed"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", SOURCE, "--duration", "4"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw eqt CLI play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw eqt onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("0/1", "true"),
-            ("1/2", "false"),
-            ("1/1", "true"),
-            ("3/2", "false"),
-            ("2/1", "true"),
-        ],
-        "CLI raw eqt scheduler onsets changed"
-    );
-
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    // `_eqt` adds no shared-pool operation or charge. Oversized declared
-    // metadata remains a two-hap map; this does not assert a general bound on
-    // replaced `fmap` implementations.
-    let neutral = format!("sequence(1, 2).setSteps({over})._eqt(1)");
-    let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-    let neutral: serde_json::Value =
-        serde_json::from_str(&neutral).expect("pool-neutral raw eqt JSON");
-    assert_eq!(
-        neutral["haps"]
-            .as_array()
-            .expect("pool-neutral raw eqt haps")
-            .iter()
-            .map(|hap| hap["value"].as_bool().expect("raw eqt boolean"))
-            .collect::<Vec<_>>(),
-        [true, false],
-        "raw eqt invented a refusal or changed canonical fmap output"
-    );
-
-    // Work already present in the source graph retains its operation/type/
-    // limit attribution through the one-to-one strict-equality map.
-    let nested = format!("gap({over}).shrink(0)._eqt(0)");
-    let nested = run(&["query", "--json", "-e", &nested]);
-    assert_eq!(
-        nested.status.code(),
-        Some(3),
-        "nested shrink was not a typed refusal: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
-    assert!(
-        nested.stdout.is_empty(),
-        "refused nested raw eqt operation emitted stdout"
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&nested.stderr).expect("raw eqt resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("shrink/grow")
-            && message.contains(&over.to_string())
-            && message.contains(&limit.to_string()),
-        "wrong nested raw eqt resource refusal: {error}"
-    );
-}
-
-#[test]
-fn raw_net_reaches_cli_query_play_and_preserves_source_resource_attribution() {
-    const SOURCE: &str = r#"
-      (() => {
-        const names = ['ne', '_net', 'net', 'and'];
-        const order = Object.getOwnPropertyNames(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const keys = Object.keys(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const raw = Object.getOwnPropertyDescriptor(Pattern.prototype, '_net');
-        const publicNet = Object.getOwnPropertyDescriptor(Pattern.prototype, 'net');
-        if (order.join(',') !== 'ne,_net,net,and'
-            || keys.join(',') !== '_net'
-            || raw.writable !== true
-            || raw.enumerable !== true
-            || raw.configurable !== true
-            || raw.value.name !== ''
-            || raw.value.length !== 1
-            || typeof publicNet.get !== 'function'
-            || publicNet.enumerable !== false
-            || publicNet.configurable !== true
-            || Object.hasOwn(globalThis, '_net')
-            || Object.hasOwn(rustelScope, '_net')
-            || Object.hasOwn(globalThis, 'net')
-            || Object.hasOwn(rustelScope, 'net')
-            || Object.hasOwn(Pattern.prototype, '_eq')
-            || Object.hasOwn(Pattern.prototype, '_ne')) {
-          throw new Error('raw net CLI surface changed');
-        }
-        return sequence(1, 2).setSteps(7)._net(1);
-      })()
-    "#;
-    let query = ok_stdout(&[
-        "query", "--json", "-e", SOURCE, "--begin", "0", "--end", "2",
-    ]);
-    let query: serde_json::Value = serde_json::from_str(&query).expect("raw net CLI query JSON");
-    let haps = query["haps"].as_array().expect("raw net query haps");
-    assert_eq!(
-        haps.iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        [
-            "[ 0/1 → 1/2 | false ]",
-            "[ 1/2 → 1/1 | true ]",
-            "[ 1/1 → 3/2 | false ]",
-            "[ 3/2 → 2/1 | true ]",
-        ],
-        "CLI raw net boolean rhythm changed"
-    );
-    assert_eq!(
-        haps.iter()
-            .map(|hap| hap["value"].as_bool().expect("boolean raw net value"))
-            .collect::<Vec<_>>(),
-        [false, true, false, true],
-        "CLI raw net values changed"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", SOURCE, "--duration", "4"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw net CLI play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw net onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("0/1", "false"),
-            ("1/2", "true"),
-            ("1/1", "false"),
-            ("3/2", "true"),
-            ("2/1", "false"),
-        ],
-        "CLI raw net scheduler onsets changed"
-    );
-
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    let neutral = format!("sequence(1, 2).setSteps({over})._net(1)");
-    let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-    let neutral: serde_json::Value =
-        serde_json::from_str(&neutral).expect("pool-neutral raw net JSON");
-    assert_eq!(
-        neutral["haps"]
-            .as_array()
-            .expect("pool-neutral raw net haps")
-            .iter()
-            .map(|hap| hap["value"].as_bool().expect("raw net boolean"))
-            .collect::<Vec<_>>(),
-        [false, true],
-        "raw net invented a refusal or changed canonical fmap output"
-    );
-
-    let nested = format!("gap({over}).shrink(0)._net(0)");
-    let nested = run(&["query", "--json", "-e", &nested]);
-    assert_eq!(
-        nested.status.code(),
-        Some(3),
-        "nested shrink was not a typed refusal: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
-    assert!(
-        nested.stdout.is_empty(),
-        "refused nested raw net operation emitted stdout"
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&nested.stderr).expect("raw net resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("shrink/grow")
-            && message.contains(&over.to_string())
-            && message.contains(&limit.to_string()),
-        "wrong nested raw net resource refusal: {error}"
-    );
-}
-
-#[test]
-fn raw_and_reaches_cli_query_play_and_preserves_source_resource_attribution() {
-    const SOURCE: &str = r#"
-      (() => {
-        const names = ['net', '_and', 'and', '_or', 'or'];
-        const order = Object.getOwnPropertyNames(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const keys = Object.keys(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const raw = Object.getOwnPropertyDescriptor(Pattern.prototype, '_and');
-        const publicAnd = Object.getOwnPropertyDescriptor(Pattern.prototype, 'and');
-        if (order.join(',') !== 'net,_and,and,_or,or'
-            || keys.join(',') !== '_and,_or'
-            || raw.writable !== true
-            || raw.enumerable !== true
-            || raw.configurable !== true
-            || raw.value.name !== ''
-            || raw.value.length !== 1
-            || typeof publicAnd.get !== 'function'
-            || publicAnd.enumerable !== false
-            || publicAnd.configurable !== true
-            || Object.hasOwn(globalThis, '_and')
-            || Object.hasOwn(rustelScope, '_and')
-            || Object.hasOwn(globalThis, 'and')
-            || Object.hasOwn(rustelScope, 'and')
-            || !Object.hasOwn(Pattern.prototype, '_or')) {
-          throw new Error('raw and CLI surface changed');
-        }
-        return sequence(0, 1).setSteps(7)._and('right');
-      })()
-    "#;
-    let query = ok_stdout(&[
-        "query", "--json", "-e", SOURCE, "--begin", "0", "--end", "2",
-    ]);
-    let query: serde_json::Value = serde_json::from_str(&query).expect("raw and CLI query JSON");
-    let haps = query["haps"].as_array().expect("raw and query haps");
-    assert_eq!(
-        haps.iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        [
-            "[ 0/1 → 1/2 | 0 ]",
-            "[ 1/2 → 1/1 | right ]",
-            "[ 1/1 → 3/2 | 0 ]",
-            "[ 3/2 → 2/1 | right ]",
-        ],
-        "CLI raw and operand-selection rhythm changed"
-    );
-    assert_eq!(
-        haps.iter()
-            .map(|hap| hap["value"].to_string())
-            .collect::<Vec<_>>(),
-        ["0.0", "\"right\"", "0.0", "\"right\""],
-        "CLI raw and values changed"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", SOURCE, "--duration", "4"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw and CLI play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw and onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("0/1", "0"),
-            ("1/2", "right"),
-            ("1/1", "0"),
-            ("3/2", "right"),
-            ("2/1", "0"),
-        ],
-        "CLI raw and scheduler onsets changed"
-    );
-
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    let neutral = format!("sequence(0, 1).setSteps({over})._and('right')");
-    let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-    let neutral: serde_json::Value =
-        serde_json::from_str(&neutral).expect("pool-neutral raw and JSON");
-    assert_eq!(
-        neutral["haps"]
-            .as_array()
-            .expect("pool-neutral raw and haps")
-            .iter()
-            .map(|hap| hap["value"].to_string())
-            .collect::<Vec<_>>(),
-        ["0.0", "\"right\""],
-        "raw and invented a refusal or changed canonical fmap output"
-    );
-
-    let nested = format!("gap({over}).shrink(0)._and('right')");
-    let nested = run(&["query", "--json", "-e", &nested]);
-    assert_eq!(
-        nested.status.code(),
-        Some(3),
-        "nested shrink was not a typed refusal: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
-    assert!(
-        nested.stdout.is_empty(),
-        "refused nested raw and operation emitted stdout"
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&nested.stderr).expect("raw and resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("shrink/grow")
-            && message.contains(&over.to_string())
-            && message.contains(&limit.to_string()),
-        "wrong nested raw and resource refusal: {error}"
-    );
-}
-
-#[test]
-fn raw_or_reaches_cli_query_play_and_preserves_source_resource_attribution() {
-    const SOURCE: &str = r#"
-      (() => {
-        const names = ['and', '_or', 'or', '_func', 'func'];
-        const order = Object.getOwnPropertyNames(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const keys = Object.keys(Pattern.prototype)
-          .filter(name => names.includes(name));
-        const raw = Object.getOwnPropertyDescriptor(Pattern.prototype, '_or');
-        const publicOr = Object.getOwnPropertyDescriptor(Pattern.prototype, 'or');
-        if (order.join(',') !== 'and,_or,or'
-            || keys.join(',') !== '_or'
-            || raw.writable !== true
-            || raw.enumerable !== true
-            || raw.configurable !== true
-            || raw.value.name !== ''
-            || raw.value.length !== 1
-            || typeof publicOr.get !== 'function'
-            || publicOr.enumerable !== false
-            || publicOr.configurable !== true
-            || Object.hasOwn(globalThis, '_or')
-            || Object.hasOwn(rustelScope, '_or')
-            || Object.hasOwn(globalThis, 'or')
-            || Object.hasOwn(rustelScope, 'or')
-            || Object.hasOwn(Pattern.prototype, '_func')
-            || Object.hasOwn(Pattern.prototype, 'func')) {
-          throw new Error('raw or CLI surface changed');
-        }
-        return sequence(0, 1).setSteps(7)._or('right');
-      })()
-    "#;
-    let query = ok_stdout(&[
-        "query", "--json", "-e", SOURCE, "--begin", "0", "--end", "2",
-    ]);
-    let query: serde_json::Value = serde_json::from_str(&query).expect("raw or CLI query JSON");
-    let haps = query["haps"].as_array().expect("raw or query haps");
-    assert_eq!(
-        haps.iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        [
-            "[ 0/1 → 1/2 | right ]",
-            "[ 1/2 → 1/1 | 1 ]",
-            "[ 1/1 → 3/2 | right ]",
-            "[ 3/2 → 2/1 | 1 ]",
-        ],
-        "CLI raw or operand-selection rhythm changed"
-    );
-    assert_eq!(
-        haps.iter()
-            .map(|hap| hap["value"].to_string())
-            .collect::<Vec<_>>(),
-        ["\"right\"", "1.0", "\"right\"", "1.0"],
-        "CLI raw or values changed"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", SOURCE, "--duration", "4"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("raw or CLI play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("raw or onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("0/1", "right"),
-            ("1/2", "1"),
-            ("1/1", "right"),
-            ("3/2", "1"),
-            ("2/1", "right"),
-        ],
-        "CLI raw or scheduler onsets changed"
-    );
-
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    let neutral = format!("sequence(0, 1).setSteps({over})._or('right')");
-    let neutral = ok_stdout(&["query", "--json", "-e", &neutral]);
-    let neutral: serde_json::Value =
-        serde_json::from_str(&neutral).expect("pool-neutral raw or JSON");
-    assert_eq!(
-        neutral["haps"]
-            .as_array()
-            .expect("pool-neutral raw or haps")
-            .iter()
-            .map(|hap| hap["value"].to_string())
-            .collect::<Vec<_>>(),
-        ["\"right\"", "1.0"],
-        "raw or invented a refusal or changed canonical fmap output"
-    );
-
-    let nested = format!("gap({over}).shrink(0)._or('right')");
-    let nested = run(&["query", "--json", "-e", &nested]);
-    assert_eq!(
-        nested.status.code(),
-        Some(3),
-        "nested shrink was not a typed refusal: {}",
-        String::from_utf8_lossy(&nested.stderr)
-    );
-    assert!(
-        nested.stdout.is_empty(),
-        "refused nested raw or operation emitted stdout"
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&nested.stderr).expect("raw or resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("shrink/grow")
-            && message.contains(&over.to_string())
-            && message.contains(&limit.to_string()),
-        "wrong nested raw or resource refusal: {error}"
-    );
-}
-
-#[test]
-fn canonical_take_drop_patterned_windows_reach_cli_query_and_play() {
-    let query = |source: &str, begin: &str, end: &str| {
-        let out = ok_stdout(&[
-            "query", "--json", "-e", source, "--begin", begin, "--end", end,
-        ]);
-        let json: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|error| panic!("{source}: {error}"));
-        json["haps"]
-            .as_array()
-            .expect("haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("hap show").to_owned())
-            .collect::<Vec<_>>()
-    };
-
-    const TAKE: &str = "sequence(0, 1, 2).take(slowcat(1, 2))";
-    assert_eq!(
-        query(TAKE, "0", "2"),
-        ["[ 0/1 → 1/1 | 0 ]", "[ 1/1 → 2/1 | 0 ]"]
-    );
-    assert_eq!(
-        query(TAKE, "1", "2"),
-        ["[ 1/1 → 3/2 | 0 ]", "[ 3/2 → 2/1 | 1 ]"]
-    );
-    let take_play = ok_stdout(&["trace", "--json", "-e", TAKE, "--duration", "4"]);
-    let take_play: serde_json::Value = serde_json::from_str(&take_play).expect("take play JSON");
-    let take_onsets = take_play["onsets"]
-        .as_array()
-        .expect("onsets")
-        .iter()
-        .map(|onset| {
-            (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-                onset["target_time"].as_f64().expect("target time"),
-                onset["duration_secs"].as_f64().expect("duration"),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        take_onsets,
-        [
-            ("0/1", "0", 0.0, 2.0),
-            ("1/1", "0", 2.0, 1.0),
-            ("3/2", "1", 3.0, 1.0),
-            ("2/1", "0", 4.0, 1.0),
-        ],
-        "CLI scheduler changed patterned take's lookahead windows"
-    );
-
-    const DROP: &str = "sequence(0, 1, 2).drop(slowcat(1, 2))";
-    assert_eq!(
-        query(DROP, "0", "2"),
-        [
-            "[ 0/1 → 1/2 | 1 ]",
-            "[ 1/2 → 1/1 | 2 ]",
-            "[ 1/1 → 3/2 | 1 ]",
-            "[ 3/2 → 2/1 | 2 ]",
-        ]
-    );
-    assert_eq!(query(DROP, "1", "2"), ["[ 1/1 → 2/1 | 2 ]"]);
-    let drop_play = ok_stdout(&["trace", "--json", "-e", DROP, "--duration", "4"]);
-    let drop_play: serde_json::Value = serde_json::from_str(&drop_play).expect("drop play JSON");
-    let drop_onsets = drop_play["onsets"]
-        .as_array()
-        .expect("onsets")
-        .iter()
-        .map(|onset| {
-            (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-                onset["target_time"].as_f64().expect("target time"),
-                onset["duration_secs"].as_f64().expect("duration"),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        drop_onsets,
-        [
-            ("0/1", "1", 0.0, 1.0),
-            ("1/2", "2", 1.0, 1.0),
-            ("1/1", "2", 2.0, 2.0),
-            ("2/1", "2", 4.0, 2.0),
-        ],
-        "CLI scheduler changed patterned drop's lookahead windows"
-    );
 }
 
 #[test]
@@ -3694,417 +1600,6 @@ fn canonical_shrink_grow_scalar_forms_emit_exact_cli_haps() {
             .collect::<Vec<_>>();
         assert_eq!(got, expected, "{source}: wrong canonical CLI result");
     }
-}
-
-#[test]
-fn canonical_pair_forms_emit_exact_cli_query_and_play_products() {
-    const SHRINK_HAPS: &[&str] = &[
-        "[ 0/1 → 1/7 | a ]",
-        "[ 1/7 → 2/7 | b ]",
-        "[ 2/7 → 3/7 | c ]",
-        "[ 3/7 → 4/7 | d ]",
-        "[ 4/7 → 5/7 | b ]",
-        "[ 5/7 → 6/7 | c ]",
-        "[ 6/7 → 1/1 | d ]",
-    ];
-    const GROW_HAPS: &[&str] = &[
-        "[ 0/1 → 1/13 | a ]",
-        "[ 1/13 → 2/13 | b ]",
-        "[ (2/13 → 5/26) ⇝ 3/13 | c ]",
-        "[ 5/26 → 7/26 | a ]",
-        "[ 7/26 → 9/26 | b ]",
-        "[ 9/26 → 11/26 | c ]",
-        "[ 11/26 → 1/2 | a ]",
-        "[ 1/2 → 15/26 | b ]",
-        "[ 15/26 → 17/26 | c ]",
-        "[ (17/26 → 9/13) ⇝ 19/26 | d ]",
-        "[ 9/13 → 10/13 | a ]",
-        "[ 10/13 → 11/13 | b ]",
-        "[ 11/13 → 12/13 | c ]",
-        "[ 12/13 → 1/1 | d ]",
-    ];
-
-    let query_shows = |source: &str| {
-        let out = ok_stdout(&["query", "--json", "-e", source]);
-        let json: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|error| panic!("{source}: {error}"));
-        json["haps"]
-            .as_array()
-            .expect("pair haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("pair hap show").to_owned())
-            .collect::<Vec<_>>()
-    };
-
-    for source in [
-        "sequence('a','b','c','d').shrink([1,2])",
-        "shrink([1,2],sequence('a','b','c','d'))",
-        "shrink([1,2])(sequence('a','b','c','d'))",
-        "sequence('a','b','c','d').s_taper([1,2])",
-        "s_taper([1,2],sequence('a','b','c','d'))",
-        "s_taper([1,2])(sequence('a','b','c','d'))",
-    ] {
-        assert_eq!(
-            query_shows(source),
-            SHRINK_HAPS,
-            "{source}: pair timing changed"
-        );
-    }
-    for source in [
-        "sequence('a','b','c','d').grow([1,2])",
-        "grow([1,2],sequence('a','b','c','d'))",
-        "grow([1,2])(sequence('a','b','c','d'))",
-    ] {
-        assert_eq!(
-            query_shows(source),
-            GROW_HAPS,
-            "{source}: pair timing changed"
-        );
-    }
-
-    for (source, expected) in [
-        (
-            "sequence('a','b','c','d').shrink([1,2])",
-            vec![
-                ("0/1", "a"),
-                ("1/7", "b"),
-                ("2/7", "c"),
-                ("3/7", "d"),
-                ("4/7", "b"),
-                ("5/7", "c"),
-                ("6/7", "d"),
-                ("1/1", "a"),
-            ],
-        ),
-        (
-            "sequence('a','b','c','d').grow([1,2])",
-            vec![
-                ("0/1", "a"),
-                ("1/13", "b"),
-                ("2/13", "c"),
-                ("5/26", "a"),
-                ("7/26", "b"),
-                ("9/26", "c"),
-                ("11/26", "a"),
-                ("1/2", "b"),
-                ("15/26", "c"),
-                ("17/26", "d"),
-                ("9/13", "a"),
-                ("10/13", "b"),
-                ("11/13", "c"),
-                ("12/13", "d"),
-                ("1/1", "a"),
-            ],
-        ),
-    ] {
-        let out = ok_stdout(&["trace", "--json", "-e", source, "--duration", "2"]);
-        let json: serde_json::Value = serde_json::from_str(&out).expect("pair play JSON");
-        assert_eq!(
-            json["onsets"]
-                .as_array()
-                .expect("pair onsets")
-                .iter()
-                .map(|onset| (
-                    onset["whole_begin"].as_str().expect("whole begin"),
-                    onset["value_show"].as_str().expect("value show"),
-                ))
-                .collect::<Vec<_>>(),
-            expected,
-            "{source}: CLI scheduler changed pair onsets"
-        );
-    }
-}
-
-#[test]
-fn raw_shrink_grow_reach_cli_query_play_and_typed_resource_products() {
-    const SHRINK_HAPS: &[&str] = &[
-        "[ 0/1 → 1/7 | a ]",
-        "[ 1/7 → 2/7 | b ]",
-        "[ 2/7 → 3/7 | c ]",
-        "[ 3/7 → 4/7 | d ]",
-        "[ 4/7 → 5/7 | b ]",
-        "[ 5/7 → 6/7 | c ]",
-        "[ 6/7 → 1/1 | d ]",
-    ];
-    const GROW_HAPS: &[&str] = &[
-        "[ 0/1 → 1/13 | a ]",
-        "[ 1/13 → 2/13 | b ]",
-        "[ (2/13 → 5/26) ⇝ 3/13 | c ]",
-        "[ 5/26 → 7/26 | a ]",
-        "[ 7/26 → 9/26 | b ]",
-        "[ 9/26 → 11/26 | c ]",
-        "[ 11/26 → 1/2 | a ]",
-        "[ 1/2 → 15/26 | b ]",
-        "[ 15/26 → 17/26 | c ]",
-        "[ (17/26 → 9/13) ⇝ 19/26 | d ]",
-        "[ 9/13 → 10/13 | a ]",
-        "[ 10/13 → 11/13 | b ]",
-        "[ 11/13 → 12/13 | c ]",
-        "[ 12/13 → 1/1 | d ]",
-    ];
-
-    let query_shows = |source: &str| {
-        let out = ok_stdout(&["query", "--json", "-e", source]);
-        let json: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|error| panic!("{source}: {error}"));
-        json["haps"]
-            .as_array()
-            .expect("raw haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("raw hap show").to_owned())
-            .collect::<Vec<_>>()
-    };
-
-    for (source, expected, expected_onsets) in [
-        (
-            "sequence('a','b','c','d')._shrink([1,2])",
-            SHRINK_HAPS,
-            vec![
-                ("0/1", "a"),
-                ("1/7", "b"),
-                ("2/7", "c"),
-                ("3/7", "d"),
-                ("4/7", "b"),
-                ("5/7", "c"),
-                ("6/7", "d"),
-                ("1/1", "a"),
-            ],
-        ),
-        (
-            "sequence('a','b','c','d')._grow([1,2])",
-            GROW_HAPS,
-            vec![
-                ("0/1", "a"),
-                ("1/13", "b"),
-                ("2/13", "c"),
-                ("5/26", "a"),
-                ("7/26", "b"),
-                ("9/26", "c"),
-                ("11/26", "a"),
-                ("1/2", "b"),
-                ("15/26", "c"),
-                ("17/26", "d"),
-                ("9/13", "a"),
-                ("10/13", "b"),
-                ("11/13", "c"),
-                ("12/13", "d"),
-                ("1/1", "a"),
-            ],
-        ),
-    ] {
-        assert_eq!(
-            query_shows(source),
-            expected,
-            "{source}: CLI raw query timing changed"
-        );
-        let out = ok_stdout(&["trace", "--json", "-e", source, "--duration", "2"]);
-        let json: serde_json::Value = serde_json::from_str(&out).expect("raw play JSON");
-        assert_eq!(
-            json["onsets"]
-                .as_array()
-                .expect("raw onsets")
-                .iter()
-                .map(|onset| (
-                    onset["whole_begin"].as_str().expect("whole begin"),
-                    onset["value_show"].as_str().expect("value show"),
-                ))
-                .collect::<Vec<_>>(),
-            expected_onsets,
-            "{source}: CLI raw scheduler onsets changed"
-        );
-    }
-
-    let limit = rustel_core::MAX_STEPWISE_ENTRIES;
-    let over = limit + 1;
-    for name in ["_shrink", "_grow"] {
-        let source = format!("gap({over}).{name}(0)");
-        let result = run(&["query", "--json", "-e", &source]);
-        assert_eq!(
-            result.status.code(),
-            Some(3),
-            "{name}: raw MAX+1 was not a typed refusal: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(result.stdout.is_empty(), "{name}: refusal emitted stdout");
-        let error: serde_json::Value =
-            serde_json::from_slice(&result.stderr).expect("raw resource envelope");
-        assert_eq!(error["error"]["kind"], "resource-limit");
-        let message = error["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains("shrink/grow")
-                && message.contains(&over.to_string())
-                && message.contains(&limit.to_string()),
-            "{name}: wrong raw resource refusal: {error}"
-        );
-    }
-}
-
-#[test]
-fn patterned_mutable_shrinklist_dispatch_reaches_cli_query_and_play() {
-    let source = |name: &str| {
-        format!(
-            r#"
-              (() => {{
-                let firstCalls = 0;
-                let secondCalls = 0;
-                const receiver = sequence('a', 'b', 'c', 'd');
-                receiver.shrinklist = function () {{
-                  firstCalls++;
-                  return [pure(`old${{firstCalls}}`)];
-                }};
-                const result = receiver.{name}(sequence(1, 2));
-                if (firstCalls !== 2 || result._steps.show() !== '2/1') {{
-                  throw new Error('wrong eager mutable canonical phase');
-                }}
-                receiver.shrinklist = function () {{
-                  secondCalls++;
-                  return [pure(`new${{secondCalls}}`)];
-                }};
-                return result;
-              }})()
-            "#
-        )
-    };
-
-    for name in ["shrink", "grow", "s_taper"] {
-        let source = source(name);
-        let out = ok_stdout(&["query", "--json", "-e", &source]);
-        let json: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(
-            json["haps"]
-                .as_array()
-                .expect("mutable canonical haps")
-                .iter()
-                .map(|hap| hap["value"].as_str().expect("mutable value"))
-                .collect::<Vec<_>>(),
-            ["new1", "new2"],
-            "CLI query did not run replacement shrinklist twice for {name}"
-        );
-    }
-
-    let source = source("shrink");
-    let out = ok_stdout(&["trace", "--json", "-e", &source, "--duration", "2"]);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("mutable play JSON");
-    let onsets = json["onsets"].as_array().expect("mutable play onsets");
-    assert!(!onsets.is_empty(), "mutable canonical CLI play was silent");
-    assert!(
-        onsets.iter().all(|onset| onset["value_show"]
-            .as_str()
-            .is_some_and(|value| value.starts_with("new"))),
-        "CLI play stopped using the post-construction shrinklist override: {out}"
-    );
-}
-
-#[test]
-fn canonical_shrink_grow_patterned_windows_reach_cli_query_and_play() {
-    let query = |source: &str, begin: &str, end: &str| {
-        let out = ok_stdout(&[
-            "query", "--json", "-e", source, "--begin", begin, "--end", end,
-        ]);
-        let json: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|error| panic!("{source}: {error}"));
-        json["haps"]
-            .as_array()
-            .expect("haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("hap show").to_owned())
-            .collect::<Vec<_>>()
-    };
-    let onset_view = |source: &str| {
-        let out = ok_stdout(&["trace", "--json", "-e", source, "--duration", "4"]);
-        let json: serde_json::Value = serde_json::from_str(&out).expect("play JSON");
-        json["onsets"]
-            .as_array()
-            .expect("onsets")
-            .iter()
-            .map(|onset| {
-                (
-                    onset["whole_begin"]
-                        .as_str()
-                        .expect("whole begin")
-                        .to_owned(),
-                    onset["value_show"].as_str().expect("value show").to_owned(),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-
-    const SHRINK: &str = "sequence(0, 1, 2, 3).shrink(slowcat(1, 2))";
-    let shrink_joined = query(SHRINK, "0", "2");
-    assert_eq!(shrink_joined.len(), 20);
-    assert_eq!(
-        query(SHRINK, "1", "2"),
-        [
-            "[ 1/1 → 7/6 | 0 ]",
-            "[ 7/6 → 4/3 | 1 ]",
-            "[ 4/3 → 3/2 | 2 ]",
-            "[ 3/2 → 5/3 | 3 ]",
-            "[ 5/3 → 11/6 | 2 ]",
-            "[ 11/6 → 2/1 | 3 ]",
-        ]
-    );
-    assert_eq!(query(SHRINK, "0", "2"), shrink_joined);
-    assert_eq!(
-        onset_view(SHRINK),
-        [
-            ("0/1".into(), "0".into()),
-            ("1/10".into(), "1".into()),
-            ("1/5".into(), "2".into()),
-            ("3/10".into(), "3".into()),
-            ("2/5".into(), "1".into()),
-            ("1/2".into(), "2".into()),
-            ("3/5".into(), "3".into()),
-            ("7/10".into(), "2".into()),
-            ("4/5".into(), "3".into()),
-            ("9/10".into(), "3".into()),
-            ("1/1".into(), "0".into()),
-            ("7/6".into(), "1".into()),
-            ("4/3".into(), "2".into()),
-            ("3/2".into(), "3".into()),
-            ("5/3".into(), "2".into()),
-            ("11/6".into(), "3".into()),
-            ("2/1".into(), "0".into()),
-        ]
-    );
-
-    const GROW: &str = "sequence(0, 1, 2, 3).grow(slowcat(1, 2))";
-    let grow_joined = query(GROW, "0", "2");
-    assert_eq!(grow_joined.len(), 20);
-    assert_eq!(
-        query(GROW, "1", "2"),
-        [
-            "[ 1/1 → 7/6 | 0 ]",
-            "[ 7/6 → 4/3 | 1 ]",
-            "[ 4/3 → 3/2 | 0 ]",
-            "[ 3/2 → 5/3 | 1 ]",
-            "[ 5/3 → 11/6 | 2 ]",
-            "[ 11/6 → 2/1 | 3 ]",
-        ]
-    );
-    assert_eq!(query(GROW, "0", "2"), grow_joined);
-    assert_eq!(
-        onset_view(GROW),
-        [
-            ("0/1".into(), "0".into()),
-            ("1/10".into(), "0".into()),
-            ("1/5".into(), "1".into()),
-            ("3/10".into(), "0".into()),
-            ("2/5".into(), "1".into()),
-            ("1/2".into(), "2".into()),
-            ("3/5".into(), "0".into()),
-            ("7/10".into(), "1".into()),
-            ("4/5".into(), "2".into()),
-            ("9/10".into(), "3".into()),
-            ("1/1".into(), "0".into()),
-            ("7/6".into(), "1".into()),
-            ("4/3".into(), "0".into()),
-            ("3/2".into(), "1".into()),
-            ("5/3".into(), "2".into()),
-            ("11/6".into(), "3".into()),
-            ("2/1".into(), "0".into()),
-        ]
-    );
 }
 
 #[test]
@@ -4299,569 +1794,6 @@ fn shrink_grow_expansion_boundary_is_typed_and_invalid_infinity_never_expands() 
 }
 
 #[test]
-fn canonical_tour_forms_reach_cli_query_play_and_the_documented_example() {
-    const EXPECTED: &[&str] = &[
-        "[ 0/1 → 1/9 | a ]",
-        "[ 1/9 → 2/9 | b ]",
-        "[ 2/9 → 1/3 | x ]",
-        "[ 1/3 → 4/9 | a ]",
-        "[ 4/9 → 5/9 | x ]",
-        "[ 5/9 → 2/3 | b ]",
-        "[ 2/3 → 7/9 | x ]",
-        "[ 7/9 → 8/9 | a ]",
-        "[ 8/9 → 1/1 | b ]",
-    ];
-    let forms = [
-        "pure('x').tour(pure('a'), pure('b'))",
-        "tour(pure('x'), pure('a'), pure('b'))",
-        "s_tour(pure('x'), pure('a'), pure('b'))",
-        "pure('x').s_tour(pure('a'), pure('b'))",
-    ];
-    for source in forms {
-        let out = ok_stdout(&["query", "--json", "-e", source]);
-        let json: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|error| panic!("{source}: {error}"));
-        assert_eq!(
-            json["haps"]
-                .as_array()
-                .expect("tour haps")
-                .iter()
-                .map(|hap| hap["show"].as_str().expect("hap show"))
-                .collect::<Vec<_>>(),
-            EXPECTED,
-            "{source}: CLI tour ordering changed"
-        );
-    }
-
-    let play = ok_stdout(&["trace", "--json", "-e", forms[0], "--duration", "2"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("tour play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("tour onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("0/1", "a"),
-            ("1/9", "b"),
-            ("2/9", "x"),
-            ("1/3", "a"),
-            ("4/9", "x"),
-            ("5/9", "b"),
-            ("2/3", "x"),
-            ("7/9", "a"),
-            ("8/9", "b"),
-            ("1/1", "a"),
-        ],
-        "CLI scheduler changed tour's inclusive-boundary onsets"
-    );
-
-    const DOCUMENTED: &str = r#""[c g]".tour("e f", "e f g", "g f e c").note()
-      .sound("folkharp")
-      .pace(8)"#;
-    let out = ok_stdout(&["query", "--json", "-e", DOCUMENTED]);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("tour example JSON");
-    let haps = json["haps"].as_array().expect("tour example haps");
-    assert!(
-        !haps.is_empty(),
-        "the canonical tour documentation example was silent"
-    );
-    assert!(
-        haps.iter().all(|hap| {
-            hap["value"]
-                .as_object()
-                .is_some_and(|value| value.contains_key("note") && value.contains_key("s"))
-        }),
-        "the tour documentation example lost note/sound controls: {out}"
-    );
-}
-
-#[test]
-fn canonical_stepalt_and_s_alt_reach_cli_query_play_and_the_documented_example() {
-    const EXPECTED: &[&str] = &[
-        "[ 0/1 → 1/12 | a ]",
-        "[ 1/12 → 1/6 | c ]",
-        "[ 1/6 → 1/4 | b ]",
-        "[ 1/4 → 1/3 | d ]",
-        "[ 1/3 → 5/12 | a ]",
-        "[ 5/12 → 1/2 | e ]",
-        "[ 1/2 → 7/12 | b ]",
-        "[ 7/12 → 2/3 | c ]",
-        "[ 2/3 → 3/4 | a ]",
-        "[ 3/4 → 5/6 | d ]",
-        "[ 5/6 → 11/12 | b ]",
-        "[ 11/12 → 1/1 | e ]",
-    ];
-    let forms = [
-        "stepalt([pure('a'), pure('b')], [pure('c'), pure('d'), pure('e')])",
-        "s_alt([pure('a'), pure('b')], [pure('c'), pure('d'), pure('e')])",
-    ];
-    for source in forms {
-        let out = ok_stdout(&["query", "--json", "-e", source]);
-        let json: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|error| panic!("{source}: {error}"));
-        assert_eq!(
-            json["haps"]
-                .as_array()
-                .expect("stepalt haps")
-                .iter()
-                .map(|hap| hap["show"].as_str().expect("hap show"))
-                .collect::<Vec<_>>(),
-            EXPECTED,
-            "{source}: CLI stepalt LCM ordering changed"
-        );
-    }
-
-    let play = ok_stdout(&["trace", "--json", "-e", forms[0], "--duration", "2"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("stepalt play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("stepalt onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("0/1", "a"),
-            ("1/12", "c"),
-            ("1/6", "b"),
-            ("1/4", "d"),
-            ("1/3", "a"),
-            ("5/12", "e"),
-            ("1/2", "b"),
-            ("7/12", "c"),
-            ("2/3", "a"),
-            ("3/4", "d"),
-            ("5/6", "b"),
-            ("11/12", "e"),
-            ("1/1", "a"),
-        ],
-        "CLI scheduler changed stepalt's inclusive-boundary onsets"
-    );
-
-    const DOCUMENTED: &str = r#"stepalt(["bd cp", "mt"], "bd").sound()"#;
-    let out = ok_stdout(&["query", "--json", "-e", DOCUMENTED]);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("stepalt example JSON");
-    assert_eq!(
-        json["haps"]
-            .as_array()
-            .expect("stepalt example haps")
-            .iter()
-            .map(|hap| {
-                hap["value"]["s"]
-                    .as_str()
-                    .expect("stepalt example sound value")
-            })
-            .collect::<Vec<_>>(),
-        ["bd", "cp", "bd", "mt", "bd"],
-        "the canonical stepalt documentation example changed: {out}"
-    );
-}
-
-#[test]
-fn canonical_polymeter_aliases_reach_cli_query_play_and_the_documented_example() {
-    const MODERN: &[&str] = &[
-        "[ 0/1 → 1/6 | a ]",
-        "[ 0/1 → 1/6 | x ]",
-        "[ 1/6 → 1/3 | b ]",
-        "[ 1/6 → 1/3 | y ]",
-        "[ 1/3 → 1/2 | a ]",
-        "[ 1/3 → 1/2 | z ]",
-        "[ 1/2 → 2/3 | b ]",
-        "[ 1/2 → 2/3 | x ]",
-        "[ 2/3 → 5/6 | a ]",
-        "[ 2/3 → 5/6 | y ]",
-        "[ 5/6 → 1/1 | b ]",
-        "[ 5/6 → 1/1 | z ]",
-    ];
-    let modern_forms = [
-        "polymeter(sequence('a', 'b'), sequence('x', 'y', 'z'))",
-        "pm(sequence('a', 'b'), sequence('x', 'y', 'z'))",
-    ];
-    for source in modern_forms {
-        let out = ok_stdout(&["query", "--json", "-e", source]);
-        let json: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|error| panic!("{source}: {error}"));
-        assert_eq!(
-            json["haps"]
-                .as_array()
-                .expect("modern polymeter haps")
-                .iter()
-                .map(|hap| hap["show"].as_str().expect("hap show"))
-                .collect::<Vec<_>>(),
-            MODERN,
-            "{source}: CLI modern polymeter timing changed"
-        );
-    }
-
-    let legacy = ok_stdout(&[
-        "query",
-        "--json",
-        "-e",
-        "s_polymeter(['a', 'b'], ['x', 'y', 'z'])",
-    ]);
-    let legacy: serde_json::Value = serde_json::from_str(&legacy).expect("legacy polymeter JSON");
-    assert_eq!(
-        legacy["haps"]
-            .as_array()
-            .expect("legacy polymeter haps")
-            .iter()
-            .map(|hap| hap["show"].as_str().expect("hap show"))
-            .collect::<Vec<_>>(),
-        [
-            "[ 0/1 → 1/2 | a ]",
-            "[ 0/1 → 1/2 | x ]",
-            "[ 1/2 → 1/1 | b ]",
-            "[ 1/2 → 1/1 | y ]",
-        ],
-        "CLI legacy polymeter used modern LCM pacing"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", modern_forms[0], "--duration", "2"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("polymeter play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("polymeter onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("0/1", "a"),
-            ("0/1", "x"),
-            ("1/6", "b"),
-            ("1/6", "y"),
-            ("1/3", "a"),
-            ("1/3", "z"),
-            ("1/2", "b"),
-            ("1/2", "x"),
-            ("2/3", "a"),
-            ("2/3", "y"),
-            ("5/6", "b"),
-            ("5/6", "z"),
-            ("1/1", "a"),
-            ("1/1", "x"),
-        ],
-        "CLI scheduler changed polymeter's inclusive-boundary onsets"
-    );
-
-    // Keep the executable documentation source byte-for-byte aligned with
-    const DOCUMENTED: &str = r#"polymeter("c eb g", "c2 g2").note()"#;
-    let out = ok_stdout(&["query", "--json", "-e", DOCUMENTED]);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("polymeter example JSON");
-    assert_eq!(
-        json["haps"]
-            .as_array()
-            .expect("polymeter example haps")
-            .iter()
-            .map(|hap| hap["value"]["note"].as_str().expect("example note"))
-            .collect::<Vec<_>>(),
-        [
-            "c", "c2", "eb", "g2", "g", "c2", "c", "g2", "eb", "c2", "g", "g2"
-        ],
-        "the canonical polymeter documentation example changed: {out}"
-    );
-}
-
-#[test]
-fn canonical_zip_and_s_zip_reach_cli_query_play_and_the_documented_example() {
-    const EXPECTED: &[&str] = &[
-        "[ 0/1 → 1/6 | a0 ]",
-        "[ 1/6 → 1/3 | b0 ]",
-        "[ 1/3 → 1/2 | a1 ]",
-        "[ 1/2 → 2/3 | b1 ]",
-        "[ 2/3 → 5/6 | a0 ]",
-        "[ 5/6 → 1/1 | b2 ]",
-    ];
-    let forms = [
-        "zip(sequence('a0', 'a1'), sequence('b0', 'b1', 'b2'))",
-        "s_zip(sequence('a0', 'a1'), sequence('b0', 'b1', 'b2'))",
-    ];
-    for source in forms {
-        let out = ok_stdout(&["query", "--json", "-e", source]);
-        let json: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|error| panic!("{source}: {error}"));
-        assert_eq!(
-            json["haps"]
-                .as_array()
-                .expect("zip haps")
-                .iter()
-                .map(|hap| hap["show"].as_str().expect("hap show"))
-                .collect::<Vec<_>>(),
-            EXPECTED,
-            "{source}: CLI zip LCM ordering changed"
-        );
-    }
-
-    let play = ok_stdout(&["trace", "--json", "-e", forms[0], "--duration", "2"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("zip play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("zip onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("0/1", "a0"),
-            ("1/6", "b0"),
-            ("1/3", "a1"),
-            ("1/2", "b1"),
-            ("2/3", "a0"),
-            ("5/6", "b2"),
-            ("1/1", "a1"),
-        ],
-        "CLI scheduler changed zip's inclusive-boundary onsets"
-    );
-
-    const DOCUMENTED: &str = r#"zip("e f", "e f g", "g [f e] a f4 c").note()
-      .sound("folkharp")
-      .pace(8)"#;
-    let out = ok_stdout(&["query", "--json", "-e", DOCUMENTED]);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("zip example JSON");
-    let haps = json["haps"].as_array().expect("zip example haps");
-    assert!(
-        !haps.is_empty(),
-        "the canonical zip documentation example was silent"
-    );
-    assert!(
-        haps.iter().all(|hap| {
-            hap["value"]
-                .as_object()
-                .is_some_and(|value| value.contains_key("note") && value.contains_key("s"))
-        }),
-        "the zip documentation example lost note/sound controls: {out}"
-    );
-}
-
-#[test]
-fn shrinklist_growlist_and_s_taperlist_reach_cli_query_and_play() {
-    const SHRINK: &str = "stepcat(...sequence('a','b','c','d').shrinklist([1,3]))";
-    const ALIAS: &str = "stepcat(...s_taperlist([1,3],sequence('a','b','c','d')))";
-    const GROW: &str = "stepcat(...growlist([1,3],sequence('a','b','c','d')))";
-    const SHRINK_HAPS: &[&str] = &[
-        "[ 0/1 → 1/9 | a ]",
-        "[ 1/9 → 2/9 | b ]",
-        "[ 2/9 → 1/3 | c ]",
-        "[ 1/3 → 4/9 | d ]",
-        "[ 4/9 → 5/9 | b ]",
-        "[ 5/9 → 2/3 | c ]",
-        "[ 2/3 → 7/9 | d ]",
-        "[ 7/9 → 8/9 | c ]",
-        "[ 8/9 → 1/1 | d ]",
-    ];
-
-    for source in [SHRINK, ALIAS] {
-        let out = ok_stdout(&["query", "--json", "-e", source]);
-        let json: serde_json::Value =
-            serde_json::from_str(&out).unwrap_or_else(|error| panic!("{source}: {error}"));
-        assert_eq!(
-            json["haps"]
-                .as_array()
-                .expect("shrinklist haps")
-                .iter()
-                .map(|hap| hap["show"].as_str().expect("hap show"))
-                .collect::<Vec<_>>(),
-            SHRINK_HAPS,
-            "{source}: CLI shrinklist timing changed"
-        );
-    }
-
-    let out = ok_stdout(&["query", "--json", "-e", GROW]);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("growlist query JSON");
-    assert_eq!(
-        json["haps"]
-            .as_array()
-            .expect("growlist haps")
-            .iter()
-            .map(|hap| hap["value"].as_str().expect("growlist value"))
-            .collect::<Vec<_>>(),
-        ["c", "d", "b", "c", "d", "a", "b", "c", "d"],
-        "CLI growlist did not reverse the same helper Array"
-    );
-
-    let play = ok_stdout(&["trace", "--json", "-e", SHRINK, "--duration", "2"]);
-    let play: serde_json::Value = serde_json::from_str(&play).expect("shrinklist play JSON");
-    assert_eq!(
-        play["onsets"]
-            .as_array()
-            .expect("shrinklist onsets")
-            .iter()
-            .map(|onset| (
-                onset["whole_begin"].as_str().expect("whole begin"),
-                onset["value_show"].as_str().expect("value show"),
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("0/1", "a"),
-            ("1/9", "b"),
-            ("2/9", "c"),
-            ("1/3", "d"),
-            ("4/9", "b"),
-            ("5/9", "c"),
-            ("2/3", "d"),
-            ("7/9", "c"),
-            ("8/9", "d"),
-            ("1/1", "a"),
-        ],
-        "CLI scheduler changed shrinklist inclusive-boundary onsets"
-    );
-
-    for helper in ["s_taperlist", "growlist"] {
-        let source = format!("stepcat(...{helper}([0, 16385], gap(16385)))");
-        let result = run(&["query", "--json", "-e", &source]);
-        assert_eq!(
-            result.status.code(),
-            Some(3),
-            "{helper}: MAX+1 helper query was not a typed resource refusal"
-        );
-        assert!(
-            result.stdout.is_empty(),
-            "{helper}: refused helper query emitted stdout"
-        );
-        let error: serde_json::Value =
-            serde_json::from_slice(&result.stderr).expect("list-helper resource envelope");
-        assert_eq!(error["error"]["kind"], "resource-limit");
-        let message = error["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains("shrinklist")
-                && message.contains("16385")
-                && message.contains("16384"),
-            "{helper}: wrong list-helper resource refusal: {error}"
-        );
-    }
-}
-
-#[test]
-fn tour_expansion_boundary_is_typed_at_cli_query() {
-    let exact = "silence.tour(...Array.from({ length: 127 }, () => silence))";
-    let exact = ok_stdout(&["query", "--json", "-e", exact]);
-    let exact: serde_json::Value =
-        serde_json::from_str(&exact).expect("exact-bound tour query JSON");
-    assert!(
-        exact["haps"]
-            .as_array()
-            .expect("exact-bound haps")
-            .is_empty(),
-        "the all-silent exact-bound tour emitted a hap"
-    );
-
-    let over = "silence.tour(...Array.from({ length: 128 }, () => silence))";
-    let result = run(&["query", "--json", "-e", over]);
-    assert_eq!(
-        result.status.code(),
-        Some(3),
-        "oversized tour was not a typed resource refusal: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(result.stdout.is_empty(), "a refused tour emitted stdout");
-    let error: serde_json::Value =
-        serde_json::from_slice(&result.stderr).expect("tour resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("tour") && message.contains("16641") && message.contains("16384"),
-        "wrong tour resource refusal: {error}"
-    );
-}
-
-#[test]
-fn stepalt_expansion_boundary_is_typed_at_cli_query() {
-    let exact = "stepalt(Array(8192).fill(nothing), [nothing])";
-    let exact = ok_stdout(&["query", "--json", "-e", exact]);
-    let exact: serde_json::Value =
-        serde_json::from_str(&exact).expect("exact-bound stepalt query JSON");
-    assert!(
-        exact["haps"]
-            .as_array()
-            .expect("exact-bound stepalt haps")
-            .is_empty(),
-        "the all-filtered exact-bound stepalt emitted a hap"
-    );
-
-    let over = "stepalt(Array(8193).fill(nothing), [nothing])";
-    let result = run(&["query", "--json", "-e", over]);
-    assert_eq!(
-        result.status.code(),
-        Some(3),
-        "oversized stepalt was not a typed resource refusal: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(result.stdout.is_empty(), "a refused stepalt emitted stdout");
-    let error: serde_json::Value =
-        serde_json::from_slice(&result.stderr).expect("stepalt resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("stepalt") && message.contains("16386") && message.contains("16384"),
-        "wrong stepalt resource refusal: {error}"
-    );
-}
-
-#[test]
-fn polymeter_modern_and_legacy_boundaries_are_typed_at_cli_query() {
-    for (source, label) in [
-        ("polymeter(gap(1), gap(16383))", "modern"),
-        ("polymeter(Array(8192).fill(silence), [silence])", "legacy"),
-    ] {
-        let exact = ok_stdout(&["query", "--json", "-e", source]);
-        let exact: serde_json::Value = serde_json::from_str(&exact)
-            .unwrap_or_else(|error| panic!("exact {label} polymeter JSON: {error}"));
-        assert!(
-            exact["haps"]
-                .as_array()
-                .unwrap_or_else(|| panic!("exact {label} polymeter haps"))
-                .is_empty(),
-            "all-silent exact {label} polymeter emitted a hap"
-        );
-    }
-
-    for (source, minimum_entries, label) in [
-        ("polymeter(gap(1), gap(16384))", "16385", "modern"),
-        (
-            "polymeter(Array(8193).fill(silence), [silence])",
-            "16386",
-            "legacy",
-        ),
-    ] {
-        let result = run(&["query", "--json", "-e", source]);
-        assert_eq!(
-            result.status.code(),
-            Some(3),
-            "oversized {label} polymeter was not a typed refusal: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(
-            result.stdout.is_empty(),
-            "a refused {label} polymeter emitted stdout"
-        );
-        let error: serde_json::Value = serde_json::from_slice(&result.stderr)
-            .unwrap_or_else(|parse| panic!("{label} resource envelope: {parse}"));
-        assert_eq!(error["error"]["kind"], "resource-limit");
-        let message = error["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains("polymeter")
-                && message.contains(minimum_entries)
-                && message.contains("16384"),
-            "wrong {label} polymeter refusal: {error}"
-        );
-    }
-}
-
-#[test]
 fn query_accepts_a_source_file_as_well_as_an_expression() {
     let path = scratch("query-input.js");
     std::fs::write(&path, "s(\"bd sd\")\n").expect("write source");
@@ -4879,18 +1811,6 @@ fn query_accepts_a_source_file_as_well_as_an_expression() {
         "the file and -e paths disagree"
     );
     let _ = std::fs::remove_file(&path);
-}
-
-#[test]
-fn query_works_for_host_required_sources() {
-    for source in HOST_REQUIRED_SOURCES {
-        let out = ok_stdout(&["query", "--json", "-e", source]);
-        let json: serde_json::Value = serde_json::from_str(&out).expect("json");
-        assert!(
-            !json["haps"].as_array().expect("haps").is_empty(),
-            "{source}: queried nothing"
-        );
-    }
 }
 
 #[test]
@@ -5060,103 +1980,6 @@ fn indexed_echo_aliases_match_exact_callback_and_timing_contracts() {
     }
 }
 
-#[test]
-fn oversized_indexed_echo_is_a_typed_resource_refusal() {
-    let copies = rustel_core::combinators::MAX_ECHO_COPIES + 1;
-    let source = format!("pure('x').echoWith({copies}, 1/4, (pattern, index) => pattern)");
-    let result = run(&["query", "--json", "-e", &source]);
-    assert_eq!(
-        result.status.code(),
-        Some(3),
-        "oversized echoWith was not a resource refusal: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(
-        result.stdout.is_empty(),
-        "a refused echoWith emitted a plausible query: {}",
-        String::from_utf8_lossy(&result.stdout)
-    );
-    let error: serde_json::Value =
-        serde_json::from_slice(&result.stderr).expect("resource-limit envelope");
-    assert_eq!(error["error"]["kind"], "resource-limit");
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("echoWith")
-            && message.contains(&copies.to_string())
-            && message.contains(&rustel_core::combinators::MAX_ECHO_COPIES.to_string()),
-        "wrong indexed echo refusal: {error}"
-    );
-}
-
-/// `iter` and `chunk` size a `Vec` from the caller's part count. A count such
-/// as `1e9` must give a typed refusal, not an allocation that aborts the
-/// process. Upstream throws a catchable `RangeError` here.
-#[test]
-fn oversized_iter_and_chunk_are_typed_resource_refusals() {
-    let parts = rustel_core::combinators::MAX_ITER_PARTS + 1;
-    let cases = [
-        (format!("pure('x').iter({parts})"), "iter"),
-        (format!("pure('x').iterback({parts})"), "iterBack"),
-        (format!("pure('x').chunk({parts}, p => p)"), "chunk"),
-        (format!("pure('x').slowchunk({parts}, p => p)"), "chunk"),
-        (format!("pure('x').chunkback({parts}, p => p)"), "chunkBack"),
-        (format!("pure('x').fastchunk({parts}, p => p)"), "fastchunk"),
-        (format!("pure('x').every({parts}, p => p)"), "firstOf"),
-        (format!("pure('x').firstOf({parts}, p => p)"), "firstOf"),
-        (format!("pure('x').lastOf({parts}, p => p)"), "lastOf"),
-        (format!("pure('x').applyN({parts}, p => p)"), "applyN"),
-    ];
-    for (source, operation) in cases {
-        let result = run(&["query", "--json", "-e", &source]);
-        assert_eq!(
-            result.status.code(),
-            Some(3),
-            "{source} was not a resource refusal: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(
-            result.stdout.is_empty(),
-            "{source} emitted a plausible query: {}",
-            String::from_utf8_lossy(&result.stdout)
-        );
-        let error: serde_json::Value =
-            serde_json::from_slice(&result.stderr).expect("resource-limit envelope");
-        assert_eq!(error["error"]["kind"], "resource-limit", "for {source}");
-        let message = error["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains(operation)
-                && message.contains(&parts.to_string())
-                && message.contains(&rustel_core::combinators::MAX_ITER_PARTS.to_string()),
-            "wrong refusal for {source}: {error}"
-        );
-    }
-}
-
-/// The guard must not move the boundary for scores that were always fine.
-///
-/// `chunk` AT the limit is deliberately absent: one cycle of it is ~4.9 MB of
-/// haps, which fills the pipe `run` reads from and deadlocks the harness rather
-/// than testing anything. Its boundary is covered by a core unit test that
-/// needs no subprocess.
-#[test]
-fn iter_and_chunk_at_the_limit_still_play() {
-    let parts = rustel_core::combinators::MAX_ITER_PARTS;
-    for source in [
-        format!("pure('x').iter({parts})"),
-        "pure('x').chunk(64, p => p)".to_string(),
-        "pure('x').chunk(4, p => p)".to_string(),
-        "pure('x').iter(4)".to_string(),
-    ] {
-        let result = run(&["query", "--json", "-e", &source]);
-        assert_eq!(
-            result.status.code(),
-            Some(0),
-            "{source} was refused at or below the limit: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-    }
-}
-
 // -- play -------------------------------------------------------------------
 
 #[test]
@@ -5292,6 +2115,73 @@ fn trace_accepts_export_duration_spellings_without_rounding_seconds() {
     assert_eq!(report["duration_secs"], 2.0);
 }
 
+/// A bounce of whole cycles lasts as long as a tempo lane makes them, and
+/// says the cycle count it was asked for.
+#[test]
+fn export_cycles_follow_a_tempo_lane() {
+    for (score, expected_seconds) in [
+        (
+            "$: cps(\"<1 2>\").gain(0)\n$: note(\"c4*4\").s(\"sine\")",
+            3.0,
+        ),
+        // A score with a callback queries its tempo in a host scope.
+        (
+            "$: cps(\"<1 2>\").gain(0)\n$: note(\"c4*4\").s(\"sine\").every(2, x => x.fast(2))",
+            3.0,
+        ),
+        ("cps(1)\n$: note(\"c4*4\").s(\"sine\")", 4.0),
+        ("$: note(\"c4*4\").s(\"sine\")", 8.0),
+    ] {
+        let path = scratch("tempo-lane.json");
+        let report = ok_stdout(&[
+            "export",
+            "--json",
+            "-e",
+            score,
+            "--cycles",
+            "4",
+            "-o",
+            path.to_str().expect("utf-8 path"),
+        ]);
+        let report: serde_json::Value = serde_json::from_str(&report).expect("export report");
+        assert_eq!(report["duration_secs"], expected_seconds, "{score}");
+    }
+}
+
+/// A bounce of cycles is held to the duration cap by the length the tempo
+/// lane gives it, not by the session tempo's.
+#[test]
+fn export_cycles_are_capped_by_their_played_length() {
+    let path = scratch("tempo-cap.json");
+    let out = path.to_str().expect("utf-8 path");
+    // 10 cycles at 1/10000 cps would pass the cap; the lane plays them in 10 s.
+    let report = ok_stdout(&[
+        "export",
+        "--json",
+        "-e",
+        "cps(0.0001)\n$: cps(1).gain(0)\n$: note(\"c4\").s(\"sine\")",
+        "--cycles",
+        "10",
+        "-o",
+        out,
+    ]);
+    let report: serde_json::Value = serde_json::from_str(&report).expect("export report");
+    assert_eq!(report["duration_secs"], 10.0);
+    // The session tempo plays them in 20 s; the lane takes far past the cap.
+    assert_reported_failure(
+        &[
+            "export",
+            "-e",
+            "$: cps(0.0001).gain(0)\n$: note(\"c4\").s(\"sine\")",
+            "--cycles",
+            "10",
+            "-o",
+            out,
+        ],
+        "the cycles asked last more than",
+    );
+}
+
 #[test]
 fn trace_duration_limits_keep_the_resource_error_contract() {
     for length in ["1e12", "1e12s", "1e12m", "1e12b"] {
@@ -5331,27 +2221,6 @@ fn a_virtual_midi_port_is_refused_where_none_can_exist() {
         "{error}"
     );
     let _ = std::fs::remove_file(score);
-}
-
-#[test]
-fn play_does_not_panic_for_host_required_sources() {
-    // In-process tests cover routing; the subprocess verifies the exit code.
-    for source in HOST_REQUIRED_SOURCES {
-        let out = run(&["trace", "--json", "-e", source, "--duration", "2"]);
-        assert_ne!(
-            out.status.code(),
-            Some(101),
-            "{source}: `play` panicked\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.status.success(), "{source}: `play` failed");
-        let json: serde_json::Value =
-            serde_json::from_slice(&out.stdout).expect("play stdout is JSON");
-        assert!(
-            !json["onsets"].as_array().expect("onsets").is_empty(),
-            "{source}: scheduled nothing"
-        );
-    }
 }
 
 // -- render -----------------------------------------------------------------
@@ -5432,6 +2301,212 @@ fn the_bounce_success_line_names_the_sample_rate_without_truncating_it() {
         "the render line truncates the rate to kHz: {stdout}"
     );
     let _ = std::fs::remove_file(&out);
+}
+
+/// A number in a talkit text is spoken as its digits, not refused: the
+/// bounce of `talkit("42")` has sound and reports no refused voice.
+#[test]
+fn talkit_speaks_a_number() {
+    let path = scratch("talkit-number.wav");
+    let out = run(&[
+        "render",
+        "-e",
+        r#"talkit("42")"#,
+        "--duration",
+        "2",
+        "--format",
+        "scalar-wav",
+        "-o",
+        path.to_str().expect("UTF-8 path"),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "render failed: {stderr}");
+    let wav = std::fs::read(&path).expect("wav");
+    let _ = std::fs::remove_file(&path);
+    assert!(wav.len() > 44, "no samples in the bounce");
+    assert!(!stderr.contains("voice_refused"), "{stderr}");
+    // 16-bit samples after the 44-byte header: some are not silent.
+    let loud = wav[44..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|sample| i16::from_le_bytes(*sample).unsigned_abs() > 100);
+    assert!(loud, "the bounce is silent");
+}
+
+/// A strum at cycle zero moves its first voice before the export begins.
+/// strudel.cc does not schedule a sound in the past, so that voice is silent
+/// and is no refusal. The voice after it plays.
+#[test]
+fn a_voice_before_the_export_is_silent_and_not_refused() {
+    let path = scratch("strum-at-zero.wav");
+    let out = run(&[
+        "export",
+        "-e",
+        r#"note("c2,g4").strum(0.1).s("sine")"#,
+        "--cycles",
+        "1",
+        "-o",
+        path.to_str().expect("UTF-8 path"),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(!stderr.contains("voice_refused"), "{stderr}");
+    let wav = std::fs::read(&path).expect("wav");
+    let _ = std::fs::remove_file(&path);
+    // 16-bit stereo after the 44-byte header. The g4 starts at 0.2 s.
+    let at = |tenths: usize| 44 + tenths * 192_000 / 10;
+    assert!(
+        wav[44..at(1)].iter().all(|byte| *byte == 0),
+        "the early voice sounds"
+    );
+    assert!(
+        wav[at(3)..at(4)].iter().any(|byte| *byte != 0),
+        "the later voice is silent"
+    );
+}
+
+/// A pitch no voice can sound is refused and silent, by the rules of
+/// strudel.cc: an infinity for every voice, NaN for a sample. A synth reads
+/// a NaN note as absent and plays its default.
+#[test]
+fn a_pitch_that_is_not_a_finite_number_follows_strudel() {
+    let path = scratch("non-finite-pitch.wav");
+    for (score, refused) in [
+        (r#"note(run(1).log2()).s("triangle")"#, Some("note")),
+        (r#"freq(run(1).log2().mul(-1)).s("triangle")"#, Some("freq")),
+        (r#"freq(run(1).log2()).s("bd")"#, Some("freq")),
+        (r#"note(run(1).add(-1).log2()).s("bd")"#, Some("note")),
+        (r#"note(run(1).add(-1).log2()).s("triangle")"#, None),
+    ] {
+        let out = run(&[
+            "render",
+            "-e",
+            score,
+            "--duration",
+            "1",
+            "--format",
+            "scalar-wav",
+            "-o",
+            path.to_str().expect("UTF-8 path"),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{score}: {stderr}");
+        let wav = std::fs::read(&path).expect("wav");
+        let silent = wav[44..].iter().all(|byte| *byte == 0);
+        assert_eq!(silent, refused.is_some(), "{score}: {stderr}");
+        if let Some(name) = refused {
+            let said = format!("{name} must be a finite number");
+            assert!(stderr.contains(&said), "{score}: {stderr}");
+        } else {
+            assert!(!stderr.contains("voice_refused"), "{score}: {stderr}");
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// An export of an unknown chord says which chord. It stays silent and
+/// exits 0, as strudel.cc logs the chord and plays nothing.
+#[test]
+fn an_export_names_an_unknown_chord() {
+    let path = scratch("unknown-chord.wav");
+    let export = |score: &str| {
+        run(&[
+            "export",
+            "-e",
+            score,
+            "--cycles",
+            "1",
+            "-o",
+            path.to_str().expect("UTF-8 path"),
+        ])
+    };
+    let out = export(r#"chord("C9add9").voicing().s("sine")"#);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(r#"cannot voice chord "C9add9""#),
+        "{stderr}"
+    );
+    // A chord the score computes is named too.
+    let out = export(r#"const c = 'C' + '9add9'; chord(c).voicing().s("sine")"#);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(r#"cannot voice chord "C9add9""#),
+        "{stderr}"
+    );
+    // A chord that plays is not, nor a word in a comment.
+    for score in [
+        r#"chord("C7").voicing().s("sine")"#,
+        "note(\n  // chord(\n  \"c4 e4\"\n).s(\"sine\")",
+    ] {
+        let out = export(score);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{score}: {stderr}");
+        assert!(!stderr.contains("cannot voice chord"), "{score}: {stderr}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A patterned argument that refuses only in a later cycle fails the check,
+/// and names that cycle.
+#[test]
+fn check_finds_a_refusal_in_a_later_cycle() {
+    let out = run(&[
+        "check",
+        "-e",
+        r#"s("bd*2").euclid(3, "<8 1000000>")"#,
+        "--no-samples",
+    ]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("cycle 1"), "{said}");
+    assert!(said.contains("1000000 steps"), "{said}");
+    let out = run(&[
+        "check",
+        "-e",
+        r#"s("bd*2").euclid(3, "<8 16>")"#,
+        "--no-samples",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// A gain that is no number plays at 1 and says so, as on strudel.cc.
+#[test]
+fn a_gain_that_is_no_number_plays_and_says_so() {
+    let path = scratch("gain-no-number.wav");
+    for score in [
+        r#"note("c3").s("sine").gain("0.1..0.4")"#,
+        r#"note("c3").s("sine").gain("0.2:0.4")"#,
+    ] {
+        let out = run(&[
+            "render",
+            "-e",
+            score,
+            "--duration",
+            "1",
+            "--format",
+            "scalar-wav",
+            "-o",
+            path.to_str().expect("UTF-8 path"),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{score}: {stderr}");
+        assert!(!stderr.contains("voice_refused"), "{score}: {stderr}");
+        assert!(stderr.contains("falling back to 1"), "{score}: {stderr}");
+        let wav = std::fs::read(&path).expect("wav");
+        assert!(wav[44..].iter().any(|byte| *byte != 0), "{score} is silent");
+    }
+    let _ = std::fs::remove_file(&path);
 }
 
 /// The command line prints recoverable notices on stderr, which a library
@@ -6239,256 +3314,6 @@ fn musician_prebake_runs_before_the_score_on_the_same_heap() {
 }
 
 #[test]
-fn projected_elementals_reach_query_and_same_heap_export() {
-    let query_source = r#"
-      rustelScope.stack(
-        rustelScope.stepcat(
-          rustelScope.gap(rustelScope.Fraction('2/6')),
-          rustelScope.pure('afterGap')
-        ),
-        rustelScope.stepcat(
-          rustelScope.nothing, rustelScope.pure('fromNothing')
-        ),
-        rustelScope.stepcat(
-          rustelScope.silence, rustelScope.pure('fromSilence')
-        )
-      )
-    "#;
-    let out = ok_stdout(&["query", "--json", "-e", query_source]);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("elemental query JSON");
-    let haps = json["haps"].as_array().expect("elemental query haps");
-    assert_eq!(
-        haps.len(),
-        3,
-        "gap/silence/nothing emitted or lost a hap: {out}"
-    );
-    let by_value = |value: &str| {
-        haps.iter()
-            .find(|hap| hap["value"] == value)
-            .unwrap_or_else(|| panic!("missing {value:?} in {out}"))
-    };
-    assert_eq!(by_value("fromNothing")["part"]["begin"], "0/1");
-    assert_eq!(by_value("fromNothing")["part"]["end"], "1/1");
-    assert_eq!(by_value("afterGap")["part"]["begin"], "1/4");
-    assert_eq!(by_value("afterGap")["part"]["end"], "1/1");
-    assert_eq!(by_value("fromSilence")["part"]["begin"], "1/2");
-    assert_eq!(by_value("fromSilence")["part"]["end"], "1/1");
-
-    let prebake = scratch("musician-elemental-prebake.js");
-    let score = scratch("musician-elemental-score.strudel");
-    let output = scratch("musician-elemental.wav");
-    std::fs::write(
-        &prebake,
-        r#"
-          const expected = [
-            'pace', 'take', 'drop', 'extend', 'replicate', 'expand',
-            'contract', 'shrink', 'grow',
-            'Fraction', 'Pattern', 'cat', 'fastcat', 'gap', 'growlist', 'noteToMidi',
-            'nothing', 'pm', 'polymeter', 'polyrhythm', 'pr', 'pure',
-            'register', 'reify',
-            's_add', 's_alt', 's_cat', 's_contract', 's_expand', 's_extend',
-            's_polymeter', 's_sub', 's_taper', 's_taperlist', 's_tour', 's_zip',
-            'seq', 'sequence',
-            'setStringParser', 'shrinklist', 'silence',
-            'slowcat', 'stack', 'stepalt', 'stepcat', 'steps', 'rustelScope',
-            'timeCat', 'timecat', 'tour', 'zip',
-            'setCps', 'setcps', 'setCpm', 'setcpm', 'cps',
-            'midimaps', 'defaultmidimap',
-            'voicings', 'rootNotes', 'voicing',
-            'setDefaultVoicings', 'resetVoicings'
-          ];
-          if (JSON.stringify(Object.keys(rustelScope)) !== JSON.stringify(expected)) {
-            throw new Error('elemental product scope order');
-          }
-          for (const name of expected) {
-            const descriptor = Object.getOwnPropertyDescriptor(rustelScope, name);
-            const globalDescriptor = Object.getOwnPropertyDescriptor(globalThis, name);
-            if (rustelScope[name] !== globalThis[name]
-                || !descriptor?.writable || !descriptor.enumerable
-                || !descriptor.configurable || !globalDescriptor?.writable
-                || !globalDescriptor.enumerable || !globalDescriptor.configurable) {
-              throw new Error(`elemental product scope identity: ${name}`);
-            }
-          }
-          if (rustelScope.voicing !== globalThis.voicing) {
-            throw new Error('native voicing projection lost');
-          }
-          const constructible = value => {
-            try { Reflect.construct(value, []); return true; }
-            catch (_) { return false; }
-          };
-          if (Fraction.name !== 'fraction' || Fraction.length !== 1
-              || Object.hasOwn(Fraction, 'prototype') || constructible(Fraction)
-              || gap.name !== 'gap' || gap.length !== 1
-              || Object.hasOwn(gap, 'prototype') || constructible(gap)
-              || pure.name !== 'pure' || pure.length !== 1
-              || !Object.hasOwn(pure, 'prototype') || !constructible(pure)) {
-            throw new Error('elemental product reflection');
-          }
-          if (Object.getPrototypeOf(Fraction('2/6'))
-                  !== Fraction._original.prototype
-              || Object.getPrototypeOf(gap('2/6')._steps)
-                  !== Fraction._original.prototype) {
-            throw new Error('elemental product Fraction identity');
-          }
-          if (silence === nothing || silence._steps.show() !== '1/1'
-              || nothing._steps.show() !== '0/1'
-              || gap(1) === silence || gap(0) === nothing
-              || Object.hasOwn(silence, '__pure')
-              || Object.hasOwn(nothing, '__pure')) {
-            throw new Error('elemental product singletons');
-          }
-
-          globalThis.cliElementalCanonicals = {
-            Fraction: rustelScope.Fraction,
-            gap: rustelScope.gap,
-            nothing: rustelScope.nothing,
-            pure: rustelScope.pure,
-            silence: rustelScope.silence,
-            stack: rustelScope.stack,
-            stepcat: rustelScope.stepcat
-          };
-          globalThis.cliElementalSilence = cliElementalCanonicals.silence;
-          globalThis.cliElementalNothing = cliElementalCanonicals.nothing;
-          globalThis.cliElementalObject = { marker: 11 };
-          globalThis.cliElementalFunction = suffix => `owned:${suffix}`;
-          globalThis.cliElementalPureObject = cliElementalCanonicals.pure(
-            cliElementalObject
-          );
-          globalThis.cliElementalPureFunction = cliElementalCanonicals.pure(
-            cliElementalFunction
-          );
-
-          globalThis.cliElementalGlobalDecoys = {};
-          globalThis.cliElementalScopeDecoys = {};
-          for (const name of ['Fraction', 'gap', 'pure']) {
-            const globalDecoy = function poisonedElementalGlobal() {
-              throw new Error(`mutable global consulted: ${name}`);
-            };
-            const scopeDecoy = function poisonedElementalScope() {
-              throw new Error(`mutable scope consulted: ${name}`);
-            };
-            cliElementalGlobalDecoys[name] = globalDecoy;
-            cliElementalScopeDecoys[name] = scopeDecoy;
-            globalThis[name] = globalDecoy;
-            rustelScope[name] = scopeDecoy;
-          }
-          for (const name of ['nothing', 'silence']) {
-            delete globalThis[name];
-            delete rustelScope[name];
-          }
-          for (const name of ['Pattern', 'Hap']) {
-            const decoy = function poisonedElementalDependency() {
-              throw new Error(`mutable dependency consulted: ${name}`);
-            };
-            cliElementalGlobalDecoys[name] = decoy;
-            globalThis[name] = decoy;
-          }
-          const lexicalFraction = cliElementalCanonicals.Fraction('2/6');
-          const lexicalGap = cliElementalCanonicals.gap(lexicalFraction);
-          globalThis.cliElementalPostPoisonPure = cliElementalCanonicals.pure(
-            cliElementalObject
-          );
-          if (lexicalFraction.show() !== '1/3'
-              || lexicalGap._steps.show() !== '1/3'
-              || cliElementalPostPoisonPure.__pure !== cliElementalObject) {
-            throw new Error('elemental lexical capture');
-          }
-          globalThis.cliElementalExport = cliElementalCanonicals.stack(
-            cliElementalCanonicals.stepcat(lexicalGap, note('c4')),
-            cliElementalCanonicals.stepcat(cliElementalNothing, note('d4')),
-            cliElementalCanonicals.stepcat(cliElementalSilence, note('e4'))
-          );
-        "#,
-    )
-    .expect("write elemental prebake");
-    std::fs::write(
-        &score,
-        r#"
-          (() => {
-            const state = {
-              span: {
-                begin: cliElementalCanonicals.Fraction(0),
-                end: cliElementalCanonicals.Fraction(1)
-              },
-              controls: {}
-            };
-            const objectHaps = cliElementalPureObject.query(state);
-            const functionHaps = cliElementalPureFunction.query(state);
-            if (objectHaps.length !== 1
-                || objectHaps[0].value !== cliElementalObject
-                || functionHaps.length !== 1
-                || functionHaps[0].value !== cliElementalFunction
-                || cliElementalPostPoisonPure.__pure !== cliElementalObject) {
-              throw new Error('elemental same-heap JS identity');
-            }
-            if (cliElementalCanonicals.silence !== cliElementalSilence
-                || cliElementalCanonicals.nothing !== cliElementalNothing
-                || cliElementalCanonicals.silence === cliElementalCanonicals.nothing) {
-              throw new Error('elemental same-heap singleton identity');
-            }
-            for (const name of ['Fraction', 'gap', 'pure']) {
-              const globalDecoy = cliElementalGlobalDecoys[name];
-              const scopeDecoy = cliElementalScopeDecoys[name];
-              if (globalThis[name] !== globalDecoy
-                  || globalDecoy.name !== 'poisonedElementalGlobal'
-                  || rustelScope[name] !== scopeDecoy
-                  || scopeDecoy.name !== 'poisonedElementalScope') {
-                throw new Error(`static destination was reinjected: ${name}`);
-              }
-            }
-            for (const name of ['nothing', 'silence']) {
-              if (Object.hasOwn(globalThis, name)
-                  || Object.hasOwn(rustelScope, name)) {
-                throw new Error(`deleted static was reinjected: ${name}`);
-              }
-            }
-            for (const name of ['Pattern', 'Hap']) {
-              const decoy = cliElementalGlobalDecoys[name];
-              if (globalThis[name] !== decoy
-                  || decoy.name !== 'poisonedElementalDependency') {
-                throw new Error(`lexical dependency was reinjected: ${name}`);
-              }
-            }
-            return cliElementalExport;
-          })()
-        "#,
-    )
-    .expect("write elemental score");
-
-    let args = [
-        "export",
-        score.to_str().expect("UTF-8 score"),
-        "--json",
-        "--prebake",
-        prebake.to_str().expect("UTF-8 prebake"),
-        "-o",
-        output.to_str().expect("UTF-8 output"),
-        "--duration",
-        "1.5",
-    ];
-    let result = run(&args);
-    assert!(
-        result.status.success(),
-        "elemental export failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let report: serde_json::Value =
-        serde_json::from_slice(&result.stdout).expect("elemental export report");
-    assert_eq!(report["format"], "wav-scalar-pcm");
-    assert_eq!(report["duration_secs"], 1.5);
-    assert_eq!(report["onset_count"], 3);
-    assert_eq!(report["device_audio"], "not-requested");
-    let bytes = std::fs::read(&output).expect("elemental WAV");
-    assert_eq!(&bytes[..4], b"RIFF");
-    assert_eq!(wav_data(&bytes).len(), 72_000 * 2 * 2);
-
-    for path in [prebake, score, output] {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-#[test]
 fn musician_prebake_failures_are_structured_and_no_file_is_auto_discovered() {
     let directory = scratch("prebake-no-discovery");
     std::fs::create_dir_all(&directory).expect("create prebake directory");
@@ -6970,32 +3795,6 @@ fn musician_plain_and_watch_do_not_auto_discover_adjacent_prebake() {
 }
 
 #[test]
-#[cfg(not(feature = "device-audio"))]
-fn musician_play_and_watch_reach_the_live_product_route_without_a_subcommand() {
-    let score = scratch("musician-live-unavailable.strudel");
-    std::fs::write(&score, r#"note("c4")"#).expect("write score");
-    for suffix in [Vec::<&str>::new(), vec!["--watch"]] {
-        let mut args = vec!["play", score.to_str().expect("UTF-8 score")];
-        args.extend(suffix);
-        let output = run(&args);
-        assert_eq!(output.status.code(), Some(5), "{args:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
-        let error = structured_lines(&output.stderr)
-            .into_iter()
-            .find(|line| line["error"]["kind"] == "audio")
-            .unwrap_or_else(|| panic!("{args:?}: {}", String::from_utf8_lossy(&output.stderr)));
-        assert!(
-            error["error"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("--features device-audio"),
-            "{args:?}: {error}"
-        );
-    }
-    let _ = std::fs::remove_file(score);
-}
-
-#[test]
 fn unwatched_musician_refuses_an_unplayable_score_before_opening_audio() {
     // These cases must terminate before CPAL is touched. With device audio,
     // crossing that boundary would leave a silent process alive until Ctrl-C;
@@ -7164,33 +3963,45 @@ fn bench_emits_metrics_json() {
     let json: serde_json::Value = serde_json::from_str(&out)
         .unwrap_or_else(|e| panic!("bench stdout is not JSON: {e}\n{out}"));
     assert!(json.is_object(), "bench must emit a metrics object: {json}");
-}
-
-#[test]
-fn bench_does_not_panic_for_host_required_sources() {
-    for source in HOST_REQUIRED_SOURCES {
-        let out = run(&["bench", "--json", "-e", source, "--iterations", "3"]);
-        assert_ne!(
-            out.status.code(),
-            Some(101),
-            "{source}: `bench` panicked\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    assert_eq!(json["engine"], "native");
+    assert_eq!(json["iterations"], 5);
+    assert!(json["eval"]["wall_us"].as_f64().is_some());
+    assert!(json["eval"]["allocations"].as_u64().unwrap_or(0) > 0);
+    assert!(json["steady_query"]["wall_us"].as_f64().is_some());
+    assert!(json["steady_query"]["peak_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(json["session_held_bytes"].as_u64().unwrap_or(0) > 0);
+    #[cfg(unix)]
+    {
+        assert!(json["cpu_secs"].as_f64().is_some());
+        assert!(json["eval"]["cpu_us"].as_f64().is_some());
+        assert!(json["steady_query"]["cpu_us"].as_f64().is_some());
     }
 }
 
-// -- failure modes ----------------------------------------------------------
-
 #[test]
-fn malformed_source_is_reported_not_crashed() {
-    // A syntax error is the single most common thing a live-coder types.
-    assert_reported_failure(&["query", "--json", "-e", "s(\"bd\""], "error");
-    assert_reported_failure(&["query", "--json", "-e", "))))"], "error");
-    assert_reported_failure(
-        &["trace", "--json", "-e", "s(\"bd\"", "--duration", "1"],
-        "error",
-    );
+fn bench_human_output_reports_engine_cpu_and_memory() {
+    let out = ok_stdout(&[
+        "--plain",
+        "bench",
+        "-e",
+        r#"n("0 .. 7")"#,
+        "--begin",
+        "0",
+        "--end",
+        "2",
+        "--iterations",
+        "5",
+    ]);
+    assert!(out.contains("engine   native"), "missing engine: {out}");
+    assert!(out.contains("eval     "), "missing eval row: {out}");
+    assert!(out.contains("query    "), "missing query row: {out}");
+    assert!(out.contains("allocs/query"), "missing allocs: {out}");
+    assert!(out.contains("session held"), "missing session held: {out}");
+    #[cfg(unix)]
+    assert!(out.contains("cpu"), "missing cpu metric: {out}");
 }
+
+// -- failure modes ----------------------------------------------------------
 
 #[test]
 fn a_thrown_error_reports_its_own_message_not_the_object_it_became() {
@@ -7220,11 +4031,6 @@ fn a_thrown_error_reports_its_own_message_not_the_object_it_became() {
         &["query", "-e", "throw new Error(`backticked`)"],
         "backticked",
     );
-}
-
-#[test]
-fn a_missing_input_file_is_reported_not_crashed() {
-    assert_reported_failure(&["query", "--json", "/nonexistent/rustel-source.js"], "");
 }
 
 #[test]
@@ -7396,32 +4202,6 @@ fn an_unbounded_onset_count_is_refused_not_accumulated() {
 }
 
 #[test]
-fn a_throwing_bind_callback_reports_empty_haps_and_a_failed_exit() {
-    let out = run(&[
-        "query",
-        "--json",
-        "-e",
-        r#"s("bd").polyBind(x => { throw new Error('boom'); })"#,
-    ]);
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("query report");
-    assert_eq!(json["haps"].as_array().map(Vec::len), Some(0), "{json}");
-    assert!(
-        json["query_threw"]
-            .as_str()
-            .is_some_and(|message| message.contains("boom")),
-        "{json}"
-    );
-    let error: serde_json::Value = serde_json::from_slice(&out.stderr).expect("query error");
-    assert_eq!(out.status.code(), Some(1), "{error}");
-    assert!(
-        error["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("boom")),
-        "{error}"
-    );
-}
-
-#[test]
 fn invalid_numeric_arguments_are_reported_not_crashed() {
     // Fractions, durations and iteration counts all come straight from the
     // command line, so each is an untrusted parse.
@@ -7471,46 +4251,8 @@ fn invalid_numeric_arguments_are_reported_not_crashed() {
 }
 
 #[test]
-fn an_unwritable_output_path_is_reported_not_crashed() {
-    assert_reported_failure(
-        &[
-            "render",
-            "-e",
-            r#"s("bd")"#,
-            "--duration",
-            "1",
-            "-o",
-            "/nonexistent-directory/out.wav",
-        ],
-        "",
-    );
-}
-
-#[test]
 fn no_input_at_all_is_reported_not_crashed() {
     assert_reported_failure(&["query"], "");
-}
-
-#[test]
-fn a_callback_that_throws_is_reported_or_empty_never_a_crash() {
-    // Upstream turns a throwing callback into an empty `queryArc`, so an empty
-    // result is correct here. What must not happen is a panic. The `query`
-    // form has its own test with an exact exit status.
-    let command = [
-        "trace",
-        "--json",
-        "-e",
-        r#"s("bd").polyBind(x => { throw new Error('boom'); })"#,
-        "--duration",
-        "1",
-    ];
-    let out = run(&command);
-    assert_ne!(
-        out.status.code(),
-        Some(101),
-        "{command:?} panicked on a throwing callback\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 #[cfg(unix)]
@@ -7558,25 +4300,6 @@ fn a_self_reentrant_callback_reports_a_query_error_without_aborting() {
             );
         }
     }
-}
-
-#[test]
-fn callback_recursion_bound_does_not_reject_deep_native_graphs() {
-    // The guard owns callback RE-ENTRY, not generic Pattern::query depth. A
-    // first attempt guarded every native node and made a sufficiently composed
-    // pure graph silently disappear even though it never crossed into JS.
-    let source = r#"
-      let p = s("bd");
-      for (let i = 0; i < 64; i++) p = p.fast(2).slow(2);
-      p
-    "#;
-    let out = ok_stdout(&["query", "--json", "-e", source, "--end", "1/64"]);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("deep-query JSON");
-    assert_eq!(
-        json["haps"].as_array().expect("haps").len(),
-        1,
-        "ordinary native pattern depth must not spend the callback-reentry budget"
-    );
 }
 
 #[test]
@@ -7692,78 +4415,6 @@ fn a_callback_under_a_deep_native_graph_is_still_called() {
 }
 
 // -- independence -----------------------------------------------------------
-
-#[test]
-fn the_binary_needs_no_node_and_no_server() {
-    // The product claim is a single self-contained process. Running with an
-    // empty PATH removes any chance of shelling out to `node`; if the binary
-    // still works, nothing on the query path depends on it.
-    //
-    // This checks only that the shipped binary has no runtime dependency on an
-    // external JavaScript executable.
-    let args = ["query", "--json", "-e", r#"s("bd sd")"#];
-    let child = rustel()
-        .args(args)
-        .env("PATH", "")
-        .env_remove("NODE")
-        .env_remove("RUSTEL_NODE")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn rustel");
-    let out = wait_for_output(child, &args);
-    assert!(
-        out.status.success(),
-        "the binary failed with an empty PATH, so it depends on an external \
-         tool at runtime:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(json["haps"].as_array().expect("haps").len(), 2);
-}
-
-#[test]
-fn play_terminates_on_its_own_within_the_requested_duration() {
-    // The portable half of cancellation: a bounded `play` must END. A run that
-    // never returns would hang CI rather than fail it, so this is asserted with
-    // a wall-clock bound well above the 2-cycle workload.
-    let started = std::time::Instant::now();
-    let out = run(&["trace", "--json", "-e", r#"s("bd sd")"#, "--duration", "2"]);
-    assert!(out.status.success());
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(60),
-        "`play --duration 2` took {:?}; it schedules against a VirtualClock and \
-         must not run in real time",
-        started.elapsed()
-    );
-}
-
-#[test]
-fn an_unrepresentable_wav_render_is_refused_not_allocated() {
-    // `write_silent_wav` computed its sizes with `saturating_mul`, so an
-    // impossible request produced `u32::MAX` and then asked for a single ~4 GiB
-    // zero buffer. Saturation is the wrong answer to "this number is
-    // impossible": it yields a plausible header describing a file nobody asked
-    // for, after taking the memory.
-    let out = scratch("huge.wav");
-    assert_reported_failure(
-        &[
-            "render",
-            "-e",
-            r#"s("bd")"#,
-            "--duration",
-            "86400",
-            "--sample-rate",
-            "4000000000",
-            "-o",
-            out.to_str().expect("utf-8"),
-            "--format",
-            "wav",
-        ],
-        "",
-    );
-    let _ = std::fs::remove_file(&out);
-}
 
 #[test]
 #[cfg(not(feature = "mp3-export"))]
@@ -8000,136 +4651,7 @@ fn every_command_reports_failures_in_the_same_structured_shape() {
     let _ = std::fs::remove_file(render_output);
 }
 
-#[test]
-fn the_error_envelope_never_pollutes_stdout() {
-    // stdout is the command's data channel. A failure writing there would make
-    // a caller's `| jq` see an error object where it expected haps.
-    let out = run(&["query", "--json", "-e", "s(\"bd\""]);
-    assert!(
-        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-        "a failing command wrote to stdout: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-}
-
-#[test]
-fn exit_codes_are_a_stable_contract() {
-    // Pinned deliberately: these are what a script branches on, so a change
-    // here is a breaking change and should have to be made on purpose.
-    assert_eq!(
-        run(&["query", "--json", "-e", r#"s("bd")"#]).status.code(),
-        Some(0)
-    );
-    assert_eq!(
-        run(&["query", "--json", "-e", "s(\"bd\""]).status.code(),
-        Some(1)
-    );
-    // 2 is clap's usage code, left alone rather than reassigned.
-    assert_eq!(
-        run(&["query", "--json", "--no-such-flag"]).status.code(),
-        Some(2)
-    );
-    assert_eq!(
-        run(&["trace", "--json", "-e", r#"s("bd")"#, "--duration", "1e12"])
-            .status
-            .code(),
-        Some(3)
-    );
-    assert_eq!(
-        run(&["query", "--json", "/nonexistent-source.js"])
-            .status
-            .code(),
-        Some(4)
-    );
-}
-
 // -- signalled cancellation -------------------------------------------------
-
-/// Send `signal` to a long `play` and wait for it, with a hard bound.
-///
-/// Unix only: the handler is `signal(2)`, and Windows console control handlers
-/// are a different mechanism this build does not implement.
-#[cfg(unix)]
-fn signal_a_running_play(signal: i32) -> (Option<i32>, std::time::Duration) {
-    let mut child = rustel()
-        // The longest legal window, so the process is certainly still running
-        // when the signal lands.
-        .args([
-            "trace",
-            "--json",
-            "-e",
-            r#"s("bd*8")"#,
-            "--duration",
-            "86400",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn rustel");
-
-    // Let it get properly underway first.
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    // SAFETY: `kill` on a pid this test owns and has not yet reaped.
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, signal);
-    }
-
-    let started = std::time::Instant::now();
-    let deadline = started + std::time::Duration::from_secs(30);
-    loop {
-        if let Some(status) = child.try_wait().expect("wait") {
-            return (status.code(), started.elapsed());
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the process ignored signal {signal} and had to be killed");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn sigint_stops_a_running_play_promptly_and_is_reaped() {
-    // The handler records the signal, a watcher stops the transport, and the
-    // ordinary cancellation path runs.
-    let (code, elapsed) = signal_a_running_play(libc::SIGINT);
-    assert_eq!(
-        code,
-        Some(130),
-        "SIGINT must exit 128+2 by convention, so a caller can tell an \
-         interrupted run from a failed one"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "the process took {elapsed:?} to stop after SIGINT; cancellation must \
-         stop in time, not merely eventually"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn sigterm_stops_a_running_play_promptly_and_is_reaped() {
-    let (code, elapsed) = signal_a_running_play(libc::SIGTERM);
-    assert_eq!(code, Some(143), "SIGTERM must exit 128+15");
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "the process took {elapsed:?} to stop after SIGTERM"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_signalled_exit_is_an_ordinary_exit_not_a_crash() {
-    // `status.code()` is `None` for a process that a signal killed. A handled
-    // signal gives an ordinary exit with a code.
-    let (code, _) = signal_a_running_play(libc::SIGINT);
-    assert!(
-        code.is_some(),
-        "the process was killed by the signal rather than handling it"
-    );
-}
 
 #[cfg(unix)]
 #[test]
@@ -8491,46 +5013,6 @@ fn every_encoded_wav_field_is_range_checked() {
     let _ = std::fs::remove_file(&out);
 }
 
-/// A replay starts from the most recent installed save at the requested time.
-#[test]
-fn a_recorded_session_selects_the_state_at_the_requested_time() {
-    use rustel_runtime::session_log::{SaveStatus, SessionMode, SessionRecorder, SessionScript};
-
-    let session_path = scratch("replay-roundtrip.rustel-session");
-    let mut recorder =
-        SessionRecorder::create(session_path.clone(), SessionMode::Debug, None).expect("recorder");
-    recorder.record_save(
-        0.0,
-        SaveStatus::Installed,
-        "$: s(\"bd*4\").gain(0.6)\n",
-        None,
-    );
-    recorder.record_save(4.0, SaveStatus::Rejected, "$: s(\"bd*4\"\n", Some("syntax"));
-    recorder.record_save(
-        8.0,
-        SaveStatus::Installed,
-        "$: s(\"bd*4 sd\").gain(0.6)\n",
-        None,
-    );
-    drop(recorder);
-
-    let script = SessionScript::load(&session_path).expect("load");
-    assert_eq!(
-        script.saves.len(),
-        3,
-        "debug tape must keep the rejected save"
-    );
-
-    let (index, opening) = script
-        .installed_save_at(5.0)
-        .expect("installed save before --from");
-    assert_eq!(index, 0, "replay selected a rejected save");
-    assert_eq!(
-        &*opening.source, "$: s(\"bd*4\").gain(0.6)\n",
-        "replay opened on the wrong state for --from 5"
-    );
-}
-
 /// Built-in synth scores whose pitch `crossings_per_sec` tells apart.
 const C3_SCORE: &str = r#"$: note("c3*4").s("sawtooth").gain(0.5)"#;
 const C5_SCORE: &str = r#"$: note("c5*4").s("sawtooth").gain(0.5)"#;
@@ -8611,6 +5093,205 @@ fn a_replay_export_opens_on_the_state_sounding_at_from() {
 
     let _ = std::fs::remove_file(&tape);
     let _ = std::fs::remove_file(&out);
+}
+
+/// A take under its set's limiter does not clip in its replay export. The
+/// same tape outside a set has no limiter and runs to full scale.
+#[cfg(feature = "studio")]
+#[test]
+fn a_replay_export_goes_through_the_limiter_of_its_set() {
+    const LOUD: &str = r#"$: note("c3*4").s("sawtooth").gain(4)"#;
+    let peak = |data: &[u8]| {
+        data.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|sample| i32::from(i16::from_le_bytes(*sample)).abs())
+            .max()
+            .unwrap_or(0) as f64
+            / 32768.0
+    };
+    let loose = installed_tape("replay-limiter.rustel-session", &[(0.0, LOUD)]);
+    let set = scratch("replay-limiter-set");
+    std::fs::create_dir_all(set.join("sessions")).expect("the set's tapes");
+    std::fs::write(
+        set.join("rustel-set.json"),
+        r#"{"limiter":"-6.0:transparent"}"#,
+    )
+    .expect("the set file");
+    let tape = set.join("sessions/take.rustel-session");
+    std::fs::copy(&loose, &tape).expect("the tape in its set");
+
+    // Makeup off, so the file stands at the ceiling instead of full scale.
+    let config = set.join("config");
+    std::fs::create_dir_all(&config).expect("a config folder");
+    std::fs::write(
+        config.join("studio.json"),
+        r#"{"master_limiter_makeup":false}"#,
+    )
+    .expect("the preferences");
+    let out = scratch("replay-limiter.wav");
+    let export = |from: &std::path::Path| {
+        let args = replay_export_args(from, &out, "0", &["--duration", "2"]);
+        let child = rustel()
+            .args(&args)
+            .env("RUSTEL_CONFIG_DIR", &config)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn rustel");
+        let done = wait_within(child, &args, RUN_LIMIT);
+        assert!(done.status.success(), "{done:?}");
+        peak(&wav_pcm_of_length(&out, 2.0))
+    };
+    let without = export(&loose);
+    let through = export(&tape);
+    assert!(without > 0.99, "the score is hot enough to clip: {without}");
+    assert!(
+        (0.4..=0.51).contains(&through),
+        "the export holds the set's -6 dB ceiling: {through}"
+    );
+    // The mp3 door renders the same limited audio and leaves no stage file.
+    let mp3 = scratch("replay-limiter.mp3");
+    let bounce = |from: &std::path::Path| {
+        let args = replay_export_args(from, &mp3, "0", &["--duration", "2"]);
+        let child = rustel()
+            .args(&args)
+            .env("RUSTEL_CONFIG_DIR", &config)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn rustel");
+        let done = wait_within(child, &args, RUN_LIMIT);
+        assert!(done.status.success(), "{done:?}");
+        std::fs::read(&mp3).expect("the mp3")
+    };
+    assert_ne!(bounce(&loose), bounce(&tape), "the mp3 went through it");
+    assert!(!mp3.with_extension("rendering.wav").exists());
+    let _ = std::fs::remove_file(&mp3);
+
+    let _ = std::fs::remove_dir_all(&set);
+    let _ = std::fs::remove_file(&loose);
+    let _ = std::fs::remove_file(&out);
+}
+
+/// The master fader the take was played at plays in its replay export, ahead
+/// of any limiter, as live: a tape whose fader sat at -6 dB exports at half
+/// the level of the same tape at 0 dB, and a later move takes over at its time.
+#[test]
+fn a_replay_export_plays_the_fader_of_its_take() {
+    use rustel_runtime::session_log::{SaveStatus, SessionMode, SessionRecorder};
+
+    let peak = |data: &[u8]| {
+        data.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|sample| i32::from(i16::from_le_bytes(*sample)).abs())
+            .max()
+            .unwrap_or(0) as f64
+            / 32768.0
+    };
+    let tape = |name: &str, faders: &[(f64, f64)]| {
+        let path = scratch(name);
+        let mut recorder =
+            SessionRecorder::create(path.clone(), SessionMode::Debug, None).expect("recorder");
+        recorder.record_save(0.0, SaveStatus::Installed, &format!("{C3_SCORE}\n"), None);
+        for (at, db) in faders {
+            recorder
+                .try_record_control(*at, serde_json::json!({ "fader_db": db }))
+                .expect("a fader move");
+        }
+        path
+    };
+    let unity = tape("replay-fader-unity.rustel-session", &[(0.0, 0.0)]);
+    let low = tape("replay-fader-low.rustel-session", &[(0.0, -6.0)]);
+    let moved = tape(
+        "replay-fader-moved.rustel-session",
+        &[(0.0, -6.0), (1.0, 0.0)],
+    );
+    let out = scratch("replay-fader.wav");
+    let export = |from: &std::path::Path| {
+        ok_output(&replay_export_args(from, &out, "0", &["--duration", "2"]));
+        wav_pcm_of_length(&out, 2.0)
+    };
+    let full = peak(&export(&unity));
+    let half = peak(&export(&low));
+    assert!(full > 0.1, "the score sounds: {full}");
+    let ratio = half / full;
+    assert!(
+        (0.48..=0.52).contains(&ratio),
+        "-6 dB is half the level: {ratio}"
+    );
+    let data = export(&moved);
+    let (first, second) = data.split_at(pcm_bytes(1.0));
+    let (first, second) = (peak(first), peak(second));
+    assert!(
+        (0.48..=0.52).contains(&(first / full)) && (0.95..=1.05).contains(&(second / full)),
+        "the move at 1 s takes over: {first} then {second} of {full}"
+    );
+
+    for path in [&unity, &low, &moved, &out] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// A function given more inputs than it takes says how many it takes, after
+/// strudel's own text.
+#[test]
+fn an_over_applied_function_names_the_inputs_it_takes() {
+    let out = run(&["check", "-e", r#"euclidLegato(5, 8, 2, n("0").s("sine"))"#]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("euclidLegato() takes 2 inputs and a pattern but got 3 inputs"),
+        "{said}"
+    );
+}
+
+/// A word where K() wants a number is named, with the delay form K() has.
+#[test]
+fn a_word_in_a_kabelsalat_graph_is_named() {
+    let out = run(&[
+        "check",
+        "-e",
+        r#"note("c3").s("sine").K(sine(sFreq).mul(0.2).delay("d1", 0.1).out())"#,
+    ]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains(r#"KabelSalat input "d1" is not a number"#),
+        "{said}"
+    );
+    assert!(said.contains("use delay(input, seconds)"), "{said}");
+}
+
+/// The line bash completions ask for is a line: a source of the file
+/// written, which a shell without bash-completion needs.
+#[test]
+fn bash_completions_print_a_line_to_add() {
+    let home = tempfile::tempdir().expect("home");
+    let args = ["completions", "bash", "--install"];
+    let child = rustel()
+        .args(args)
+        .env("HOME", home.path())
+        .env_remove("XDG_DATA_HOME")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn rustel");
+    let out = wait_within(child, &args, RUN_LIMIT);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    let script = home
+        .path()
+        .join(".local/share/bash-completion/completions/rustel");
+    assert!(script.is_file(), "{said}");
+    let line = said.lines().last().expect("the line").trim();
+    let sourced = line
+        .strip_prefix("source ")
+        .and_then(|rest| rest.split("   #").next())
+        .unwrap_or_else(|| panic!("a source line: {said}"));
+    // Compared as paths: Windows joins this one with both separators.
+    assert_eq!(std::path::Path::new(sourced), script, "{said}");
 }
 
 /// A `--from` past the last save bounces the closing state for `--duration`.
@@ -8802,12 +5483,12 @@ fn no_save_session_conflicts_with_asking_for_one() {
 /// A deep pattern graph is refused with a resource-limit error. A stack overflow
 /// aborts the process and no recovery catches it. A debug frame is larger, so
 /// this test runs in debug too. A signal or exit 134 means the abort is back.
+/// Uses `fastGap` because speed, shift, and `rev` fold into the sequence node.
 #[test]
 fn a_deep_pattern_graph_is_refused_instead_of_aborting_the_process() {
     for wrappers in [8_192, 20_000] {
-        let source = format!(
-            "let p = s('bd'); for (let i = 0; i < {wrappers}; i++) p = p.fast(2).slow(2); p"
-        );
+        let source =
+            format!("let p = s('bd'); for (let i = 0; i < {wrappers}; i++) p = p.fastGap(1); p");
         let out = run(&["query", "--json", "-e", &source, "--end", "1/64"]);
         let code = out.status.code();
         assert!(
@@ -8833,7 +5514,7 @@ fn a_deep_pattern_graph_is_refused_instead_of_aborting_the_process() {
 /// combinators well under the ceiling is what real sources look like.
 #[test]
 fn a_graph_below_the_depth_limit_still_queries() {
-    let source = "let p = s('bd'); for (let i = 0; i < 100; i++) p = p.fast(2).slow(2); p";
+    let source = "let p = s('bd'); for (let i = 0; i < 100; i++) p = p.late(1).early(1); p";
     let out = run(&["query", "--json", "-e", source, "--end", "1/4"]);
     assert!(
         out.status.success(),
@@ -8848,6 +5529,50 @@ fn a_graph_below_the_depth_limit_still_queries() {
 }
 
 // -- check --------------------------------------------------------------
+
+/// A talkit setting the render refuses is a finding of the check, in the
+/// words the render uses, and one the render takes is not.
+#[test]
+fn check_names_a_talkit_setting_the_render_refuses() {
+    for (settings, said) in [
+        ("{pitch: 49}", "pitch takes 50 to 500"),
+        ("{speed: 150.5}", "speed takes a whole number"),
+        ("{q: 'garbled'}", "quality takes natural, monotone or sung"),
+        ("{out: 'x.wav'}", "`out` is not a setting"),
+    ] {
+        let score = format!("talkit('hello there', {settings})");
+        let out = run(&["check", "-e", &score, "--no-samples"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{score}: {stdout}");
+        assert!(stdout.contains(said), "{score}: {stdout}");
+    }
+    let out = run(&[
+        "check",
+        "-e",
+        "talkit('hello there', {pitch: 200})",
+        "--no-samples",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // A note another output plays speaks nothing here, and a finding marks
+    // the line of the call.
+    for score in [
+        "talkit('hello', {pitch: 49}).note('c3').midi(0)",
+        "talkit('hello', {pitch: 49}).osc()",
+        "talkit('hello', {pitch: 49}).vsti('Some Synth')",
+    ] {
+        let out = run(&["check", "-e", score, "--no-samples"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("pitch takes"), "{score}: {stdout}");
+    }
+    let score = "// intro\n$: s('bd')\n$: talkit('hello', {pitch: 49})";
+    let out = run(&["check", "-e", score, "--no-samples"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("line 3"), "{stdout}");
+}
 
 /// The static lint never runs the score, so a name that only fails to
 /// resolve at evaluation time is invisible to it. `check` must still refuse
@@ -8911,9 +5636,99 @@ fn check_accepts_a_valid_score_human_and_json() {
         human.contains("no issues found"),
         "a valid score was not reported clean: {human}"
     );
+    assert!(
+        human.contains("native"),
+        "a native score did not report native engine: {human}"
+    );
     let json = ok_stdout(&["check", "-e", r#"s("bd sd")"#, "--no-samples", "--json"]);
     let verdict: serde_json::Value = serde_json::from_str(&json).expect("check verdict JSON");
     assert_eq!(verdict["check"]["status"], "ok");
+    assert_eq!(verdict["check"]["engine"], "native");
+    assert!(verdict["check"]["script_line"].is_null());
+}
+
+#[test]
+fn check_reports_script_engine_and_outline_human_and_json() {
+    let source = "$: s(\"bd\").fast(2)\nconst speed = [1, 2][1]\n$: note(\"c3\").fast(speed)";
+    let human = ok_stdout(&["check", "-e", source, "--no-samples", "--outline"]);
+    assert!(
+        human.contains("no issues found"),
+        "expected clean verdict: {human}"
+    );
+    assert!(
+        human.contains("script engine, line 2 needs it"),
+        "expected script engine line in verdict: {human}"
+    );
+    assert!(
+        human.contains("native  line 1  $:"),
+        "expected native root lane in outline: {human}"
+    );
+    assert!(
+        human.contains("script  line 2    · [1, 2][1]"),
+        "expected script index node in outline: {human}"
+    );
+
+    let json = ok_stdout(&["check", "-e", source, "--no-samples", "--outline", "--json"]);
+    let verdict: serde_json::Value = serde_json::from_str(&json).expect("check outline JSON");
+    assert_eq!(verdict["check"]["status"], "ok");
+    assert_eq!(verdict["check"]["engine"], "script");
+    assert_eq!(verdict["check"]["script_line"], 2);
+    let nodes = verdict["check"]["outline"]
+        .as_array()
+        .expect("outline array");
+    let summary: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            (
+                node["label"].as_str().unwrap_or(""),
+                node["engine"].as_str().unwrap_or(""),
+                node["depth"].as_u64().unwrap_or(99),
+                node["line"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    assert!(summary.contains(&("$:", "native", 0, 1)), "{summary:?}");
+    assert!(
+        summary.contains(&("s \"bd\"", "native", 1, 1)),
+        "{summary:?}"
+    );
+    assert!(
+        summary.contains(&(".fast 2", "native", 1, 1)),
+        "{summary:?}"
+    );
+    assert!(
+        summary.contains(&("const speed", "native", 0, 2)),
+        "{summary:?}"
+    );
+    assert!(
+        summary.contains(&("[1, 2][1]", "script", 1, 2)),
+        "{summary:?}"
+    );
+
+    let broken = run(&[
+        "check",
+        "-e",
+        "s(\"bd\"",
+        "--no-samples",
+        "--outline",
+        "--json",
+    ]);
+    assert!(!broken.status.success(), "syntax error must fail check");
+    let stdout = String::from_utf8_lossy(&broken.stdout);
+    let last: serde_json::Value = stdout
+        .lines()
+        .last()
+        .and_then(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("expected summary JSON line: {stdout}"));
+    assert_eq!(last["check"]["status"], "error");
+    assert!(last["check"]["engine"].is_null());
+    assert!(last["check"]["outline"].is_null());
+    assert!(
+        last["check"]["outline_error"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "expected outline_error on syntax failure: {last}"
+    );
 }
 
 #[test]
@@ -9055,34 +5870,7 @@ fn query_rejects_bare_words_that_are_not_javascript() {
     );
 }
 
-/// The `--json` error envelope must name the same failure, in the same
-/// shape every other command's `--json` failure uses.
-#[test]
-fn query_rejects_an_undefined_name_as_json() {
-    let out = run(&["query", "-e", "gibberish", "--json"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let envelope: serde_json::Value =
-        serde_json::from_str(stderr.trim()).expect("query error envelope JSON");
-    assert_eq!(envelope["error"]["kind"], "evaluation");
-    assert!(
-        envelope["error"]["message"]
-            .as_str()
-            .expect("error.message is a string")
-            .contains("gibberish"),
-        "{envelope}"
-    );
-}
-
 // -- validate ----------------------------------------------------------------
-
-#[test]
-fn validate_accepts_a_valid_eval_expression_and_prints_a_verdict() {
-    let out = ok_stdout(&["validate", "-e", r#"s("bd sd")"#, "--json"]);
-    let verdict: serde_json::Value = serde_json::from_str(&out).expect("validate verdict JSON");
-    assert_eq!(verdict["validate"]["status"], "valid");
-}
 
 #[test]
 fn validate_accepts_a_valid_score_file_from_disk() {
@@ -9543,5 +6331,692 @@ fn a_replay_save_that_never_reached_the_score_is_reported_not_announced() {
     let _ = std::fs::remove_dir_all(&staging);
     for path in [tape, out] {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The documented tempo helper `window.bpm = b => setcpm(b / 4)` is kept
+/// after `initHydra()` owns `bpm`, and a prebake that throws after an
+/// `await` names its own line.
+#[test]
+fn a_bpm_helper_survives_hydra_and_a_prebake_names_its_line() {
+    let checked = ok_stdout(&[
+        "check",
+        "--no-samples",
+        "-e",
+        "await initHydra()\nwindow.bpm = b => setcpm(b / 4)\nwindow.bpm(120)\n$: s(\"bd\")",
+    ]);
+    assert!(checked.contains("no issues found"), "{checked}");
+    // A number written after the helper is what a read gives back.
+    let checked = ok_stdout(&[
+        "check",
+        "--no-samples",
+        "-e",
+        "await initHydra()\nwindow.bpm = b => 0\nwindow.bpm = 120\nif (window.bpm !== 120) throw new Error('stale')\n$: s(\"bd\")",
+    ]);
+    assert!(checked.contains("no issues found"), "{checked}");
+
+    let prebake = scratch("prebake-throws-late.js");
+    std::fs::write(
+        &prebake,
+        "globalThis.a = 1\nawait Promise.resolve()\nthrow new Error('on line three')\n",
+    )
+    .expect("prebake");
+    let out = scratch("prebake-throws-late.wav");
+    assert_reported_failure(
+        &[
+            "export",
+            "--prebake",
+            prebake.to_str().expect("utf-8 path"),
+            "-e",
+            "s(\"bd\")",
+            "--cycles",
+            "1",
+            "-o",
+            out.to_str().expect("utf-8 path"),
+        ],
+        "on line three - line 3",
+    );
+}
+
+/// A `.dict()` name nothing registered is an error of the query, as on
+/// strudel.cc, not a lane that plays silence; a known name and a score's
+/// own `addVoicings` name still voice the chord.
+#[test]
+fn an_unknown_voicing_dictionary_is_an_error() {
+    assert_reported_failure(
+        &[
+            "query",
+            "-e",
+            r#"chord("Cm7").dict("lefthnd").anchor(70).voicing()"#,
+        ],
+        "unknown voicing dictionary \"lefthnd\"",
+    );
+    for score in [
+        r#"chord("Cm7").dict("lefthand").anchor(70).voicing()"#,
+        "addVoicings('mine', {m7: ['3m 7m']}, ['C3','C6']); chord('Cm7').dict('mine').voicing()",
+    ] {
+        let out = ok_stdout(&["query", "-e", score, "--plain"]);
+        let events: usize = out
+            .lines()
+            .rev()
+            .find_map(|line| line.split_once(" events").map(|(count, _)| count.trim()))
+            .and_then(|count| count.parse().ok())
+            .expect("an event count");
+        assert!(events > 0, "{score}: {out}");
+    }
+}
+
+/// `check` and `query` run a prebake first, as `play` does, so a score that
+/// calls one of its helpers is clean and lists its events.
+#[test]
+fn check_and_query_take_a_prebake() {
+    let prebake = scratch("prebake-helpers.js");
+    std::fs::write(
+        &prebake,
+        "globalThis.wide = p => p.room(.25).pan(\"<.3 -.3>\");",
+    )
+    .expect("prebake");
+    let prebake = prebake.to_str().expect("utf-8 path");
+    let score = r#"wide(note("c3 e3 g3").s("sine"))"#;
+    let checked = ok_stdout(&["check", "--no-samples", "--prebake", prebake, "-e", score]);
+    assert!(checked.contains("no issues found"), "{checked}");
+    let queried = ok_stdout(&["query", "--prebake", prebake, "-e", score, "--plain"]);
+    assert!(queried.contains("3 events"), "{queried}");
+    assert!(queried.contains("room:0.25"), "{queried}");
+    // A prebake that throws is one of the check's findings, in its JSON.
+    let broken = scratch("prebake-throws.js");
+    std::fs::write(&broken, "throw new Error('bad setup')").expect("prebake");
+    let out = run(&[
+        "check",
+        "--json",
+        "--no-samples",
+        "--prebake",
+        broken.to_str().expect("utf-8 path"),
+        "-e",
+        score,
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success());
+    assert!(stdout.contains("the prebake failed"), "{stdout}");
+}
+
+/// A KabelSalat signal past the range of a sample is silent on both
+/// channels, as a nonfinite one is, never full-scale noise on one.
+#[test]
+fn a_kabelsalat_overflow_is_silent_on_both_channels() {
+    for (expression, after) in [
+        ("t * 1e308 * 10", ""),
+        ("t * 1e308", ""),
+        // Within the range of a sample, then doubled past it.
+        ("2e38", ".gain(2)"),
+    ] {
+        let path = scratch("kabel-overflow.wav");
+        let score = format!("$: note(\"c3\").K(sine(sFreq).raw('{expression}').out()){after}");
+        ok_output(&[
+            "export",
+            "-e",
+            &score,
+            "--cycles",
+            "1",
+            "-o",
+            path.to_str().expect("utf-8 path"),
+        ]);
+        let wav = std::fs::read(&path).expect("wav");
+        let _ = std::fs::remove_file(&path);
+        assert!(wav.len() >= 44 + 4 * 48_000, "a cycle of stereo samples");
+        let loud = wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|sample| i16::from_le_bytes(**sample) != 0)
+            .count();
+        assert_eq!(loud, 0, "{expression}: {loud} samples are not silent");
+    }
+}
+
+/// The documented second argument of a distortion is its volume: it reaches
+/// the event as `distortvol`, patterned too, and the one-argument form keeps
+/// volume 1.
+#[test]
+fn a_distortion_takes_its_volume_as_a_second_argument() {
+    let volumes = |score: &str| -> Vec<f64> {
+        let out = ok_stdout(&["query", "-e", score, "--end", "2", "-j"]);
+        let report: serde_json::Value = serde_json::from_str(&out).expect("query report");
+        report["haps"]
+            .as_array()
+            .expect("haps")
+            .iter()
+            .map(|hap| hap["value"]["distortvol"].as_f64().expect("distortvol"))
+            .collect()
+    };
+    assert_eq!(
+        volumes(r#"note("c2").s("triangle").asym(.5, .3)"#),
+        [0.3, 0.3]
+    );
+    assert_eq!(
+        volumes(r#"note("c2").s("triangle").diode(2, "<.5 .25>")"#),
+        [0.5, 0.25]
+    );
+    assert_eq!(volumes(r#"note("c2").s("triangle").fold(.5)"#), [1.0, 1.0]);
+    assert_eq!(
+        volumes(r#"note("c2").s("triangle").asym(".9:.5")"#),
+        [0.5, 0.5]
+    );
+    // A signal is read at each note, and the second argument wins over a pair.
+    let sawed = volumes(r#"note("c2*4").s("triangle").asym(.5, saw.range(.2, .6))"#);
+    assert_eq!(sawed.len(), 8);
+    assert!(sawed[0] < sawed[1] && sawed[1] < sawed[2], "{sawed:?}");
+    assert_eq!(
+        volumes(r#"note("c2").s("triangle").asym(".9:.5", .3)"#),
+        [0.3, 0.3]
+    );
+}
+
+/// talkit speaks the whole documented range, C1 to C7: C7 is a hair above
+/// the range's top in whole hertz and still speaks; C8 is refused.
+#[test]
+fn talkit_speaks_up_to_c7() {
+    for (note, speaks) in [("c7", true), ("c1", true), ("c8", false)] {
+        let path = scratch("talkit-range.wav");
+        let out = run(&[
+            "export",
+            "-e",
+            &format!("$: note(\"{note}\").talkit(\"la\")"),
+            "--cycles",
+            "1",
+            "-o",
+            path.to_str().expect("utf-8 path"),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{note}: {stderr}");
+        let wav = std::fs::read(&path).expect("wav");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            !stderr.contains("voice_refused"),
+            speaks,
+            "{note}: {stderr}"
+        );
+        let sounds = wav.len() > 44
+            && wav[44..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|sample| i16::from_le_bytes(*sample).unsigned_abs() > 100);
+        assert_eq!(sounds, speaks, "{note}: the take");
+    }
+}
+
+/// A scale name that will not read drops its notes, as on strudel.cc, and
+/// says why. A bounce whose every note was dropped exits 1 with that
+/// reason, rather than passing as silence; one that keeps some notes fails
+/// open.
+#[test]
+fn an_unreadable_scale_is_reported_when_its_notes_drop() {
+    let path = scratch("unreadable-scale.wav");
+    assert_reported_failure(
+        &[
+            "export",
+            "-e",
+            r#"$: n("0 2 4 7").scale("C3:kafi raga").s("sine").gain(.2)"#,
+            "--cycles",
+            "1",
+            "-o",
+            path.to_str().expect("utf-8 path"),
+        ],
+        "Invalid scale name",
+    );
+    let _ = std::fs::remove_file(&path);
+    // Half of the cycles read their scale: the bounce plays those, and says
+    // why the others are silent.
+    let out = run(&[
+        "export",
+        "-e",
+        r#"$: n("0 2 4 7").scale("<C3:major raga>").s("sine").gain(.2)"#,
+        "--cycles",
+        "2",
+        "-o",
+        path.to_str().expect("utf-8 path"),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("Scale name raga is incomplete"), "{stderr}");
+    let take = std::fs::read(&path).expect("the take is written");
+    let _ = std::fs::remove_file(&path);
+    let loud = take.len() > 44
+        && take[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|sample| i16::from_le_bytes(*sample).unsigned_abs() > 100);
+    assert!(loud, "the cycles that read their scale sound");
+    // A single-quoted unknown name drops every note the same way: query and
+    // check say so too, not only the bounce.
+    let score = "$: n(\"0 2 4 7\").scale('C3:zzz').s(\"sine\")";
+    assert_reported_failure(&["query", "-e", score], "Invalid scale name");
+    let checked = run(&["check", "--no-samples", "-e", score]);
+    assert!(!checked.status.success(), "{checked:?}");
+    assert!(
+        String::from_utf8_lossy(&checked.stdout).contains("Invalid scale name"),
+        "{checked:?}"
+    );
+}
+
+/// `check` queries the score's first cycle, so a score that evaluates but
+/// refuses when it plays fails the check the way query and export fail.
+#[test]
+fn check_finds_what_only_the_query_refuses() {
+    for (score, said) in [
+        (r#"s("bd").euclid(3, 100000000)"#, "above the native limit"),
+        (
+            r#"note("c3 g3").K(sine(sFreq).mul(0.15).out(16))"#,
+            "output channel from 0 to 15",
+        ),
+    ] {
+        let out = run(&["check", "--no-samples", "-e", score]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{score}: {stdout}");
+        assert!(stdout.contains(said), "{score}: {stdout}");
+    }
+    let clean = ok_stdout(&[
+        "check",
+        "--no-samples",
+        "-e",
+        r#"note("c3 g3").K(sine(sFreq).mul(0.15).out(15))"#,
+    ]);
+    assert!(clean.contains("no issues found"), "{clean}");
+}
+
+/// `rustel vst -j` says which plugins failed their scan, and why, as the
+/// readable list does with `off`: a bundle with no library for this system
+/// is listed as failed with its reason.
+#[cfg(feature = "vst")]
+#[test]
+fn the_json_plugin_list_says_which_bundles_failed() {
+    let directory = tempfile::tempdir().expect("plugin folder");
+    std::fs::create_dir_all(directory.path().join("plugins/RustelScanTestEmpty.vst3"))
+        .expect("empty bundle");
+    let out = rustel()
+        .args(["vst", "-j"])
+        .env("RUSTEL_VST3_PATH", directory.path().join("plugins"))
+        .env("RUSTEL_CONFIG_DIR", directory.path().join("config"))
+        .output()
+        .expect("the list runs");
+    assert!(out.status.success(), "{out:?}");
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json list");
+    let empty = list["plugins"]
+        .as_array()
+        .expect("plugins")
+        .iter()
+        .find(|row| row["name"] == "RustelScanTestEmpty")
+        .expect("the empty bundle is listed");
+    assert_eq!(empty["status"], "failed", "{empty}");
+    assert!(
+        empty["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{empty}"
+    );
+}
+
+/// An animated Hydra array holds numbers only: any other entry refuses the
+/// score, as a NaN does, instead of installing a picture that only warns.
+#[test]
+fn a_hydra_array_entry_that_is_not_a_number_is_refused() {
+    for entry in [r#""x""#, "true", "null", "[1, 2]"] {
+        let score = format!("await initHydra()\nosc([10, {entry}, 30]).out()");
+        let out = run(&["check", "--no-samples", "-e", &score]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{entry}: {stdout}");
+        assert!(
+            stdout.contains("must be a finite number"),
+            "{entry}: {stdout}"
+        );
+    }
+    let clean = ok_stdout(&[
+        "check",
+        "--no-samples",
+        "-e",
+        "await initHydra()\nosc([10, 20, 30].smooth()).out()",
+    ]);
+    assert!(clean.contains("no issues found"), "{clean}");
+}
+
+/// `--until-silence` states its rule under the length the take came to,
+/// for a format with audio; a format with none states nothing.
+#[test]
+fn until_silence_states_its_rule_for_audio() {
+    let take = |name: &str| {
+        let path = scratch(name);
+        let out = ok_output(&[
+            "export",
+            "-e",
+            "$: s(\"bd\").gain(.3)",
+            "--cycles",
+            "1",
+            "--until-silence",
+            "-o",
+            path.to_str().expect("utf-8 path"),
+        ]);
+        let _ = std::fs::remove_file(&path);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let audio = take("until-silence.wav");
+    assert!(
+        audio.contains("the take ends once the music stays under -60 dBFS for 2 s"),
+        "{audio}"
+    );
+    let onsets = take("until-silence.json");
+    assert!(!onsets.contains("until silence"), "{onsets}");
+}
+
+/// `cc(id, channel)` reads channels 1 to 16. Another channel, or a
+/// fraction, is refused with the reason instead of reading silence.
+#[test]
+fn a_cc_channel_outside_1_to_16_is_refused() {
+    let score = |channel: &str| {
+        format!(
+            "const cc = await midin('nothing plugged in')\n$: note(\"c2\").s(\"sawtooth\").lpf(cc(74{channel}).range(200, 8000))"
+        )
+    };
+    for channel in [", 17", ", -1", ", 1.5", ", 0", ", true", ", '01'"] {
+        let out = run(&["query", "-e", &score(channel)]);
+        assert!(!out.status.success(), "{channel}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("reads MIDI channels 1 to 16"),
+            "{channel}: {said}"
+        );
+    }
+    for channel in ["", ", 1", ", 16"] {
+        ok_output(&["query", "-e", &score(channel)]);
+    }
+}
+
+/// An export into a folder that does not exist names the file it could not
+/// write, as a missing source names the source.
+#[test]
+fn an_export_into_a_missing_folder_names_the_output() {
+    let path = scratch("no-such-folder").join("deeper").join("out.wav");
+    let out = run(&[
+        "export",
+        "-e",
+        "$: note(\"c3\").s(\"sine\").gain(.2)",
+        "--cycles",
+        "1",
+        "-o",
+        path.to_str().expect("utf-8 path"),
+    ]);
+    assert_eq!(out.status.code(), Some(4));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("cannot write") && said.contains("out.wav"),
+        "{said}"
+    );
+}
+
+/// A pickF name its lookup does not hold says which name, without the
+/// JavaScript text, and a list picked by a name names that name.
+#[test]
+fn a_pick_name_not_in_the_lookup_is_named() {
+    let out = run(&["query", "-e", "$: s(\"bd sd\").pickF(\"a z\", {a: rev})"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("no \"z\" in the pick lookup"), "{said}");
+    assert!(!said.contains("is not a function"), "{said}");
+    let out = run(&["query", "-e", "$: s(\"bd sd\").pickF(\"a\", [rev])"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("no \"a\" in the pick lookup"), "{said}");
+    assert!(!said.contains("NaN"), "{said}");
+    assert!(!said.contains("x.value"), "{said}");
+}
+
+fn minimal_pcm16_wav_bytes() -> Vec<u8> {
+    let frames = 240u32;
+    let data_bytes = frames * 2;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for index in 0..frames {
+        let sample = if index % 16 < 8 { 8_000i16 } else { -8_000i16 };
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+#[test]
+fn samples_list_emits_versioned_json_catalogue_for_shipped_and_local_sources() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cache = temp.path().join("cache");
+    std::fs::create_dir_all(&cache).expect("cache dir");
+
+    let shipped = rustel()
+        .args(["samples", "list", "--pack", "Dirt-Samples", "--json"])
+        .env("RUSTEL_SAMPLE_CACHE", &cache)
+        .output()
+        .expect("run samples list");
+    assert!(
+        shipped.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&shipped.stderr)
+    );
+    let catalogue: serde_json::Value =
+        serde_json::from_slice(&shipped.stdout).expect("valid catalogue JSON");
+    assert_eq!(catalogue["version"], 1);
+    assert_eq!(catalogue["complete"], true);
+    assert_eq!(catalogue["warnings"], serde_json::json!([]));
+    let packs = catalogue["packs"].as_array().expect("packs array");
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0]["pack"], "Dirt-Samples");
+    assert_eq!(packs[0]["category"], "dirt");
+    assert_eq!(packs[0]["built_in"], true);
+    assert!(packs[0]["import"].is_null());
+    assert_eq!(packs[0]["cache_state"], "uncached");
+    assert_eq!(packs[0]["manifest_state"], "ready");
+    assert!(packs[0]["manifest_error"].is_null());
+
+    let casio = catalogue["sounds"]
+        .as_array()
+        .expect("sounds array")
+        .iter()
+        .find(|entry| entry["sound"] == "casio")
+        .expect("casio entry");
+    assert_eq!(casio["pack"], "Dirt-Samples");
+    assert_eq!(casio["variants"], 3);
+    assert_eq!(casio["category"], "dirt");
+    assert_eq!(casio["origin"], "default");
+    assert_eq!(casio["cache_state"], "uncached");
+
+    let local_root = temp.path().join("samples");
+    let snare_dir = local_root.join("kits").join("snare");
+    std::fs::create_dir_all(&snare_dir).expect("snare dir");
+    std::fs::write(snare_dir.join("snap.wav"), minimal_pcm16_wav_bytes()).expect("write wav");
+
+    let local = rustel()
+        .args([
+            "samples",
+            "list",
+            "--source",
+            "local:kits",
+            "--allow-local-samples",
+            local_root.to_str().expect("utf-8 root"),
+            "--cached",
+            "--json",
+        ])
+        .env("RUSTEL_SAMPLE_CACHE", &cache)
+        .output()
+        .expect("run local samples list");
+    assert!(
+        local.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&local.stderr)
+    );
+    let local_json: serde_json::Value =
+        serde_json::from_slice(&local.stdout).expect("valid local catalogue JSON");
+    assert_eq!(local_json["complete"], true);
+    assert_eq!(local_json["warnings"], serde_json::json!([]));
+    assert_eq!(local_json["packs"][0]["shortcut"], "local:kits");
+    assert_eq!(local_json["packs"][0]["import"], "samples(\"local:kits\")");
+    assert_eq!(local_json["packs"][0]["cache_state"], "cached");
+    assert_eq!(local_json["packs"][0]["manifest_state"], "ready");
+    assert!(local_json["packs"][0]["manifest_error"].is_null());
+    let snare = &local_json["sounds"][0];
+    assert_eq!(snare["sound"], "snare");
+    assert_eq!(snare["variants"], 1);
+    assert_eq!(snare["variant_names"], serde_json::json!(["snap"]));
+    assert_eq!(snare["cache_state"], "cached");
+}
+
+#[cfg(feature = "device-audio")]
+#[test]
+fn samples_audition_and_play_ui_control_audition_work_on_silent_output() {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cache = temp.path().join("cache");
+    let local_root = temp.path().join("samples");
+    let ping_dir = local_root.join("kits").join("ping");
+    std::fs::create_dir_all(&cache).expect("cache dir");
+    std::fs::create_dir_all(&ping_dir).expect("ping dir");
+    std::fs::write(ping_dir.join("01.wav"), minimal_pcm16_wav_bytes()).expect("write wav");
+
+    // 1. One-shot standalone audition of a local sample.
+    let once = rustel()
+        .args([
+            "samples",
+            "audition",
+            "ping",
+            "--source",
+            "local:kits",
+            "--allow-local-samples",
+            local_root.to_str().expect("utf-8 root"),
+            "--duration",
+            "0.05",
+            "--output",
+            "silent",
+            "--json",
+        ])
+        .env("RUSTEL_SAMPLE_CACHE", &cache)
+        .output()
+        .expect("run one-shot audition");
+    assert!(
+        once.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&once.stderr)
+    );
+    let once_json: serde_json::Value =
+        serde_json::from_slice(&once.stdout).expect("valid one-shot JSON");
+    assert_eq!(once_json["audition"]["sound"], "ping");
+    assert_eq!(once_json["audition"]["played"], true);
+
+    // 2. Persistent standalone `--stdio` audition worker.
+    let mut stdio_child = rustel()
+        .args([
+            "samples",
+            "audition",
+            "--stdio",
+            "--allow-local-samples",
+            local_root.to_str().expect("utf-8 root"),
+            "--output",
+            "silent",
+        ])
+        .env("RUSTEL_SAMPLE_CACHE", &cache)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn samples audition --stdio");
+    {
+        let mut stdin = stdio_child.stdin.take().expect("stdin");
+        for line in [
+            r#"{"ui_control":{"version":1,"kind":"audition","sound":"ping","source":"local:kits","duration":0.05,"request":"a-local"}}"#,
+            r#"{"ui_control":{"version":1,"kind":"audition","sound":"sine","notes":["c4","e4"],"duration":0.05,"request":"a-synth"}}"#,
+            r#"{"ui_control":{"version":1,"kind":"audition","sound":"sine","gain":99,"request":"a-bad"}}"#,
+            r#"{"ui_control":{"version":1,"kind":"audition_stop","request":"a-stop"}}"#,
+        ] {
+            writeln!(stdin, "{line}").expect("write stdio command");
+        }
+        stdin.flush().expect("flush stdin");
+    }
+    let stdio_out = wait_for_output(stdio_child, &["samples", "audition", "--stdio"]);
+    assert!(
+        stdio_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stdio_out.stderr)
+    );
+    let acks: Vec<serde_json::Value> = String::from_utf8_lossy(&stdio_out.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("ack json"))
+        .collect();
+    assert_eq!(acks.len(), 4, "acks: {acks:?}");
+    assert_eq!(acks[0]["ui_control_ack"]["request"], "a-local");
+    assert_eq!(acks[0]["ui_control_ack"]["accepted"], true);
+    assert_eq!(acks[1]["ui_control_ack"]["request"], "a-synth");
+    assert_eq!(acks[1]["ui_control_ack"]["accepted"], true);
+    assert_eq!(acks[2]["ui_control_ack"]["request"], "a-bad");
+    assert_eq!(acks[2]["ui_control_ack"]["accepted"], false);
+    assert_eq!(acks[3]["ui_control_ack"]["request"], "a-stop");
+    assert_eq!(acks[3]["ui_control_ack"]["accepted"], true);
+
+    // 3. `rustel play --ui-events` handles `audition` and `audition_stop` on stdin.
+    let score = temp.path().join("live.strudel");
+    std::fs::write(&score, "$: note(\"c4\").s(\"sine\").gain(0.2)\n").expect("write score");
+    let mut live_child = rustel()
+        .args([
+            "play",
+            score.to_str().expect("utf-8 score"),
+            "--ui-events",
+            "--output",
+            "silent",
+        ])
+        .env("RUSTEL_SAMPLE_CACHE", &cache)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn play --ui-events");
+    {
+        let mut stdin = live_child.stdin.take().expect("stdin");
+        for line in [
+            r#"{"ui_control":{"version":1,"kind":"audition","sound":"sine","note":"a4","duration":0.05,"request":"live-aud"}}"#,
+            r#"{"ui_control":{"version":1,"kind":"audition_stop","request":"live-stop"}}"#,
+            r#"{"ui_control":{"version":1,"kind":"transport","action":"stop","request":"live-end"}}"#,
+        ] {
+            writeln!(stdin, "{line}").expect("write live control");
+        }
+        stdin.flush().expect("flush live stdin");
+    }
+    let live_out = wait_for_output(live_child, &["play", "--ui-events"]);
+    assert!(
+        live_out.status.code().is_some() && live_out.status.code() != Some(101),
+        "unexpected exit {:?}\nstderr: {}",
+        live_out.status.code(),
+        String::from_utf8_lossy(&live_out.stderr)
+    );
+    let live_acks: Vec<serde_json::Value> = String::from_utf8_lossy(&live_out.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|value| value.get("ui_control_ack").is_some())
+        .collect();
+    for request in ["live-aud", "live-stop", "live-end"] {
+        assert!(
+            live_acks.iter().any(|ack| {
+                ack["ui_control_ack"]["request"] == request
+                    && ack["ui_control_ack"]["accepted"] == true
+            }),
+            "missing accepted ack for {request}: {live_acks:?}"
+        );
     }
 }

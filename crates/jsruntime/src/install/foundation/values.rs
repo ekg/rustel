@@ -75,6 +75,7 @@ enum HapMethod {
     ShowWhole,
     CombineContext,
     SetContext,
+    WithContext,
     EnsureObjectValue,
 }
 
@@ -965,6 +966,20 @@ fn hap_method<'js>(
             argument(&ctx, &args.0, 0),
             rquickjs::Value::new_bool(ctx.clone(), false),
         ),
+        HapMethod::WithContext => {
+            let callback = argument(&ctx, &args.0, 0)
+                .into_function()
+                .ok_or_else(|| throw_type_error(&ctx, "f is not a function"))?;
+            let next: rquickjs::Value = callback.call((context,))?;
+            construct_hap(
+                &ctx,
+                whole,
+                part,
+                value,
+                next,
+                rquickjs::Value::new_bool(ctx.clone(), false),
+            )
+        }
         HapMethod::EnsureObjectValue => {
             if value.is_null() || (value.is_object() && !value.is_function()) {
                 return Ok(rquickjs::Value::new_undefined(ctx));
@@ -1165,6 +1180,7 @@ fn install_classes<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         ("showWhole", 0, HapMethod::ShowWhole),
         ("combineContext", 1, HapMethod::CombineContext),
         ("setContext", 1, HapMethod::SetContext),
+        ("withContext", 1, HapMethod::WithContext),
         ("ensureObjectValue", 0, HapMethod::EnsureObjectValue),
     ] {
         let function = Function::new(ctx.clone(), move |ctx, this, args| {
@@ -1576,7 +1592,9 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>, Stri
     let pure = Function::new(ctx.clone(), pure).map_err(|error| error.to_string())?;
     configure_function(&pure, "pure", 1, true).map_err(|error| error.to_string())?;
     globals
-        .set("pure", pure)
+        .set("pure", pure.clone())
+        .map_err(|error| error.to_string())?;
+    record_builtin_global(ctx, "pure", pure.into_value(), BuiltinGlobal::Pure)
         .map_err(|error| error.to_string())?;
     let gap = Function::new(ctx.clone(), gap).map_err(|error| error.to_string())?;
     configure_function(&gap, "gap", 1, false).map_err(|error| error.to_string())?;
@@ -1590,10 +1608,14 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>, Stri
         .call((0,))
         .map_err(|error| describe_js_error(ctx, error))?;
     globals
-        .set("nothing", nothing)
+        .set("nothing", nothing.clone())
+        .map_err(|error| error.to_string())?;
+    record_builtin_global(ctx, "nothing", nothing, BuiltinGlobal::Nothing)
         .map_err(|error| error.to_string())?;
     globals
-        .set("silence", silence)
+        .set("silence", silence.clone())
+        .map_err(|error| error.to_string())?;
+    record_builtin_global(ctx, "silence", silence, BuiltinGlobal::Silence)
         .map_err(|error| error.to_string())?;
     globals
         .set(
@@ -1610,7 +1632,9 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>, Stri
         Function::new(ctx.clone(), native_mini_sequence).map_err(|error| error.to_string())?;
     mini.set_name("mini").map_err(|error| error.to_string())?;
     globals
-        .set("mini", mini)
+        .set("mini", mini.clone())
+        .map_err(|error| error.to_string())?;
+    record_builtin_global(ctx, "mini", mini.into_value(), BuiltinGlobal::Mini)
         .map_err(|error| error.to_string())?;
 
     Ok(globals)

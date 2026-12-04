@@ -181,17 +181,24 @@ fn set_version_defaults<'js>(
     Ok(())
 }
 
+/// The visual slot a visual method's second argument names: a whole
+/// number below 64. Any other value leaves the pattern as it is.
+pub(crate) fn visual_slot(number: f64) -> Option<u8> {
+    (number.fract() == 0.0 && (0.0..64.0).contains(&number)).then_some(number as u8)
+}
+
 fn visual_pattern<'js>(
     ctx: Ctx<'js>,
     this: This<rquickjs::Class<'js, NativePatternWrapper<'js>>>,
     args: Rest<rquickjs::Value<'js>>,
 ) -> rquickjs::Result<rquickjs::Class<'js, NativePatternWrapper<'js>>> {
+    // Read as a number: JavaScript has no integer type, so `1` and
+    // `2 * 0.5` name the same slot.
     let Some(slot) = args
         .0
         .get(1)
-        .and_then(rquickjs::Value::as_int)
-        .and_then(|slot| u8::try_from(slot).ok())
-        .filter(|slot| *slot < 64)
+        .and_then(rquickjs::Value::as_number)
+        .and_then(visual_slot)
     else {
         return Ok(this.0);
     };
@@ -205,7 +212,46 @@ fn visual_pattern<'js>(
     derive_wrapper(ctx, pattern, &[sidecar])
 }
 
+fn extract_single_theme_name(pattern: &Pattern) -> Option<String> {
+    let haps = pattern.query_arc(Fraction::ZERO, Fraction::ONE);
+    if haps.len() != 1 {
+        return None;
+    }
+    match rustel_core::materialize_js_value(&haps[0].value) {
+        Value::Str(text) => {
+            let trimmed = text.as_str().trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn maybe_stage_theme(
+    value: &rquickjs::Value<'_>,
+    themes_pattern: Option<&Pattern>,
+    policy: &Cell<EffectPolicy>,
+    transaction: &RefCell<EffectTransaction>,
+) {
+    if !policy.get().allows(EffectPolicy::THEME) {
+        return;
+    }
+    let name = if let Some(text) = value.as_string().and_then(|s| s.to_string().ok()) {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    } else if let Some(pattern) = themes_pattern {
+        extract_single_theme_name(pattern)
+    } else {
+        None
+    };
+    if let Some(name) = name
+        && let Some(effects) = transaction.borrow_mut().effects_mut()
+    {
+        effects.theme = Some(name);
+    }
+}
+
 pub(super) fn install<'js>(
+    runtime: &JsRuntime,
     ctx: &Ctx<'js>,
     proto: &rquickjs::Object<'js>,
     globals: &rquickjs::Object<'js>,
@@ -213,6 +259,7 @@ pub(super) fn install<'js>(
     for name in [
         "_scope",
         "_tscope",
+        "_fscope",
         "_pianoroll",
         "_punchcard",
         "_wordfall",
@@ -220,8 +267,10 @@ pub(super) fn install<'js>(
         "_pitchwheel",
         "_spectrum",
         "_video",
+        "_print",
         "scope",
         "tscope",
+        "fscope",
         "pianoroll",
         "punchcard",
         "wordfall",
@@ -239,11 +288,45 @@ pub(super) fn install<'js>(
                 Function::new(ctx.clone(), visual_pattern).map_err(|error| error.to_string())?;
             configure_function(&identity, "", 0, true).map_err(|error| error.to_string())?;
             proto
-                .prop(name, Property::from(identity).writable().configurable())
+                .prop(
+                    name,
+                    Property::from(identity.clone()).writable().configurable(),
+                )
+                .map_err(|error| error.to_string())?;
+            record_builtin_method(ctx, name, identity.into_value(), BuiltinMethod::Visual)
                 .map_err(|error| error.to_string())?;
         }
     }
-    for name in ["theme", "fontFamily", "fontSize"] {
+    {
+        let theme_method = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  this: This<rquickjs::Class<'js, NativePatternWrapper<'js>>>,
+                  args: Rest<rquickjs::Value<'js>>|
+                  -> rquickjs::Result<rquickjs::Class<'js, NativePatternWrapper<'js>>> {
+                let first = common::argument(&ctx, &args.0, 0);
+                if first.is_null() || first.is_undefined() {
+                    return Ok(this.0);
+                }
+                let (receiver, mut sidecars) = {
+                    let wrapper = this.0.borrow();
+                    (wrapper.pattern.clone(), vec![Sidecar::of(&wrapper)])
+                };
+                let (themes, sidecar) = reify_bridged(&ctx, &first)?;
+                sidecars.push(sidecar);
+                derive_wrapper(ctx, receiver.with_ui_theme(&themes), &sidecars)
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        configure_function(&theme_method, "", 1, true).map_err(|error| error.to_string())?;
+        proto
+            .prop(
+                "theme",
+                Property::from(theme_method).writable().configurable(),
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    for name in ["fontFamily", "fontSize"] {
         let current: rquickjs::Value = proto.get(name).map_err(|error| error.to_string())?;
         if !rquickjs::Coerced::<bool>::from_js(ctx, current)
             .map_err(|error| error.to_string())?
@@ -273,6 +356,7 @@ pub(super) fn install<'js>(
     for name in [
         "scope",
         "tscope",
+        "fscope",
         "pianoroll",
         "punchcard",
         "wordfall",
@@ -438,7 +522,41 @@ pub(super) fn install<'js>(
         install_function!("setVersionDefaults", 1, set_version_defaults);
     }
 
-    for name in ["theme", "fontFamily", "fontSize"] {
+    {
+        let bridge = runtime.bridge();
+        let theme_policy = bridge.effect_policy.clone();
+        let theme_tx = bridge.effect_transaction.clone();
+        let theme_global = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  args: Rest<rquickjs::Value<'js>>|
+                  -> rquickjs::Result<rquickjs::Value<'js>> {
+                let value = common::argument(&ctx, &args.0, 0);
+                let pattern = common::argument(&ctx, &args.0, 1);
+                if !pattern.is_null() && !pattern.is_undefined() {
+                    let (receiver, receiver_sidecar) = reify_bridged(&ctx, &pattern)?;
+                    let (themes, theme_sidecar) = reify_bridged(&ctx, &value)?;
+                    return Ok(derive_wrapper(
+                        ctx,
+                        receiver.with_ui_theme(&themes),
+                        &[receiver_sidecar, theme_sidecar],
+                    )?
+                    .into_value());
+                }
+                if !value.is_null() && !value.is_undefined() {
+                    let themes = reify_bridged(&ctx, &value).ok().map(|(pat, _)| pat);
+                    maybe_stage_theme(&value, themes.as_ref(), &theme_policy, &theme_tx);
+                }
+                Ok(value)
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        configure_function(&theme_global, "", 2, false).map_err(|error| error.to_string())?;
+        globals
+            .set("theme", theme_global)
+            .map_err(|error| error.to_string())?;
+    }
+    for name in ["fontFamily", "fontSize"] {
         let current: rquickjs::Value = globals.get(name).map_err(|error| error.to_string())?;
         if current.as_function().is_none() {
             let style = Function::new(

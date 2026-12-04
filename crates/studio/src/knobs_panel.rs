@@ -63,6 +63,10 @@ pub struct Knob {
     /// A frequency control on a positive range, as the inline sliders
     /// decide it, so the rail travels the way the ear hears it.
     pub log: bool,
+    /// The set plays, and a move is not heard until the next update: the
+    /// playing score does not hold this number yet, or holds it where no
+    /// live cell can stand. Drawn muted, on a dashed rail.
+    pub waits: bool,
 }
 
 impl Knob {
@@ -199,6 +203,9 @@ pub struct HeldOff {
     /// call still reads as it was left, the entry goes back exactly as
     /// it was: its place, its comments, its fader.
     pub text: Option<HeldText>,
+    /// Where the playing score holds the number, as of the evaluation at
+    /// that revision: back on, the rail moves that number live again.
+    pub playing: Option<(Revision, Range<usize>)>,
 }
 
 /// What came out of a call with an entry the hand took off, to put back.
@@ -431,6 +438,8 @@ pub struct KnobsData<'a> {
     /// The presets of the plugin call, under the rails.
     pub presets: Option<PresetsSection<'a>>,
     pub panel: &'a KnobsPanel,
+    /// The fine lock is on: every rail drag moves a tenth as far.
+    pub fine_lock: bool,
 }
 
 /// The panel as the painter draws it. The reading is each frame's own. The
@@ -445,6 +454,8 @@ pub struct KnobsView<'a> {
     /// The presets of the plugin call, under the rails.
     pub presets: Option<PresetsSection<'a>>,
     pub panel: &'a KnobsPanel,
+    /// The fine lock is on: the title says so.
+    pub fine_lock: bool,
     pub theme: &'a Theme,
     pub focused: bool,
     pub area: Rect,
@@ -467,10 +478,13 @@ impl Widget for KnobsView<'_> {
         }
         // The call the rails belong to, always: the accent while the
         // column has the keys, muted while the score has them.
-        let title = match self.name {
+        let mut title = match self.name {
             Some(name) => format!("knobs · {name}"),
             None => "knobs".to_owned(),
         };
+        if self.fine_lock {
+            title.push_str(" · fine");
+        }
         let title_style = if self.focused {
             Style::default()
                 .fg(theme.accent)
@@ -585,9 +599,11 @@ impl KnobsView<'_> {
             Some(0) => "→ opens the presets",
             Some(_) => "Enter takes · ← closes",
             None => match self.knobs.get(self.panel.selected) {
-                Some(knob) if knob.optional && knob.state.is_none() => "→ on · Enter edit",
-                Some(knob) if knob.optional => "⌫ off · Enter edit",
-                Some(_) => "←/→ move · Enter edit",
+                Some(knob) if knob.waits && knob.optional => "⌫ off · plays on update",
+                Some(knob) if knob.waits => "plays after an update",
+                Some(knob) if knob.optional && knob.state.is_none() => "→ on · e edit · f fine",
+                Some(knob) if knob.optional => "⌫ off · e edit · f fine",
+                Some(_) => "←/→ · e edit · f fine",
                 None => "",
             },
         };
@@ -667,7 +683,7 @@ impl KnobsView<'_> {
         chosen: bool,
     ) {
         let theme = self.theme;
-        let on = knob.state.is_some();
+        let on = knob.state.is_some() && !knob.waits;
         let reading = match &knob.state {
             Some(state) => short_number(state.value),
             None => "off".to_owned(),
@@ -717,11 +733,13 @@ impl KnobsView<'_> {
             // says so at a glance, the way a dimmed light does.
             if knob.optional && position == 0 {
                 text.push(if notch.is_none() { '█' } else { '·' });
+            } else if position == handle {
+                text.push('█');
             } else {
-                text.push(if position == handle { '█' } else { '─' });
+                text.push(if knob.waits { '╌' } else { '─' });
             }
         }
-        let mut style = Style::default().fg(if notch.is_some() {
+        let mut style = Style::default().fg(if notch.is_some() && !knob.waits {
             theme.accent
         } else {
             theme.muted
@@ -852,10 +870,6 @@ pub fn edit_caret(panel: &KnobsPanel, area: Rect) -> Option<(u16, u16)> {
 mod tests {
     use super::*;
 
-    fn body() -> Rect {
-        Rect::new(10, 5, 24, 12)
-    }
-
     /// A rail's handle cell and a click on that cell have to agree, or a
     /// drag jumps the value on its first move.
     #[test]
@@ -877,19 +891,54 @@ mod tests {
         assert_eq!(rail_cell(rail, false, Some(0.0)), 0);
     }
 
+    /// A rail that waits for an update draws a dashed rail without an inline
+    /// text tag. A live rail draws a solid rail. The title says when the fine
+    /// lock is on.
     #[test]
-    fn a_point_finds_its_knob_and_its_rail() {
-        let (label, rail) = knob_row(body(), 0).expect("a knob in a tall body");
-        assert_eq!(label.y, 5);
-        assert_eq!(rail.y, 6);
-        assert_eq!(knob_at(body(), 0, 10, 5), Some((0, false)));
-        assert_eq!(knob_at(body(), 0, 30, 6), Some((0, true)));
-        assert_eq!(
-            knob_at(body(), 2, 10, 8),
-            Some((3, true)),
-            "the scroll counts knobs"
-        );
-        assert_eq!(knob_at(body(), 0, 9, 6), None, "outside the body");
+    fn a_waiting_rail_draws_dashed_without_an_inline_tag() {
+        let knob = |waits| Knob {
+            label: "segments".into(),
+            place: KnobPlace::Argument(0),
+            state: Some(KnobState {
+                literal: 0..1,
+                fader: None,
+                value: 8.0,
+            }),
+            min: 1.0,
+            max: 16.0,
+            step: 1.0,
+            default: 8.0,
+            optional: false,
+            log: false,
+            waits,
+        };
+        let theme = Theme::default();
+        let panel = KnobsPanel::default();
+        let area = Rect::new(0, 0, KNOBS_WIDTH, 12);
+        for waits in [true, false] {
+            let knobs = [knob(waits)];
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            KnobsView {
+                name: Some("seg"),
+                listed: false,
+                knobs: &knobs,
+                presets: None,
+                panel: &panel,
+                fine_lock: waits,
+                theme: &theme,
+                focused: false,
+                area,
+            }
+            .render(area, &mut buffer);
+            let row = |y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            };
+            assert!(!row(1).contains("not live"), "{}", row(1));
+            assert_eq!(row(2).contains('╌'), waits, "{}", row(2));
+            assert_eq!(row(0).contains("· fine"), waits, "the lock: {}", row(0));
+        }
     }
 
     #[test]
@@ -908,6 +957,7 @@ mod tests {
             default: value,
             optional: false,
             log: true,
+            waits: false,
         };
         // Half the rail is the geometric mean, and an octave is the same
         // share of it anywhere in the range, where a linear rail gives an

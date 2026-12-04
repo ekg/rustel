@@ -238,7 +238,7 @@ pub(crate) fn ordered_stages(
 /// The value of `param` that a note of `generation` gives the copy of `key`
 /// in `slot`: the value a slider moved, when the move has that generation
 /// or a newer one, else the value of the note.
-fn moved(
+pub(super) fn moved(
     values: &[crate::insert::InsertValue],
     slot: crate::insert::InsertSlot,
     key: crate::insert::InsertKey,
@@ -629,12 +629,7 @@ impl ChainRoom {
             channel[..frames].fill(0.0);
         }
         if let Some(delay) = self.delay.as_mut() {
-            let block = &mut delay.block;
-            for channel in &mut block.input {
-                channel[..frames].fill(0.0);
-            }
-            block.time_mod[..frames].fill(0.0);
-            block.feedback_mod[..frames].fill(0.0);
+            delay.block.clear(frames);
         }
     }
 
@@ -871,6 +866,7 @@ impl ScalarBackend {
     /// copy is a refusal, and a chain the host names waits for the bus of a
     /// chain it does not name: see [`Self::reclaim_insert_chains`].
     fn claim_bus(&mut self, slot: crate::insert::InsertSlot) -> Option<usize> {
+        self.has_any_inserts = true;
         let bus = slot
             .is_valid()
             .then(|| claim_insert_bus(&mut self.insert_chains, slot.chain))

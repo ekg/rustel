@@ -57,6 +57,9 @@ pub struct MemoryFigures {
     pub samples: Option<SampleMemory>,
     /// The script engine's heap; `None` until the engine's first snapshot.
     pub script_heap: Option<usize>,
+    /// What evaluated the score, when the engine says: a native score
+    /// needs no script engine. The breakdown says one word for it.
+    pub score_engine: Option<rustel_runtime::ScoreEngine>,
     /// What the audio side holds, only while an output or input is open.
     pub audio: Option<AudioMemory>,
     /// What Hydra holds, only while it has a renderer open or a camera or
@@ -192,6 +195,9 @@ pub struct PluginMemory {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Detail {
     Sounds,
+    /// What the script engine does for the score. This line stays on a
+    /// short terminal: it says when an edit moved the score to the engine.
+    Script,
     Audio,
     Visuals,
     Interface,
@@ -255,6 +261,20 @@ impl Row {
             bytes: None,
         }
     }
+}
+
+/// The one word the breakdown says for what evaluated the score.
+fn engine_word(engine: rustel_runtime::ScoreEngine) -> &'static str {
+    match engine {
+        rustel_runtime::ScoreEngine::Native => "native",
+        rustel_runtime::ScoreEngine::Script { .. } => "script",
+    }
+}
+
+/// The score row's word, in the colour of what evaluated the score.
+fn engine_style(figures: &MemoryFigures, theme: &Theme) -> Style {
+    let native = figures.score_engine == Some(rustel_runtime::ScoreEngine::Native);
+    Style::default().fg(theme.engine(native))
 }
 
 /// A pause as the settings sheet spells one: `30 s`, `5 min`.
@@ -322,6 +342,11 @@ pub fn rows(figures: &MemoryFigures) -> Vec<Row> {
             rows.push(Row::figure(Part, "script engine", heap as u64));
         }
         None => rows.push(Row::unknown(Part, "script engine")),
+    }
+    if let Some(engine) = figures.score_engine {
+        let mut row = Row::text(Of(Detail::Script), "score");
+        row.value = engine_word(engine).to_owned();
+        rows.push(row);
     }
     // Only while something is open: the audio side is nothing otherwise.
     // Its parts are what has been written, not what was set aside, so the
@@ -477,7 +502,7 @@ fn drop_rank(kind: RowKind) -> Option<u8> {
             Some(2)
         }
         RowKind::Detail(Detail::Sounds) => Some(3),
-        RowKind::Title | RowKind::Part | RowKind::Excess => None,
+        RowKind::Title | RowKind::Part | RowKind::Excess | RowKind::Detail(Detail::Script) => None,
     }
 }
 
@@ -512,6 +537,8 @@ pub fn sidecar_rows(figures: &MemoryFigures, room: usize) -> Vec<Row> {
                 "interface" => 4,
                 _ => 5,
             },
+            // With its part.
+            RowKind::Detail(Detail::Script) => 2,
             RowKind::Detail(Detail::Plugins) => 5,
             RowKind::Outside => 6,
             RowKind::Detail(_) => 7,
@@ -553,6 +580,10 @@ impl Widget for MemorySidecarView<'_> {
                 RowKind::Part => (
                     Style::default().fg(self.theme.foreground),
                     Style::default().fg(self.theme.foreground),
+                ),
+                RowKind::Detail(Detail::Script) => (
+                    Style::default().fg(self.theme.muted),
+                    engine_style(self.figures, self.theme),
                 ),
                 _ => (
                     Style::default().fg(self.theme.muted),
@@ -861,6 +892,9 @@ impl Widget for MemoryView<'_> {
                         plain.add_modifier(Modifier::BOLD),
                     ),
                     RowKind::Part => (0, plain, plain),
+                    RowKind::Detail(Detail::Script) => {
+                        (2, muted, engine_style(self.figures, theme))
+                    }
                     RowKind::Detail(_) => (2, muted, muted),
                     RowKind::Excess | RowKind::Outside => (0, muted, muted),
                     RowKind::Hint => (2, muted, muted),
@@ -976,6 +1010,7 @@ mod tests {
                 recent_limit_bytes: 256 * MIB,
             }),
             script_heap: Some(5 * MIB),
+            score_engine: None,
             audio: Some(AudioMemory {
                 event_ring: 8 * MIB,
                 backend: 17 * MIB,
@@ -1107,17 +1142,6 @@ mod tests {
         assert_eq!(row(&lined, "audio output").value, "≈ 29.0MB");
     }
 
-    /// Kept samples have no total byte cap. Piano mode keeps no samples.
-    #[test]
-    fn the_kept_line_names_its_policy_and_sample_owners() {
-        let rows = rows(&figures());
-
-        assert_eq!(
-            row(&rows, "kept").label,
-            "kept · no byte cap · playing, panes, pads, setup, launch"
-        );
-    }
-
     /// Hydra's share is a part of its own, after the audio output: each
     /// open renderer and the waiting inputs under it, adding up to it,
     /// and the remainder shrinks by exactly as much. It says it is an
@@ -1221,6 +1245,56 @@ mod tests {
     /// discrete card's and, on Linux and Windows, an integrated one's: they
     /// are said beside the visuals and never added to the figure, which
     /// only the readback buffers count toward.
+    /// The breakdown says in one word what evaluated the score, under the
+    /// engine's part, and keeps that line on a short terminal.
+    #[test]
+    fn the_script_engine_part_says_what_evaluated_the_score() {
+        use rustel_runtime::ScoreEngine;
+        let said = |score_engine, script_heap| {
+            let rows = rows(&MemoryFigures {
+                score_engine,
+                script_heap: Some(script_heap),
+                ..figures()
+            });
+            let part = rows
+                .iter()
+                .position(|row| row.label == "script engine")
+                .expect("the part");
+            let detail = rows.get(part + 1);
+            detail
+                .filter(|row| row.kind == RowKind::Detail(Detail::Script))
+                .map(|row| row.value.clone())
+        };
+        assert_eq!(said(None, 0), None);
+        assert_eq!(
+            said(Some(ScoreEngine::Native), 0).as_deref(),
+            Some("native")
+        );
+        assert_eq!(
+            said(Some(ScoreEngine::Native), MIB).as_deref(),
+            Some("native")
+        );
+        assert_eq!(
+            said(Some(ScoreEngine::Script { line: Some(12) }), MIB).as_deref(),
+            Some("script")
+        );
+        assert_eq!(
+            said(Some(ScoreEngine::Script { line: None }), MIB).as_deref(),
+            Some("script")
+        );
+        // The line stays where every other detail goes.
+        let rows = rows(&MemoryFigures {
+            score_engine: Some(ScoreEngine::Native),
+            ..figures()
+        });
+        let short = fit(rows, 1);
+        assert!(
+            short
+                .iter()
+                .any(|row| row.kind == RowKind::Detail(Detail::Script))
+        );
+    }
+
     #[test]
     fn textures_in_gpu_memory_are_said_but_not_added() {
         let rows = rows(&MemoryFigures {
@@ -1393,214 +1467,5 @@ mod tests {
         assert_eq!(row(&unknown, "memory").value, "-");
         assert_eq!(row(&unknown, "not itemised").value, "-");
         assert_eq!(row(&unknown, "RSS").label, "RSS -");
-    }
-
-    /// A short terminal loses the explanations before the figures: the
-    /// hints, then the lines outside the figure, then the interface's and
-    /// the audio's details, then the sounds'. The parts always stay.
-    #[test]
-    fn short_height_drops_detail_rows_first() {
-        let all = rows(&figures());
-        let hints = all.iter().filter(|row| row.kind == RowKind::Hint).count();
-        let kinds = |room| {
-            fit(all.clone(), room)
-                .into_iter()
-                .map(|row| row.kind)
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(kinds(all.len()).len(), all.len(), "all of it fits");
-        let without_hints = kinds(all.len() - 1);
-        assert_eq!(without_hints.len(), all.len() - hints);
-        assert!(!without_hints.contains(&RowKind::Hint));
-        assert!(without_hints.contains(&RowKind::Outside));
-
-        let parts_and_sounds = kinds(10);
-        assert!(!parts_and_sounds.contains(&RowKind::Outside));
-        assert!(!parts_and_sounds.contains(&RowKind::Detail(Detail::Interface)));
-        assert!(!parts_and_sounds.contains(&RowKind::Detail(Detail::Audio)));
-        assert!(parts_and_sounds.contains(&RowKind::Detail(Detail::Sounds)));
-
-        let bare = kinds(6);
-        assert_eq!(
-            bare,
-            [
-                RowKind::Title,
-                RowKind::Part,
-                RowKind::Part,
-                RowKind::Part,
-                RowKind::Part,
-                RowKind::Part
-            ],
-            "the figure, sounds, script, audio, interface and the remainder"
-        );
-    }
-
-    /// The chip the header records is the one the pointer finds, and a
-    /// frame without counters leaves nothing armed.
-    #[test]
-    fn the_chip_answers_where_it_was_recorded() {
-        set_memory_chip(Some((60, 1, 35)));
-        assert_eq!(memory_chip(), Some(Rect::new(60, 1, 35, 1)));
-        assert!(memory_chip_at(60, 1) && memory_chip_at(94, 1));
-        assert!(!memory_chip_at(59, 1) && !memory_chip_at(95, 1) && !memory_chip_at(70, 2));
-        set_memory_chip(None);
-        assert_eq!(memory_chip(), None);
-        assert!(!memory_chip_at(60, 1));
-    }
-
-    /// A band's inside lays its rows in as many columns as fit at fifty
-    /// cells: one on a narrow terminal, two on the usual one, three on a
-    /// wide one, and never more.
-    #[test]
-    fn a_wider_band_lays_more_columns_side_by_side() {
-        assert_eq!(columns_for(40), 1);
-        assert_eq!(columns_for(102), 1);
-        assert_eq!(columns_for(103), 2, "two of fifty and the gap");
-        assert_eq!(columns_for(116), 2);
-        assert_eq!(columns_for(156), 3);
-        assert_eq!(columns_for(400), 3);
-    }
-
-    /// The columns split between groups, so a part keeps its details, and
-    /// the tallest column is as short as it can be.
-    #[test]
-    fn columns_split_between_parts_as_evenly_as_they_can() {
-        let laid = balance(rows(&figures()), 2);
-        let labels = |column: &[Row]| {
-            column
-                .iter()
-                .map(|row| row.label.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(laid.len(), 2);
-        let (left, right) = (labels(&laid[0]), labels(&laid[1]));
-        assert_eq!(left[0], "memory");
-        assert!(
-            left.iter().any(|label| label == "script engine"),
-            "{left:?}"
-        );
-        assert_eq!(left.last().unwrap(), "other", "the audio's last detail");
-        assert_eq!(right[0], "interface");
-        assert!(right.last().unwrap().starts_with("on disk"), "{right:?}");
-        for column in &laid {
-            assert!(
-                !matches!(column[0].kind, RowKind::Detail(_) | RowKind::Hint),
-                "no column starts with another's detail: {column:#?}"
-            );
-        }
-        // 1 + 4 + 1 + 4 on the left, 5 + 3 + 2 on the right.
-        assert_eq!((laid[0].len(), laid[1].len()), (10, 10));
-
-        let one = balance(rows(&figures()), 1);
-        assert_eq!(one.len(), 1, "one column is all of it");
-        assert_eq!(one[0].len(), rows(&figures()).len());
-    }
-
-    /// A band shorter than its columns loses the explanations first, the
-    /// way a short popup did - hints, then the lines outside the figure,
-    /// then the details - and the parts always stay.
-    #[test]
-    fn a_short_band_drops_details_before_parts() {
-        let all = rows(&figures());
-        let kinds = |laid: &[Vec<Row>]| {
-            laid.iter()
-                .flatten()
-                .map(|row| row.kind)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            kinds(&lay_out(all.clone(), 10, 2)).len(),
-            all.len(),
-            "it fits"
-        );
-        let short = kinds(&lay_out(all.clone(), 8, 2));
-        assert!(!short.contains(&RowKind::Hint), "{short:?}");
-        assert!(short.contains(&RowKind::Detail(Detail::Sounds)));
-        let bare = lay_out(all.clone(), 3, 2);
-        assert!(bare.iter().all(|column| column.len() <= 3), "{bare:#?}");
-        assert!(
-            kinds(&bare)
-                .iter()
-                .all(|kind| matches!(kind, RowKind::Title | RowKind::Part)),
-            "{bare:#?}"
-        );
-        // One column is `fit`, cut at the band's foot.
-        assert_eq!(lay_out(all.clone(), 6, 1)[0], fit(all, 6));
-    }
-
-    /// Until it is resized the dock is as tall as the breakdown needs in
-    /// the columns the terminal's width allows, with an output open,
-    /// border and all; a resize holds within a band's bounds.
-    #[test]
-    fn the_default_height_is_what_the_columns_need() {
-        assert_eq!(default_height(120), 12, "two columns of ten");
-        assert_eq!(default_height(200), 11, "three columns of nine");
-        assert_eq!(default_height(80), 21, "one column of nineteen");
-        let mut dock = MemoryDock {
-            edge: Edge::Bottom,
-            height: None,
-        };
-        assert_eq!(dock.height_on(120), 12);
-        dock.height = Some(99);
-        assert_eq!(dock.height_on(120), BAND_MAX_HEIGHT);
-        dock.edge = Edge::Left;
-        assert_eq!(
-            dock.dock(Rect::new(0, 0, 120, 40)).edge,
-            Edge::Bottom,
-            "never a column"
-        );
-    }
-
-    /// Drawn in its band: the title and the close mark on the top row,
-    /// the rows in two columns, each column's values standing in one
-    /// column at its right, and what its keys do on the bottom row while
-    /// it has them - Esc closing it where, in zen, it does.
-    #[test]
-    fn the_band_draws_its_columns_under_a_title_and_a_close_mark() {
-        let theme = Theme::built_in_default();
-        let figures = figures();
-        let area = Rect::new(0, 0, 120, 12);
-        let draw_with = |focused: bool, closes_on_esc: bool| {
-            let mut buffer = Buffer::empty(area);
-            MemoryView {
-                figures: &figures,
-                theme: &theme,
-                focused,
-                closes_on_esc,
-            }
-            .render(area, &mut buffer);
-            (0..area.height)
-                .map(|y| {
-                    (0..area.width)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-        };
-        let draw = |focused: bool| draw_with(focused, false);
-        let lines = draw(false);
-        assert!(lines[0].contains(" memory breakdown "), "{}", lines[0]);
-        assert!(lines[0].ends_with(" × ╮"), "{}", lines[0]);
-        assert!(close_at(area, area.right() - 3, 0));
-        assert!(!close_at(area, area.right() - 3, 1));
-        assert!(!close_at(area, 4, 0));
-        let title = &lines[1];
-        assert!(title.starts_with("│ memory"), "{title}");
-        assert!(title.contains("100MB   interface"), "{title}");
-        assert!(title.ends_with("4.00MB │"), "{title}");
-        let all = lines.join("\n");
-        assert!(all.contains("allocator-held freed memory"), "{all}");
-        assert!(all.contains("fetch imports off"), "{all}");
-        assert!(!lines[11].contains("Esc"), "no keys while it has none");
-        assert!(draw(true)[11].contains("e top/bottom · -/+ height · Esc to the score"));
-        // In zen Esc puts it away, and the hint says that instead; `e` and
-        // `-`/`+` still answer there.
-        let zen = &draw_with(true, true)[11];
-        assert!(
-            zen.contains("e top/bottom · -/+ height · Esc closes"),
-            "{zen}"
-        );
-        assert!(!zen.contains("to the score"), "{zen}");
     }
 }

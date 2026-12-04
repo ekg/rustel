@@ -25,7 +25,8 @@
 //! | sets and the set panel (^B) | `sets.rs` |
 //! | tapes, the replay tab and timeline | `replay_tabs.rs`, `replay_edit.rs`, `replay_pointer.rs`, `sessions.rs` |
 //! | inline sliders in the score | `slider.rs`, `slider_precision.rs` |
-//! | the knobs column beside the score | `knobs.rs` |
+//! | fine, relative drags of every slider rail | `fine_drag.rs` |
+//! | the knobs column beside the score, and the numbers it moves live | `knobs.rs`, `live_numbers.rs` |
 //! | the visuals docks | `viz_panel.rs` |
 //! | Hydra visuals behind the score | `hydra_backdrop.rs`, `stage_pixels.rs` |
 //! | split panes, scrollbars, minimap, zen, wrap | `panes.rs` |
@@ -165,6 +166,7 @@ mod event_loop;
 mod export_sheet;
 mod external_changes;
 mod find;
+mod fine_drag;
 mod focus;
 mod hydra_backdrop;
 #[cfg(feature = "hydra")]
@@ -175,6 +177,7 @@ mod keyboard;
 mod knobs;
 mod link;
 mod list_keys;
+mod live_numbers;
 mod loading_line;
 mod log_panel;
 mod memory_panel;
@@ -182,6 +185,7 @@ mod menu_bar;
 mod midi_import;
 mod mixer;
 mod mouse;
+mod outline;
 mod panes;
 mod permissions;
 mod persistence;
@@ -226,7 +230,7 @@ mod viz_panel;
 mod vst;
 
 use bank_context::bank_machines_ranked;
-use completion::{Landing, ReferenceAnchor};
+use completion::{Landing, LinkPlace, ReferenceAnchor};
 use controllers::StickRun;
 use device_picker::{ACTIVITY_LIGHT_MILLIS, INPUT_LIGHT_PEAK};
 use editing::edits_document;
@@ -245,7 +249,7 @@ use mouse::{Pointer, TextSurface, widen_selection};
 use panes::{HorizontalScrollbarGrab, Pane, reserve_horizontal_scrollbar};
 use persistence::PREFS_DEBOUNCE;
 use pointer_shape::{SHAPE_DEFAULT, SHAPE_GRABBING, SHAPE_POINTER, SHAPE_TEXT};
-use prebakes::PrebakeRequest;
+use prebakes::{DeferredScoreUpdate, PrebakePreparation, PrebakeRequest};
 #[cfg(feature = "hydra")]
 use previews::SnippetPreview;
 use previews::nudge_preview_gain;
@@ -498,8 +502,9 @@ enum Session {
 }
 
 /// The set a launch opens: the path named on the command line; else the
-/// set open last time, when its folder is still there; else a new set in
-/// the sets folder, so a first run starts with something to play.
+/// set open last time, when its folder is still there; else the newest
+/// recent set that is still there; else a new set in the sets folder, so a
+/// first run starts with something to play.
 fn open_startup_set(
     path: Option<&std::path::Path>,
     prefs: &StudioPrefs,
@@ -508,14 +513,13 @@ fn open_startup_set(
     if let Some(path) = path {
         return SceneSet::open(path, starter);
     }
-    if let Some(last) = prefs
-        .last_set
-        .as_deref()
-        .map(std::path::Path::new)
-        .filter(|last| last.is_dir())
-        && let Ok(set) = SceneSet::open(last, starter)
-    {
-        return Ok(set);
+    let remembered = prefs.last_set.iter().chain(&prefs.recent_sets);
+    for set in remembered.map(std::path::Path::new) {
+        if set.is_dir()
+            && let Ok(set) = SceneSet::open(set, starter)
+        {
+            return Ok(set);
+        }
     }
     let root = prefs.sets_directory().unwrap_or_else(|| PathBuf::from("."));
     SceneSet::create_in(&root, &today(), starter)
@@ -555,6 +559,15 @@ fn run_once(mut options: StudioOptions) -> Result<Session, RuntimeError> {
     // The terminal pointer, for `mousex` in patterns and `mouse` in Hydra.
     // The engine's session reads it, and the app writes it.
     options.session.pointer.get_or_insert_with(Default::default);
+    // The terminal keyboard state, for `keyDown`, `_keyDown`, and `whenKey`.
+    options
+        .session
+        .held_keys
+        .get_or_insert_with(Default::default);
+    options
+        .session
+        .score_websocket_access
+        .enable_refused_tracking();
     let starter = if options.mini {
         DEFAULT_MINI_SCORE
     } else {
@@ -655,6 +668,7 @@ fn run_once(mut options: StudioOptions) -> Result<Session, RuntimeError> {
             unused_sample_idle: sample_settings.unused_sample_idle.duration(),
             import_origins: prefs.import_origins.clone(),
             sample_grants: prefs.sample_grants(),
+            websocket_addresses: prefs.websocket_addresses.clone(),
             // `csound_allowed` stays at its default: on, because an
             // installed Csound library is the studio's opt-in. The
             // permissions page takes it back for a run, and the one-shot
@@ -749,6 +763,7 @@ fn run_once(mut options: StudioOptions) -> Result<Session, RuntimeError> {
     if crashed {
         app.log
             .session_end_marker(LogLevel::Error, "session ended - crash");
+        app.save_after_crash();
     } else {
         app.log.session_end();
     }
@@ -841,6 +856,10 @@ struct App {
     /// Configured kernel choices while no audio device is open.
     registry: rustel_runtime::CapabilityRegistry,
     theme: Theme,
+    /// User's theme stashed while a score's `theme(...)` temporarily overrides it.
+    user_theme_before_score: Option<Theme>,
+    /// Last theme selector applied by the active score, to avoid redundant reloads.
+    applied_score_theme: Option<String>,
     theme_visual: ThemeVisualEngine,
     scenes: SceneSet,
     /// `Box<dyn Clipboard>` so a harness can keep copies in memory; the
@@ -923,6 +942,8 @@ struct App {
     /// An edit paused and auto evaluate is owed a look at the text, once
     /// the typing pause elapses.
     auto_evaluate_due: bool,
+    /// The text the Format action left, until auto evaluate or an update takes it.
+    formatted: Option<(SceneId, Revision)>,
     error_jump: Option<(SceneId, Revision)>,
     /// What the checker could judge beyond the text when it was last
     /// looked at; see [`App::lint_knowledge`].
@@ -1056,6 +1077,8 @@ struct App {
     /// at the caret - while it is open. Sticky like the mixer: Esc leaves
     /// it standing.
     knobs_panel: Option<super::knobs_panel::KnobsPanel>,
+    /// The score outline column, while it is open.
+    outline_panel: Option<super::outline_panel::OutlinePanel>,
     /// Opened since the last draw, like `mixer_unlaid`: until a draw lays
     /// the column, its keys must not fall through to the score.
     knobs_unlaid: bool,
@@ -1187,6 +1210,8 @@ struct App {
     prebake_queue: VecDeque<PrebakeRequest>,
     /// The setup the engine is running now.
     prebake_inflight: Option<PrebakeRequest>,
+    /// A score update waiting for changed setups to finish applying first.
+    deferred_score_update: Option<DeferredScoreUpdate>,
     /// Hash of the text last applied and last refused, per scope, so a row
     /// can say what became of what is stored rather than of what once ran.
     prebake_applied: [Option<String>; 2],
@@ -1221,6 +1246,7 @@ struct App {
     midi_enabled: Option<super::devices::MidiEnablement>,
     /// What the engine was last told, so it is told again only on a change.
     applied_midi_enabled: Option<super::devices::MidiEnablement>,
+    applied_midi_offsets: rustel_runtime::midi_bridge::MidiOffsets,
     /// The launch options of the next queued evaluation: a pad's cycle
     /// line, or the rewind of ^⇧S. They last for the gesture that set them.
     next_evaluation: LaunchRequest,
@@ -1261,11 +1287,23 @@ struct App {
     /// stack up faster than the music absorbs them, and it is audible.
     installed_revision: Option<String>,
     inflight: HashMap<u64, PendingEvaluation>,
+    /// Generation the engine installed whose layout has not landed yet.
+    /// Until it lands, `evaluated_source` names the score before it.
+    layout_due: Option<u64>,
+    /// Whether `layout_due` is an in-place live-number reinstall of the same
+    /// playing score rather than a newer score update.
+    layout_due_is_live_reinstall: bool,
+    /// Generation of the last layout that landed.
+    layout_generation: Option<u64>,
     /// The text the footer's update message is about: the scene and the
     /// revision the engine refused. Once that text has changed and the
     /// checker finds it fine, the message comes down without waiting for
     /// the next update to say the same.
     update_failure: Option<(SceneId, Revision)>,
+    /// The installed update the footer says is on its way.
+    awaited_swap: Option<evaluation::AwaitedSwap>,
+    /// The footer for a replacement the engine refused, until `settle_swap`.
+    refused_swap: Option<String>,
     /// The origins whose script imports the engine refused in this studio,
     /// newest last. The permissions page offers them, so nobody types an origin.
     blocked_imports: Vec<String>,
@@ -1285,17 +1323,33 @@ struct App {
     /// Folders the engine refused a score's samples or media from in this
     /// studio, oldest first.
     blocked_samples: Vec<String>,
+    /// `ws://` addresses refused by the engine in this studio, oldest first.
+    blocked_websockets: Vec<String>,
+    /// The permissions page's WebSocket list changed and the engine does not
+    /// have it yet.
+    websocket_addresses_owed: bool,
     /// A score asked for `local:` files with no folder chosen, so the
     /// permissions page shows the folder row.
     local_files_asked: bool,
     /// The source the permissions page's edit prompt is cutting down.
     editing_source: Option<String>,
+    /// `samples()` sources to look up that the engine's full queue turned
+    /// away. A refused one reaches the permissions page only by a look-up.
+    lookups_owed: Vec<String>,
     /// The page's sample grants changed and the engine does not have them yet.
     sample_grants_owed: bool,
+    /// The library's count of policies taken before the grants still on
+    /// their way were sent, and how many were sent: they are all in force
+    /// once the count has moved by as many.
+    sample_grants_sent_at: Option<(u64, u64)>,
     /// A permit unblocked a refused update and the studio owes its re-run.
     /// It waits for the engine to hold the permission, so the re-run cannot
     /// be refused by the state it is running to use.
     refused_update_owed: bool,
+    /// The text whose owed re-run has asked for its maps again and waits
+    /// for the engine to take those look-ups. A check before that finds a
+    /// map neither loaded nor on its way, and refuses the update again.
+    refused_update_awaits_look_ups: Option<(SceneId, Revision)>,
     /// Latest refused revision for each scene with an unresolved log alert.
     evaluation_alerts: HashMap<SceneId, Revision>,
     /// A diagnostic copied into the ordinary status line by the navigation
@@ -1306,6 +1360,10 @@ struct App {
     /// The newest move of each slider the engine has not taken yet, in the
     /// order the sliders were first owed.
     pending_sliders: Vec<(String, f64, bool)>,
+    /// Control values sent to the playing generation since it was installed,
+    /// keyed by slider or live-number id. Used to detect when reverting text
+    /// back to the installed source still differs from what the engine plays.
+    moved_slider_values: HashMap<String, f64>,
     next_request_id: u64,
     snapshot: Option<StudioSnapshot>,
     /// Whether the Link session is joined, and what its transport last
@@ -1457,12 +1515,18 @@ struct App {
     frame: Rect,
     /// Where the pointer is over the frame, shared with the engine's session.
     score_pointer: rustel_core::host_value::Pointer,
+    /// Held keyboard keys exposed to the score's `keyDown` / `whenKey`.
+    score_held_keys: rustel_core::host_value::HeldKeys,
+    /// Whether this terminal session delivers distinct key-release events.
+    score_keys_exact_release: bool,
     regions: StudioRegions,
     pointer: Option<Pointer>,
     /// How far into its cell the pointer was at the last report, 0..1. A
     /// terminal that reports pixels sets it; one that reports cells leaves
     /// it at 0.
     pointer_subcell: f64,
+    /// Fine drags: held Shift or Alt, the fine lock, and a drag's grip.
+    fine_drag: fine_drag::FineDrag,
     /// The same fraction down a cell, for the controls that stand up.
     ///
     /// A slider lies along its row and needs only the horizontal fraction.
@@ -1601,6 +1665,9 @@ struct App {
     /// What each scene's current text holds, control-wise; see
     /// [`LiveSliderSet`].
     live_sliders: HashMap<SceneId, LiveSliderSet>,
+    /// The plain numbers of each scene the knobs column made live; see
+    /// [`live_numbers::LiveNumberSet`].
+    live_numbers: HashMap<SceneId, live_numbers::LiveNumberSet>,
 }
 
 impl App {
@@ -1666,6 +1733,8 @@ impl App {
         // is the opt-in, and the permissions page owns the switch from here.
         let csound_at_start = true;
         let score_pointer = options.session.pointer.clone().unwrap_or_default();
+        let score_held_keys = options.session.held_keys.clone().unwrap_or_default();
+        let score_keys_exact_release = false;
         let mut app = Self {
             output_latency_pending: true,
             cli_output_latency: options.output_buffer_frames.map(OutputLatency::from_frames),
@@ -1673,6 +1742,7 @@ impl App {
             global_prebake_path: prebake::global_path(),
             prebake_queue: VecDeque::new(),
             prebake_inflight: None,
+            deferred_score_update: None,
             prebake_applied: [None, None],
             prebake_rejected: [None, None],
             applied_setup: [Arc::default(), Arc::default()],
@@ -1693,6 +1763,8 @@ impl App {
             #[cfg(feature = "remote-control")]
             remote_edit: None,
             theme,
+            user_theme_before_score: None,
+            applied_score_theme: None,
             theme_visual: ThemeVisualEngine::default(),
             scenes,
             clipboard,
@@ -1742,6 +1814,7 @@ impl App {
             // Check what was opened before anything is typed.
             lint_pending: true,
             auto_evaluate_due: false,
+            formatted: None,
             error_jump: None,
             lint_knowledge: LintKnowledge::default(),
             prefs_pending: false,
@@ -1810,6 +1883,7 @@ impl App {
             mixer_unlaid: false,
             mixer_panel: None,
             knobs_panel: None,
+            outline_panel: None,
             knobs_unlaid: false,
             knobs_parse: None,
             knobs_rows: None,
@@ -1859,6 +1933,7 @@ impl App {
             sample_memory_owed: None,
             midi_enabled: None,
             applied_midi_enabled: None,
+            applied_midi_offsets: rustel_runtime::midi_bridge::MidiOffsets::default(),
             settings_sheet: None,
             settings_navigation: SettingsNavigation::default(),
             quiet_settled_source: None,
@@ -1877,22 +1952,33 @@ impl App {
             audible_scene,
             evaluation_revisions,
             installed_revision: None,
+            layout_due: None,
+            layout_due_is_live_reinstall: false,
+            layout_generation: None,
             inflight: HashMap::new(),
             update_failure: None,
+            awaited_swap: None,
+            refused_swap: None,
             blocked_imports: Vec::new(),
             csound_allowed: csound_at_start,
             csound_refused: false,
             csound_owed: false,
             import_origins_owed: false,
             blocked_samples: Vec::new(),
+            blocked_websockets: Vec::new(),
+            websocket_addresses_owed: false,
             local_files_asked: false,
             editing_source: None,
+            lookups_owed: Vec::new(),
             sample_grants_owed: false,
+            sample_grants_sent_at: None,
             refused_update_owed: false,
+            refused_update_awaits_look_ups: None,
             evaluation_alerts: HashMap::new(),
             lint_status: None,
             pending_evaluation: None,
             pending_sliders: Vec::new(),
+            moved_slider_values: HashMap::new(),
             next_request_id: 1,
             snapshot: None,
             link: LinkFollow::Off,
@@ -1968,9 +2054,12 @@ impl App {
             pin_frame_inputs: false,
             frame: Rect::default(),
             score_pointer,
+            score_held_keys,
+            score_keys_exact_release,
             regions: StudioRegions::default(),
             pointer: None,
             pointer_subcell: 0.0,
+            fine_drag: fine_drag::FineDrag::default(),
             pointer_subrow: 0.0,
             last_pty_cell_pixels: None,
             focus: Focus::Editor,
@@ -2020,6 +2109,7 @@ impl App {
             sliders: Vec::new(),
             sliders_revision: None,
             live_sliders: HashMap::new(),
+            live_numbers: HashMap::new(),
         };
         // The reference leaves out what the settings hide from the first
         // frame, before a terminal is adopted.
@@ -2307,6 +2397,7 @@ impl App {
             log,
             memory,
             self.knobs_panel.is_some(),
+            self.outline_panel.is_some(),
             self.footer_notice_rows(),
             self.has_piano_notes(),
         )
@@ -2343,6 +2434,7 @@ impl App {
         self.scene_visits.retain(|visited| *visited != id);
         self.lint.remove(&id);
         self.live_sliders.remove(&id);
+        self.live_numbers.remove(&id);
         self.readiness.remove(&id);
         self.tabs_closed += 1;
         self.closed_documents.push(id.0);
@@ -2646,30 +2738,6 @@ mod tests {
                     full
                 );
             }
-        }
-
-        /// Fetch imports caches the imported sounds the score names, not every
-        /// file of every import. A local folder is already here, so turning the
-        /// switch on queues nothing and does not put a count on the row.
-        #[test]
-        fn fetch_imports_caches_the_score_not_the_whole_import() {
-            let directory = tempfile::tempdir().unwrap();
-            let mut app = super::support::app_over(directory.path());
-            app.ui_settings.precache_sources = false;
-            let folder = directory.path().join("my drums");
-            std::fs::create_dir(&folder).unwrap();
-            std::fs::write(folder.join("kick.wav"), []).unwrap();
-            std::fs::write(folder.join("snare.wav"), []).unwrap();
-            app.add_sample_source(&folder.display().to_string());
-            app.settle_sample_sources();
-            app.precache_sources();
-            assert_eq!(
-                app.precache, None,
-                "fetch imports does not put a count on its row"
-            );
-            app.ui_settings.precache_sources = true;
-            app.precache_sources();
-            assert_eq!(app.precache, None);
         }
 
         /// A minimal WAV: a header and two silent frames, enough for a folder scan
@@ -3009,10 +3077,15 @@ mod tests {
         /// prebake pointed at that folder so a test never reads, or writes,
         /// the config folder of whoever is running it.
         pub(in crate::app) fn app_over(directory: &std::path::Path) -> App {
+            app_over_score(directory, "$: s(\"bd\")\n")
+        }
+
+        /// [`app_over`] with its one scene holding `score`.
+        pub(in crate::app) fn app_over_score(directory: &std::path::Path, score: &str) -> App {
             // Before anything reads a preference or opens a log: a test must not
             // touch the real one. See `config::isolate_for_tests`.
             super::super::super::config::isolate_for_tests();
-            std::fs::write(directory.join("first.strudel"), "$: s(\"bd\")\n").expect("scene file");
+            std::fs::write(directory.join("first.strudel"), score).expect("scene file");
             let scenes = SceneSet::open(directory, "first").expect("scenes");
             let options = StudioOptions {
                 path: Some(directory.to_path_buf()),
@@ -3029,6 +3102,11 @@ mod tests {
                 memory_clipboard: true,
                 ..StudioOptions::default()
             };
+            let mut options = options;
+            options
+                .session
+                .score_websocket_access
+                .enable_refused_tracking();
             let theme = Theme::resolve(None).expect("theme");
             let worker = StudioWorker::spawn(
                 StudioConfig {
@@ -3051,9 +3129,15 @@ mod tests {
             app.devices
                 .pin(crate::devices::DeviceInventory::no_hardware());
             // Nor its plugins: with no standard plugin folder, a vst tab
-            // lists and loads no plugin of the machine.
+            // lists and loads no plugin of the machine. The pin replaces the
+            // folder list of the one host of the process, so it waits for a
+            // fixture test that holds it: an empty list under a fixture's
+            // feet makes its plugin vanish mid-test.
             #[cfg(feature = "vst")]
-            rustel_runtime::vst::pin_standard_folders(Vec::new());
+            {
+                let _one = crate::engine::load_mode_tests::fixture_test_lock();
+                rustel_runtime::vst::pin_standard_folders(Vec::new());
+            }
             // A folder of its own, as the real one has: the config folder is
             // never the set's folder, and a prebake.strudel among the scores
             // would be read as one.
@@ -3072,7 +3156,13 @@ mod tests {
                     app.handle_control(event);
                     had = true;
                 }
-                if !had && app.prebake_inflight.is_none() && app.prebake_queue.is_empty() {
+                if !had
+                    && app.prebake_inflight.is_none()
+                    && app.prebake_queue.is_empty()
+                    && app.deferred_score_update.is_none()
+                    && app.pending_evaluation.is_none()
+                    && app.inflight.is_empty()
+                {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));

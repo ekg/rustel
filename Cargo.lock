@@ -4442,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "rustel"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "clap",
  "clap_complete",
@@ -4453,6 +4453,7 @@ dependencies = [
  "rustel-hydra",
  "rustel-jsruntime",
  "rustel-midi",
+ "rustel-mqtt",
  "rustel-osc",
  "rustel-runtime",
  "rustel-scheduler",
@@ -4469,7 +4470,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-android-host"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "jni 0.21.1",
  "rustel-engine",
@@ -4479,7 +4480,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-audio"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "audio_thread_priority",
  "cpal",
@@ -4492,8 +4493,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustel-bench"
+version = "0.1.13"
+dependencies = [
+ "libc",
+ "rustel-core",
+ "rustel-fraction",
+ "rustel-runtime",
+ "serde_json",
+]
+
+[[package]]
 name = "rustel-core"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "dragonbox_ecma",
  "flate2",
@@ -4505,7 +4517,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-csound"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "libloading 0.8.9",
  "rustel-audio",
@@ -4514,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-engine"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "rustel-audio",
  "rustel-core",
@@ -4530,7 +4542,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-ext"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -4541,7 +4553,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-fraction"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -4560,7 +4572,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-jsruntime"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -4576,7 +4588,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-kabel"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -4584,7 +4596,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-midi"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "libc",
  "midir",
@@ -4593,7 +4605,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-mini"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -4601,12 +4613,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustel-mqtt"
+version = "0.1.13"
+
+[[package]]
 name = "rustel-osc"
-version = "0.1.7"
+version = "0.1.13"
 
 [[package]]
 name = "rustel-pod-llm"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "rustel-runtime",
  "serde",
@@ -4616,7 +4632,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-runtime"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "bytes",
  "coremidi",
@@ -4649,8 +4665,10 @@ dependencies = [
  "rustel-jsruntime",
  "rustel-midi",
  "rustel-mini",
+ "rustel-mqtt",
  "rustel-osc",
  "rustel-scheduler",
+ "rustel-score",
  "rustel-serial",
  "rustel-smf",
  "rustel-talkit",
@@ -4673,7 +4691,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-scheduler"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -4681,15 +4699,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustel-score"
+version = "0.1.13"
+
+[[package]]
 name = "rustel-serial"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "serialport",
 ]
 
 [[package]]
 name = "rustel-smf"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "midly",
  "rustel-core",
@@ -4697,13 +4719,12 @@ dependencies = [
 
 [[package]]
 name = "rustel-studio"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "arboard",
  "crossterm",
  "getrandom 0.4.3",
  "libc",
- "midir",
  "miniz_oxide",
  "ratatui",
  "regex",
@@ -4716,6 +4737,7 @@ dependencies = [
  "rustel-jsruntime",
  "rustel-midi",
  "rustel-mini",
+ "rustel-mqtt",
  "rustel-osc",
  "rustel-pod-llm",
  "rustel-runtime",
@@ -4740,13 +4762,15 @@ dependencies = [
 
 [[package]]
 name = "rustel-studio-e2e"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "crossterm",
  "font8x8",
  "image",
  "portable-pty",
  "rustel-audio",
+ "rustel-mqtt",
+ "rustel-osc",
  "rustel-runtime",
  "rustel-smf",
  "rustel-studio",
@@ -4775,7 +4799,7 @@ source = "git+https://github.com/tzfm/rustel-talkit.git?tag=v0.1.1#6d6e5cd1bf81c
 
 [[package]]
 name = "rustel-transpiler"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -4786,12 +4810,13 @@ dependencies = [
  "oxc_span",
  "oxc_syntax",
  "rustel-mini",
+ "rustel-score",
  "serde_json",
 ]
 
 [[package]]
 name = "rustel-voice"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "rustel-audio",
  "rustel-core",
@@ -4801,7 +4826,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-vst3"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "cpal",
  "libc",
@@ -4816,7 +4841,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-vst3-fixture"
-version = "0.1.7"
+version = "0.1.13"
 dependencies = [
  "rustel-audio",
  "vst3",

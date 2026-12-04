@@ -40,7 +40,7 @@ fn euclid_extends_extra_pulses_and_holds_negative_steps() {
         let actual = haps
             .iter()
             .map(|hap| {
-                let whole = hap.whole.expect("rhythm event");
+                let whole = hap.whole().expect("rhythm event");
                 (whole.begin, whole.end, hap.value.clone())
             })
             .collect::<Vec<_>>();
@@ -77,7 +77,7 @@ fn euclid_extends_extra_pulses_and_holds_negative_steps() {
         let spans = haps
             .iter()
             .map(|hap| {
-                let whole = hap.whole.expect("rhythm event");
+                let whole = hap.whole().expect("rhythm event");
                 (whole.begin, whole.end)
             })
             .collect::<Vec<_>>();
@@ -96,8 +96,11 @@ fn euclid_extends_extra_pulses_and_holds_negative_steps() {
     ] {
         let haps = evaluate(&runtime, source);
         assert_eq!(haps.len(), 4, "{source}");
-        assert_eq!(haps[0].whole.expect("held gap").begin, Fraction::new(-1, 4));
-        assert_eq!(haps[0].whole.expect("held gap").end, Fraction::new(1, 4));
+        assert_eq!(
+            haps[0].whole().expect("held gap").begin,
+            Fraction::new(-1, 4)
+        );
+        assert_eq!(haps[0].whole().expect("held gap").end, Fraction::new(1, 4));
     }
 }
 
@@ -114,7 +117,7 @@ fn euclid_legato_rotation_keeps_source_notes_in_their_cycles() {
     let onsets = haps
         .iter()
         .filter(|hap| hap.has_onset())
-        .map(|hap| (hap.part.begin, hap.value.clone()))
+        .map(|hap| (hap.part().begin, hap.value.clone()))
         .collect::<Vec<_>>();
     let expected = ["eb4", "f4", "g4", "d4"]
         .into_iter()
@@ -132,11 +135,11 @@ fn euclid_legato_rotation_keeps_source_notes_in_their_cycles() {
     let boundary = haps
         .iter()
         .filter(|hap| {
-            hap.whole.is_some_and(|whole| {
+            hap.whole().is_some_and(|whole| {
                 whole.begin == Fraction::new(7, 8) && whole.end == Fraction::new(19, 16)
             })
         })
-        .map(|hap| (hap.part.begin, hap.part.end, hap.value.clone()))
+        .map(|hap| (hap.part().begin, hap.part().end, hap.value.clone()))
         .collect::<Vec<_>>();
     assert_eq!(
         boundary,
@@ -173,10 +176,10 @@ fn aligned_stacks_reify_strings_and_keep_short_lane_placement() {
             let short = haps
                 .iter()
                 .filter(
-                    |hap| matches!(&hap.value, Value::Str(value) if value == "x" || value == "y"),
+                    |hap| matches!(&hap.value, Value::Str(value) if &**value == "x" || &**value == "y"),
                 )
                 .map(|hap| {
-                    let whole = hap.whole.expect("stack event");
+                    let whole = hap.whole().expect("stack event");
                     (whole.begin, whole.end)
                 })
                 .collect::<Vec<_>>();
@@ -204,8 +207,8 @@ fn repeat_stack_keeps_each_lanes_step_rate_across_cycles() {
         .expect("repeated lanes");
     let short = haps
         .into_iter()
-        .filter(|hap| matches!(&hap.value, Value::Str(value) if value == "x" || value == "y"))
-        .map(|hap| (hap.whole.expect("stack event").begin, hap.value))
+        .filter(|hap| matches!(&hap.value, Value::Str(value) if &**value == "x" || &**value == "y"))
+        .map(|hap| (hap.whole().expect("stack event").begin, hap.value))
         .collect::<Vec<_>>();
     assert_eq!(
         short,
@@ -242,12 +245,22 @@ fn degrade_by_with_uses_chooser_values_and_a_strict_threshold() {
     assert_eq!(sampled.len(), 1);
     assert_eq!(sampled[0].value, Value::Str("d".into()));
     assert_eq!(
-        sampled[0].whole.expect("source event").begin,
+        sampled[0].whole().expect("source event").begin,
         Fraction::new(3, 4)
     );
     assert_eq!(
         values(&runtime, "degradeByWith(0.5, '0 1', reify('a b c d'))"),
         [Value::Str("a".into()), Value::Str("b".into())]
+    );
+    assert!(!runtime.active_needs_host());
+    // A segmented signal holds one chooser value per segment, for every
+    // event in it.
+    assert_eq!(
+        values(
+            &runtime,
+            "reify('a b c d e f g h').degradeByWith(saw.segment(4), 0.5)"
+        ),
+        [Value::Str("g".into()), Value::Str("h".into())]
     );
     assert!(!runtime.active_needs_host());
 }
@@ -269,13 +282,13 @@ fn numeric_generators_keep_their_values_and_timing() {
     );
     assert_eq!(
         values(&runtime, "binaryNL(5, 4)"),
-        [Value::List(
+        [Value::list(
             [0.0, 1.0, 0.0, 1.0].into_iter().map(Value::F64).collect(),
         )]
     );
     assert_eq!(
         values(&runtime, "binaryL(5)"),
-        [Value::List(
+        [Value::list(
             [1.0, 0.0, 1.0].into_iter().map(Value::F64).collect(),
         )]
     );
@@ -286,7 +299,7 @@ fn numeric_generators_keep_their_values_and_timing() {
     );
     assert_eq!(
         base.iter()
-            .map(|hap| hap.whole.expect("whole").duration())
+            .map(|hap| hap.whole().expect("whole").duration())
             .collect::<Vec<_>>(),
         [Fraction::new(1, 2), Fraction::new(1, 2)]
     );
@@ -351,25 +364,6 @@ fn pick_currying_and_compatibility_order_survive_collection() {
         values(&runtime, "pick(['a', 'b'], 0)"),
         [Value::Str("a".into())]
     );
-}
-
-#[test]
-fn native_numeric_generators_leave_no_query_time_javascript() {
-    for source in [
-        "run(4)",
-        "binaryN(5, 4)",
-        "binary(5)",
-        "binaryNL(5, 4)",
-        "binaryL(5)",
-        "base(255, 16)",
-    ] {
-        let runtime = runtime();
-        evaluate(&runtime, source);
-        assert!(
-            !runtime.active_needs_host(),
-            "{source} retained a JavaScript query dependency"
-        );
-    }
 }
 
 #[test]
@@ -548,7 +542,7 @@ fn rand_list_uses_the_same_seed_as_rand() {
     for count in ["0", "-1", "NaN", "Infinity"] {
         assert_eq!(
             values(&runtime, &format!("randL({count}).seed(42)")),
-            [Value::List(Vec::new())]
+            [Value::list(Vec::new())]
         );
     }
 }

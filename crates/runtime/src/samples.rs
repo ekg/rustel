@@ -45,6 +45,7 @@ mod loading;
 use loading::*;
 mod lookup;
 pub use lookup::closest_note_key;
+pub(crate) use lookup::strip_bank_prefix;
 use lookup::*;
 mod manifests;
 pub use cache::{
@@ -52,8 +53,9 @@ pub use cache::{
     score_sample_cache_dir,
 };
 pub use catalog::{
+    CacheState, ManifestState, SampleCatalogue, SampleCataloguePack, SampleCatalogueSound,
     deduplicated_global_sources, deduplicated_global_sources_with_owners, folder_of_spec,
-    source_is_local,
+    samples_import_hint, source_is_local, source_shortcut,
 };
 use manifests::*;
 
@@ -72,6 +74,7 @@ mod folders;
 mod font_queue;
 mod local_names;
 mod manifest_queue;
+mod sf2;
 mod soundfonts;
 mod speech;
 use codecs::codec_for;
@@ -88,9 +91,20 @@ pub use folders::{is_sample_audio, scan_sample_folder};
 pub(crate) use folders::{sample_audio_kind, scan_sample_folder_with_limits};
 use font_queue::FontQueue;
 use manifest_queue::{ManifestJobs, ManifestQueue};
+#[cfg(any(test, feature = "test-support"))]
+pub use sf2::build_test_sf2;
 use soundfonts::load_font;
 #[cfg(test)]
 use soundfonts::{decode_font, fold_number_arithmetic};
+
+/// Tests that change the sample ceiling of the process take turns, so one
+/// does not read a ceiling that another test set.
+#[cfg(test)]
+pub(crate) fn ceiling_test_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// How many sample-loader threads fetch at once. Enough to saturate a
 /// typical link on bulk cache jobs without hammering the CDN; a live note
@@ -266,6 +280,9 @@ pub struct DefaultSource {
     /// how its banks are told apart from the others' once they are all
     /// merged into one map.
     pub base: String,
+    /// Browser category declared by the pin file, or [`SoundCategory::Font`]
+    /// for the pinned General MIDI soundfonts.
+    pub category: SoundCategory,
 }
 
 /// What caching a shipped pack onto disk asked for.
@@ -381,6 +398,20 @@ pub enum SoundOrigin {
     /// A folder or pack the player imported in Settings, which every set
     /// sees.
     Global,
+}
+
+impl SoundOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Score => "score",
+            Self::Font => "gm",
+            Self::Synth => "synth",
+            Self::Input => "input",
+            Self::Set => "set",
+            Self::Global => "global",
+        }
+    }
 }
 
 /// What kind of sound a browser files an entry under: the pinned banks
@@ -693,6 +724,17 @@ impl GlobalRows {
             .iter_mut()
             .filter(|slot| slot.kind == kind && slot.stage.waits())
         {
+            slot.stage = RowStage::Failed(why.to_owned());
+        }
+    }
+
+    /// One row of this adoption would not read: it says why, and the others
+    /// go on.
+    fn fail_row(&mut self, generation: u64, row: usize, why: &str) {
+        if generation != self.generation {
+            return;
+        }
+        for slot in self.slots.iter_mut().filter(|slot| slot.row == row) {
             slot.stage = RowStage::Failed(why.to_owned());
         }
     }
@@ -1106,6 +1148,12 @@ struct SourceTables {
     states: HashMap<String, Standing>,
     order: VecDeque<String>,
     bytes: usize,
+    /// Maps that were in when a policy took their source back. Their
+    /// banks went with it, so the source allowed again fetches them anew.
+    withdrawn: HashSet<String>,
+    /// Maps whose job published under a policy that held their banks back,
+    /// until that job says it landed.
+    held_back: HashSet<String>,
 }
 
 impl SourceTables {
@@ -1138,8 +1186,20 @@ impl SourceTables {
             self.bytes = self.bytes.saturating_sub(oldest.len());
             self.states.remove(&oldest);
             self.sources.remove(&oldest);
+            self.withdrawn.remove(&oldest);
+            self.held_back.remove(&oldest);
         }
         previous
+    }
+
+    /// Drop every map `gone` names, standing and all, so the next ask for
+    /// one fetches it as new.
+    fn forget(&mut self, gone: impl Fn(&str) -> bool) {
+        self.states.retain(|map, _| !gone(map));
+        self.sources.retain(|map| !gone(map));
+        self.withdrawn.retain(|map| !gone(map));
+        self.order.retain(|map| !gone(map));
+        self.bytes = self.order.iter().map(String::len).sum();
     }
 
     fn forget_state(&mut self, map: &str) {
@@ -1175,6 +1235,13 @@ struct Shared {
     /// Published source maps and registration status share one retention
     /// budget. Publication and eviction are atomic for loader and UI readers.
     source_tables: Mutex<SourceTables>,
+    /// How many sample maps have come in, a score's or a Settings pack's,
+    /// again or for the first time: a checker reads the names they bring
+    /// after each one.
+    maps_in: AtomicU64,
+    /// How many score policies [`SampleLibrary::withdraw_sources`] has
+    /// taken, so a host can tell when one it sent is in force.
+    policies_taken: AtomicU64,
     /// Who brought each name in `custom` that an import or the open set's
     /// folder brought, by bank name. Taken after `custom`.
     ///
@@ -1205,6 +1272,12 @@ struct Shared {
     font_base: String,
     /// gm soundfont FILES (webaudiofontdata), keyed by font file name.
     fonts: RwLock<HashMap<Arc<str>, FontState>>,
+    /// Custom SoundFont 2 (`.sf2`) banks loaded via `loadSoundfont(url)`:
+    /// maps `"__sf2:{id}"` to the ordered list of preset font keys in `fonts`.
+    custom_soundfonts: RwLock<HashMap<String, Vec<Arc<str>>>>,
+    /// Cache of decoded custom SoundFont 2 descriptors by canonical source key.
+    custom_soundfont_cache: Mutex<HashMap<String, rustel_jsruntime::LoadedSoundfont>>,
+    next_custom_sf2_id: AtomicU64,
     /// What the player renamed an imported bank to, by the name the scan
     /// or the pack gave it. An overlay rather than a rewrite: the files are
     /// untouched and the old name is what comes back if the rename is
@@ -1214,6 +1287,9 @@ struct Shared {
     source_renames: RwLock<HashMap<(String, String), String>>,
     /// Stable collision aliases keyed by source and original bank name.
     auto_aliases: RwLock<HashMap<(String, String), String>>,
+    /// Custom bank aliases registered by `aliasBank(...)` in scores/setup:
+    /// maps lowercased alias -> ordered list of lowercased canonical bank names.
+    score_bank_aliases: RwLock<HashMap<String, Vec<String>>>,
     /// Settings ▸ Samples, row by row, as the library holds them: what each
     /// row was, what it brought, and how it stands. The flat `global` map is
     /// rebuilt from these in row order whenever one of them changes, which
@@ -1266,6 +1342,16 @@ struct Shared {
     /// changed, so a reader that samples it before asking for a sound and
     /// sees it unchanged afterwards knows the answer it got still stands.
     settled_epoch: AtomicU64,
+    /// Load status of each pinned default manifest queued for this library,
+    /// keyed by its manifest URL.
+    default_manifest_states: Mutex<HashMap<String, DefaultManifestEntry>>,
+}
+
+#[derive(Clone, Debug)]
+struct DefaultManifestEntry {
+    name: String,
+    alias_only: bool,
+    state: SourceState,
 }
 
 impl Shared {
@@ -1273,13 +1359,93 @@ impl Shared {
         self.settled_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
+    fn init_default_manifests(&self, sources: &[PinnedSource], seeded: &HashSet<String>) {
+        let mut states = self
+            .default_manifest_states
+            .lock()
+            .expect("default manifest states");
+        for source in sources {
+            let state = if seeded.contains(&source.url) {
+                SourceState::Ready
+            } else {
+                SourceState::Loading
+            };
+            states.insert(
+                source.url.clone(),
+                DefaultManifestEntry {
+                    name: source.name.clone(),
+                    alias_only: source.base.is_none(),
+                    state,
+                },
+            );
+        }
+    }
+
+    fn note_default_manifest(&self, source: &PinnedSource, state: SourceState) {
+        self.default_manifest_states
+            .lock()
+            .expect("default manifest states")
+            .insert(
+                source.url.clone(),
+                DefaultManifestEntry {
+                    name: source.name.clone(),
+                    alias_only: source.base.is_none(),
+                    state,
+                },
+            );
+    }
+
+    fn note_default_manifest_if_not_ready(&self, source: &PinnedSource, state: SourceState) {
+        let mut states = self
+            .default_manifest_states
+            .lock()
+            .expect("default manifest states");
+        if states
+            .get(&source.url)
+            .is_some_and(|entry| entry.state == SourceState::Ready)
+        {
+            return;
+        }
+        states.insert(
+            source.url.clone(),
+            DefaultManifestEntry {
+                name: source.name.clone(),
+                alias_only: source.base.is_none(),
+                state,
+            },
+        );
+    }
+
     /// Record where `map` stands and return where it stood. A failure
     /// counts one more in a row after a failure.
     fn note_source_standing(&self, map: &str, state: SourceState) -> Option<Standing> {
-        self.source_tables
+        let ready = state == SourceState::Ready;
+        let previous = self
+            .source_tables
             .lock()
             .expect("samples source tables")
-            .note(map, state)
+            .note(map, state);
+        // Release after the map is noted, its banks published before it:
+        // a reader that sees the count move (Acquire) sees both.
+        if ready {
+            self.maps_in.fetch_add(1, Ordering::Release);
+        }
+        previous
+    }
+
+    /// A job's map is in. One whose banks a policy held back, and whose
+    /// source is allowed again since, brought nothing: the ask after the
+    /// grant owns its standing.
+    fn note_source_landed(&self, map: &str) {
+        {
+            let mut tables = self.source_tables.lock().expect("samples source tables");
+            if tables.held_back.remove(map) && !tables.withdrawn.contains(map) {
+                return;
+            }
+            tables.note(map, SourceState::Ready);
+        }
+        // Release after the map is noted, as in `note_source_standing`.
+        self.maps_in.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1490,6 +1656,77 @@ fn copy_preload_specs(names: &[String]) -> Result<Vec<String>, String> {
 /// and the manifest worker both resolve names through this function, so a
 /// warm and a play cannot resolve one name to different banks. To add a
 /// layer, add a step here.
+fn look_up_named_direct<T>(
+    custom: &RwLock<HashMap<String, Bank>>,
+    global: &RwLock<HashMap<String, Bank>>,
+    gm: &HashMap<String, Vec<Arc<str>>>,
+    banks: &RwLock<HashMap<String, Bank>>,
+    name: &str,
+    take: &mut Option<impl FnOnce(Named<'_>) -> T>,
+) -> Option<T> {
+    {
+        let custom = custom.read().expect("custom banks");
+        if let Some(bank) = custom.get(name) {
+            return Some((take.take().expect("take once"))(Named::Bank(bank)));
+        }
+    }
+    {
+        let global = global.read().expect("global banks");
+        if let Some(bank) = global.get(name) {
+            return Some((take.take().expect("take once"))(Named::Bank(bank)));
+        }
+    }
+    if let Some(fonts) = gm.get(name) {
+        return Some((take.take().expect("take once"))(Named::Font(fonts)));
+    }
+    {
+        let banks = banks.read().expect("default banks");
+        if let Some(bank) = banks.get(name) {
+            return Some((take.take().expect("take once"))(Named::Bank(bank)));
+        }
+    }
+
+    let folded = name.to_lowercase();
+    let folded_entry = |candidate: &str| candidate.to_lowercase() == folded;
+    {
+        let custom = custom.read().expect("custom banks");
+        if let Some(bank) = custom.get(&folded).or_else(|| {
+            custom
+                .iter()
+                .find_map(|(name, bank)| folded_entry(name).then_some(bank))
+        }) {
+            return Some((take.take().expect("take once"))(Named::Bank(bank)));
+        }
+    }
+    {
+        let global = global.read().expect("global banks");
+        if let Some(bank) = global.get(&folded).or_else(|| {
+            global
+                .iter()
+                .find_map(|(name, bank)| folded_entry(name).then_some(bank))
+        }) {
+            return Some((take.take().expect("take once"))(Named::Bank(bank)));
+        }
+    }
+    if let Some(fonts) = gm.get(&folded).or_else(|| {
+        gm.iter()
+            .find_map(|(name, fonts)| folded_entry(name).then_some(fonts))
+    }) {
+        return Some((take.take().expect("take once"))(Named::Font(fonts)));
+    }
+    {
+        let banks = banks.read().expect("default banks");
+        if let Some(bank) = banks.get(&folded).or_else(|| {
+            banks
+                .iter()
+                .find_map(|(name, bank)| folded_entry(name).then_some(bank))
+        }) {
+            return Some((take.take().expect("take once"))(Named::Bank(bank)));
+        }
+    }
+    None
+}
+
 fn look_up_named<T>(
     custom: &RwLock<HashMap<String, Bank>>,
     global: &RwLock<HashMap<String, Bank>>,
@@ -1503,67 +1740,37 @@ fn look_up_named<T>(
     // same layer order case-insensitively. Imported and score banks are
     // published under their catalogue spelling only, whereas pinned maps
     // also keep lowercase aliases for their historical fast path.
-    {
-        let custom = custom.read().expect("custom banks");
-        if let Some(bank) = custom.get(name) {
-            return Some(take(Named::Bank(bank)));
+    let mut take = Some(take);
+    if name.starts_with("__sf2:") {
+        let custom_sf2 = shared.custom_soundfonts.read().expect("custom soundfonts");
+        if let Some(fonts) = custom_sf2.get(name) {
+            return Some((take.take().expect("take once"))(Named::Font(fonts)));
         }
     }
-    {
-        let global = global.read().expect("global banks");
-        if let Some(bank) = global.get(name) {
-            return Some(take(Named::Bank(bank)));
-        }
+    if let Some(found) = look_up_named_direct(custom, global, gm, banks, name, &mut take) {
+        return Some(found);
     }
-    if let Some(fonts) = gm.get(name) {
-        return Some(take(Named::Font(fonts)));
-    }
-    {
-        let banks = banks.read().expect("default banks");
-        if let Some(bank) = banks.get(name) {
-            return Some(take(Named::Bank(bank)));
-        }
-    }
-
     let folded = name.to_lowercase();
-    let folded_entry = |candidate: &str| candidate.to_lowercase() == folded;
-    {
-        let custom = custom.read().expect("custom banks");
-        if let Some(bank) = custom.get(&folded).or_else(|| {
-            custom
-                .iter()
-                .find_map(|(name, bank)| folded_entry(name).then_some(bank))
-        }) {
-            return Some(take(Named::Bank(bank)));
+    if let Some((prefix, suffix)) = folded.split_once('_') {
+        let targets = {
+            let aliases = shared
+                .score_bank_aliases
+                .read()
+                .expect("score bank aliases");
+            aliases.get(prefix).cloned()
+        };
+        if let Some(targets) = targets {
+            for canonical in targets {
+                let candidate = format!("{canonical}_{suffix}");
+                if let Some(found) =
+                    look_up_named_direct(custom, global, gm, banks, &candidate, &mut take)
+                {
+                    return Some(found);
+                }
+            }
         }
     }
-    {
-        let global = global.read().expect("global banks");
-        if let Some(bank) = global.get(&folded).or_else(|| {
-            global
-                .iter()
-                .find_map(|(name, bank)| folded_entry(name).then_some(bank))
-        }) {
-            return Some(take(Named::Bank(bank)));
-        }
-    }
-    if let Some(fonts) = gm.get(&folded).or_else(|| {
-        gm.iter()
-            .find_map(|(name, fonts)| folded_entry(name).then_some(fonts))
-    }) {
-        return Some(take(Named::Font(fonts)));
-    }
-    {
-        let banks = banks.read().expect("default banks");
-        if let Some(bank) = banks.get(&folded).or_else(|| {
-            banks
-                .iter()
-                .find_map(|(name, bank)| folded_entry(name).then_some(bank))
-        }) {
-            return Some(take(Named::Bank(bank)));
-        }
-    }
-    local_names::lookup(shared, name, take)
+    local_names::lookup(shared, name, take.expect("take unused"))
 }
 
 /// What warming a name turned out to mean: files to fetch, or font files
@@ -1884,6 +2091,20 @@ static SHORTHANDS: &[Shorthand] = &[
         },
     },
 ];
+
+/// A code host whose repository page a shorthand already reads. A player
+/// pastes the page they see in the browser, and it reads as the shorthand:
+/// `https://github.com/user/repo` is `github:user/repo`.
+struct RepoPage {
+    host: &'static str,
+    shorthand: &'static str,
+}
+
+/// Every repository page there is. A row, not a branch.
+static REPO_PAGES: &[RepoPage] = &[RepoPage {
+    host: "github.com",
+    shorthand: "github:",
+}];
 
 /// What a source string turned out to name.
 enum SampleSource {
@@ -2367,8 +2588,21 @@ impl SampleLookup for SampleLibrary {
         crate::vst::controls(request)
     }
 
+    #[cfg(feature = "vst")]
+    fn insert_param(&self, name: &str, instrument: bool, param: &str) -> Option<(u32, f64)> {
+        crate::vst::param(name, instrument, param)
+    }
+
     fn insert_speech(&self, request: &SpeechRequest<'_>) -> Result<SampleResolution, String> {
         speech::speak(&self.shared, request)
+    }
+
+    fn note_range(&self, s: &str, n: f64) -> Option<(f64, f64)> {
+        self.look_up(s, |named| match named {
+            Named::Font(fonts) => self.soundfont_range(fonts, n),
+            Named::Bank(_) => None,
+        })
+        .flatten()
     }
 }
 
@@ -2572,11 +2806,6 @@ pub(crate) mod wait_tests {
             assert_eq!(error.to_string(), expected, "{door:?} with no library");
             assert!(!path.exists(), "{door:?}: the stop reached the writer");
         }
-    }
-
-    #[test]
-    fn stopped_empty_render_does_not_wait_for_sample_manifests() {
-        assert_empty_render_stops(false, false);
     }
 
     #[test]

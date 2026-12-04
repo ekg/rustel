@@ -28,22 +28,6 @@ pub(super) fn console_call<'js>(
     }
 }
 
-pub(super) fn resolved_undefined<'js>(
-    ctx: Ctx<'js>,
-    _args: rquickjs::function::Rest<rquickjs::Value<'js>>,
-) -> rquickjs::Result<rquickjs::Promise<'js>> {
-    let (promise, resolve, _) = rquickjs::Promise::new(&ctx)?;
-    resolve.call::<_, ()>((rquickjs::Value::new_undefined(ctx),))?;
-    Ok(promise)
-}
-
-pub(super) fn empty_object<'js>(
-    ctx: Ctx<'js>,
-    _args: rquickjs::function::Rest<rquickjs::Value<'js>>,
-) -> rquickjs::Result<rquickjs::Object<'js>> {
-    rquickjs::Object::new(ctx)
-}
-
 pub(super) fn filter_callback<'js>(
     ctx: Ctx<'js>,
     this: rquickjs::function::This<rquickjs::Class<'js, NativePatternWrapper<'js>>>,
@@ -193,7 +177,7 @@ pub(super) fn draw_line<'js>(
             let matches: Vec<&rustel_core::Hap> = haps
                 .iter()
                 .filter(|hap| {
-                    hap.whole
+                    hap.whole()
                         .is_some_and(|whole| whole.begin <= slot_begin && whole.end >= slot_end)
                 })
                 .collect();
@@ -202,7 +186,7 @@ pub(super) fn draw_line<'js>(
             }
             for (index, line) in lines.iter_mut().enumerate() {
                 match matches.get(index) {
-                    Some(hap) if hap.whole.is_some_and(|whole| whole.begin == slot_begin) => {
+                    Some(hap) if hap.whole().is_some_and(|whole| whole.begin == slot_begin) => {
                         line.push_str(&hap.value.show());
                     }
                     Some(_) => line.push('-'),

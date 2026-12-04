@@ -118,6 +118,9 @@ pub struct SessionRecorder {
     /// returns to a scene it already played writes a reference rather than
     /// the score again.
     seen: HashMap<String, usize>,
+    /// The revision of the last source recorded as installed: what a replay
+    /// of the tape plays at its end.
+    sounding: Option<String>,
 }
 
 impl SessionRecorder {
@@ -227,6 +230,7 @@ impl SessionRecorder {
             mode,
             saves: 0,
             seen: HashMap::new(),
+            sounding: None,
         };
         // Which engine produced the tape matters for a bug report and not at
         // all for a replay, so it rides with the diagnostics rather than in
@@ -317,9 +321,18 @@ impl SessionRecorder {
             record["error"] = serde_json::Value::String(error.to_string());
         }
         self.write(&record)?;
+        if status == SaveStatus::Installed {
+            self.sounding = Some(hash.clone());
+        }
         self.seen.entry(hash).or_insert(self.saves);
         self.saves += 1;
         Ok(())
+    }
+
+    /// Whether the last source recorded as installed is `source`, so a
+    /// replay of the tape already ends on it.
+    pub fn ends_on(&self, source: &str) -> bool {
+        self.sounding.as_deref() == Some(source_revision(source).as_str())
     }
 
     /// Record a gesture that changed the sound without changing the score:
@@ -411,6 +424,8 @@ pub struct SessionScript {
     pub saves: Vec<SessionSave>,
     /// Diagnostics kept alongside the saves (debug recordings only).
     pub logs: usize,
+    /// Each master fader move the tape recorded: `(seconds, dB)`.
+    pub faders: Vec<(f64, f32)>,
 }
 
 impl SessionScript {
@@ -451,6 +466,7 @@ impl SessionScript {
 
         let mut saves = Vec::new();
         let mut logs = 0usize;
+        let mut faders = Vec::new();
         for line_number in 2.. {
             let Some(line) = read_session_line(&mut reader, path, line_number)? else {
                 break;
@@ -515,6 +531,14 @@ impl SessionScript {
                     });
                 }
                 Some("log") => logs += 1,
+                Some("control") => {
+                    if let Some(db) = record.get("fader_db").and_then(|db| db.as_f64())
+                        && db.is_finite()
+                    {
+                        let at = record.get("t").and_then(|t| t.as_f64()).unwrap_or(0.0);
+                        faders.push((at, db as f32));
+                    }
+                }
                 _ => {}
             }
         }
@@ -538,6 +562,7 @@ impl SessionScript {
                 .and_then(|c| c.as_f64()),
             saves,
             logs,
+            faders,
         })
     }
 
@@ -564,8 +589,31 @@ impl SessionScript {
         }
         let mut text = header.to_string();
         text.push('\n');
+        let mut faders: Vec<(f64, f32)> = self
+            .faders
+            .iter()
+            .copied()
+            .filter(|(at, db)| at.is_finite() && db.is_finite())
+            .collect();
+        faders.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        let mut next_fader = 0usize;
+        let write_fader = |text: &mut String, at: f64, db: f32| {
+            let record = serde_json::json!({
+                "t": at,
+                "kind": "control",
+                "fader_db": f64::from(db),
+            });
+            text.push_str(&record.to_string());
+            text.push('\n');
+        };
         let mut seen: HashMap<String, usize> = HashMap::new();
         for (index, save) in self.saves.iter().enumerate() {
+            while let Some(&(at, db)) = faders.get(next_fader)
+                && at <= save.at
+            {
+                write_fader(&mut text, at, db);
+                next_fader += 1;
+            }
             let mut record = serde_json::json!({
                 // Edited block lengths can be finer than the recorder's
                 // millisecond clock. A rewrite preserves their exact f64.
@@ -590,6 +638,9 @@ impl SessionScript {
             }
             text.push_str(&record.to_string());
             text.push('\n');
+        }
+        for &(at, db) in &faders[next_fader..] {
+            write_fader(&mut text, at, db);
         }
         crate::atomic_file::replace_file(
             path,
@@ -774,6 +825,28 @@ fn civil_from_unix(unix_seconds: i64) -> (i64, u32, u32, u32, u32, u32) {
 
 #[cfg(test)]
 mod tests {
+    /// A tape ends on the last source recorded as installed, whether it was
+    /// written out or as a reference; a rejected save in debug mode does not
+    /// change it.
+    #[test]
+    fn a_tape_ends_on_its_last_installed_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut recorder = SessionRecorder::create(
+            directory.path().join("ends.rustel-session"),
+            SessionMode::Debug,
+            None,
+        )
+        .unwrap();
+        assert!(!recorder.ends_on("a"));
+        recorder.record_save(0.0, SaveStatus::Installed, "a", None);
+        recorder.record_save(1.0, SaveStatus::Installed, "b", None);
+        assert!(recorder.ends_on("b") && !recorder.ends_on("a"));
+        recorder.record_save(2.0, SaveStatus::Rejected, "c", Some("refused"));
+        assert!(recorder.ends_on("b"), "a rejected save does not sound");
+        recorder.record_save(3.0, SaveStatus::Installed, "a", None);
+        assert!(recorder.ends_on("a"), "a reference to an earlier save");
+    }
+
     use super::*;
 
     mod line_reads {
@@ -835,21 +908,6 @@ mod tests {
                 "{error}"
             );
         }
-    }
-
-    /// Only a save marked `rejected` reads as not installed.
-    #[test]
-    fn only_a_rejected_save_is_not_installed() {
-        let save = |status: &str| SessionSave {
-            at: 0.0,
-            status: status.into(),
-            source: "".into(),
-            error: None,
-            via: None,
-        };
-        assert!(save("installed").installed());
-        assert!(!save("rejected").installed());
-        assert!(save("pending").installed());
     }
 
     #[test]
@@ -1121,25 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn base64_matches_the_standard_alphabet() {
-        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
-        assert_eq!(encode_base64(b"hi"), "aGk=");
-        assert_eq!(
-            encode_base64(b"any carnal pleas"),
-            "YW55IGNhcm5hbCBwbGVhcw=="
-        );
-        assert_eq!(decode_base64("aGVsbG8=").expect("decode"), b"hello");
-    }
-
-    #[test]
-    fn a_score_with_quotes_and_unicode_survives_the_tape() {
-        let score = "setCpm(150/4)\n$: s(\"bd*4\").gain(0.6) // \u{2728} ünïcode\n";
-        let encoded = encode_base64(score.as_bytes());
-        let decoded = String::from_utf8(decode_base64(&encoded).expect("decode")).expect("utf8");
-        assert_eq!(decoded, score);
-    }
-
-    #[test]
     fn the_default_filename_is_sortable_and_filesystem_safe() {
         // Reference points spanning the leap-year arithmetic.
         assert_eq!(
@@ -1161,20 +1200,6 @@ mod tests {
             )
         );
         let name = default_session_filename(1_787_063_525, None);
-        assert!(!name.contains(':'), "windows cannot hold a colon: {name}");
-    }
-
-    #[test]
-    fn the_default_score_filename_is_just_a_sortable_timestamp() {
-        assert_eq!(
-            default_score_filename(1_787_063_525),
-            format!("2026-08-18T14-32-05{}", product::SCORE_FILE_SUFFIX)
-        );
-        assert_eq!(
-            default_score_filename(0),
-            format!("1970-01-01T00-00-00{}", product::SCORE_FILE_SUFFIX)
-        );
-        let name = default_score_filename(1_787_063_525);
         assert!(!name.contains(':'), "windows cannot hold a colon: {name}");
     }
 

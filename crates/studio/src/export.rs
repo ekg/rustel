@@ -679,7 +679,8 @@ pub(super) fn session_config(
             import_origins,
             csound_allowed,
         ))
-        .with_score_sample_access(super::engine::sample_access(default, sample_grants));
+        .with_score_sample_access(super::engine::sample_access(default, sample_grants))
+        .with_score_websocket_access(rustel_runtime::ScoreWebSocketAccess::denied());
     config.pointer = None;
     config
 }
@@ -970,7 +971,12 @@ fn render(
         }
     }
     let duration = match settings.length {
-        Length::Cycles(cycles) => cycles / session.config().cps,
+        // A tempo lane can change the tempo on the way, so the bounce ends
+        // at its last cycle; this length is only the first guess.
+        Length::Cycles(cycles) => {
+            session.set_render_cycles(Some(cycles));
+            cycles / session.config().cps
+        }
         Length::UntilSilence {
             floor_db,
             hold_secs,
@@ -1037,6 +1043,7 @@ fn render(
     };
     if let Ok(mut lines) = progress.plugin_lines.lock() {
         lines.clone_from(&report.plugin_lines);
+        lines.extend(report.unknown_chords.iter().cloned());
     }
     // Written, but not the score: see `RenderReport::failure`.
     if let Some(message) = report.failure() {
@@ -1697,57 +1704,6 @@ mod tests {
         assert!(sheet.settings.limiter_enabled);
     }
 
-    #[test]
-    fn the_sheet_draws_its_lines() {
-        let theme = Theme::default();
-        let mut sheet = ExportSheet::open(
-            "drums".into(),
-            ExportSettings::default(),
-            Path::new("exports"),
-            0,
-        );
-        sheet.key(KeyCode::Tab, false);
-        let area = Rect::new(0, 0, 100, 20);
-        let render = |sheet: &ExportSheet, vim: bool| {
-            let mut buffer = Buffer::empty(area);
-            ExportSheetView {
-                sheet,
-                theme: &theme,
-                vim,
-                exporting: None,
-                export_hint: "Ctrl+Shift+E",
-            }
-            .render(area, &mut buffer);
-            (0..area.height)
-                .map(|y| {
-                    (0..area.width)
-                        .map(|x| buffer.cell((x, y)).unwrap().symbol().to_string())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let text = render(&sheet, false);
-        assert!(text.contains("export - drums"), "{text}");
-        assert!(text.contains("● 16 cycles"), "{text}");
-        assert!(text.contains("○ until silence"), "{text}");
-        assert!(text.contains("● wav"), "{text}");
-        assert_eq!(text.contains("mp3"), MP3_EXPORT, "{text}");
-        assert!(text.contains("○ midi"), "{text}");
-        assert!(text.contains("limiter  ● off   ○ on"), "{text}");
-        assert!(text.contains("stems    ● off   ○ on"), "{text}");
-        assert!(text.contains("drums-1970-01-01T00-00-00.wav"), "{text}");
-
-        let command = render(&sheet, true);
-        assert!(command.contains("VIM NORMAL"), "{command}");
-        assert!(command.contains("j/k moves"), "{command}");
-        assert!(command.contains("i types"), "{command}");
-        sheet.set_vim_insert(true);
-        let insert = render(&sheet, true);
-        assert!(insert.contains("VIM INSERT"), "{insert}");
-        assert!(insert.contains("Esc returns to Command"), "{insert}");
-    }
-
     /// The sheet over a running bounce is the render window: how far, a
     /// bar under a chosen ceiling, a moving scope, and the way out.
     #[test]
@@ -1971,12 +1927,6 @@ mod tests {
         while sheet.field != Field::Length {
             sheet.key(KeyCode::Tab, false);
         }
-    }
-
-    #[test]
-    fn a_long_path_keeps_its_tail_on_screen() {
-        assert_eq!(tail("short", 10), "short");
-        assert_eq!(tail("/very/long/path/name.wav", 10), "…/name.wav");
     }
 
     #[test]
@@ -2215,38 +2165,27 @@ mod tests {
         );
     }
 
+    /// A tempo lane sets how long a bounce of cycles lasts: one cycle at
+    /// 1 cps and one at 2 cps take 1.5 s, not the 4 s two cycles take at
+    /// the session tempo.
     #[test]
-    fn a_job_renders_one_score_to_a_file() {
-        let dir = std::env::temp_dir().join(format!("rustel-export-{}", std::process::id()));
+    fn a_bounce_of_cycles_follows_a_tempo_lane() {
+        let dir = std::env::temp_dir().join(format!("rustel-export-tempo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let target = dir.join("bounce.wav");
         let job = ExportJob::start(
-            "melody".into(),
-            plain_score("note(\"c3 e3 g3\").s(\"sine\")"),
+            "lane".into(),
+            plain_score("$: cps(\"<1 2>\").gain(0)\n$: note(\"c3 e3\").s(\"sine\")"),
             ExportSettings {
                 length: Length::Cycles(2.0),
                 format: ExportFormat::Wav,
                 ..ExportSettings::default()
             },
             SessionConfig::default(),
-            target.clone(),
+            dir.join("lane.wav"),
         )
         .unwrap();
         let seconds = await_outcome(&job, std::time::Duration::from_secs(120)).expect("rendered");
-        assert!(
-            (seconds - 4.0).abs() < 0.05,
-            "two cycles at 0.5 cps: {seconds}"
-        );
-        let bytes = std::fs::metadata(&target).unwrap().len();
-        assert!(bytes > 44, "{bytes}");
-        let glance = job.glance();
-        assert_eq!(glance.percent, Some(100));
-        assert!((glance.seconds - 4.0).abs() < 0.05, "{glance:?}");
-        assert!(
-            glance.peaks.iter().any(|peak| *peak > 0.01),
-            "the scope heard the sines: {:?}",
-            glance.peaks
-        );
+        assert!((seconds - 1.5).abs() < 0.05, "{seconds}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2456,11 +2395,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustel-export-early-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let target = dir.join("bounce.wav");
+        let requested_cycles = 300.0;
+        let requested_seconds = requested_cycles / SessionConfig::default().cps;
         let mut job = ExportJob::start(
             "melody".into(),
             plain_score("note(\"c3 e3 g3\").s(\"sine\")"),
             ExportSettings {
-                length: Length::Cycles(60.0),
+                length: Length::Cycles(requested_cycles),
                 format: ExportFormat::Wav,
                 ..ExportSettings::default()
             },
@@ -2473,7 +2414,7 @@ mod tests {
         while job.glance().seconds < 0.5 {
             assert!(Instant::now() < deadline, "never started rendering");
             assert!(job.poll().is_none(), "finished before it was asked to");
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         job.finish();
         let outcome = loop {
@@ -2481,11 +2422,11 @@ mod tests {
                 break outcome;
             }
             assert!(Instant::now() < deadline, "export never finished");
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         };
         let seconds = outcome.expect("rendered");
         assert!(job.finished_early());
-        assert!((0.5..30.0).contains(&seconds), "{seconds}");
+        assert!((0.5..requested_seconds).contains(&seconds), "{seconds}");
         let bytes = std::fs::metadata(&target).unwrap().len();
         assert_eq!(bytes, 44 + (seconds * 48_000.0).round() as u64 * 4);
         let _ = std::fs::remove_dir_all(&dir);

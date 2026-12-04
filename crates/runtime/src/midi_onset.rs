@@ -91,6 +91,9 @@ fn midi_command(map: &serde_json::Map<String, serde_json::Value>) -> Option<Stri
 /// Borrow the route named by one onset without cloning an attacker-controlled
 /// score string. Numeric selectors are formatted into a small owned value.
 pub fn midi_route(onset: &OnsetEventJson) -> Option<Cow<'_, str>> {
+    if onset.is_group_update() {
+        return None;
+    }
     let map = object(&onset.value)?;
     match map.get("midiport")? {
         serde_json::Value::String(port) => Some(Cow::Borrowed(port)),
@@ -337,13 +340,18 @@ mod tests {
             cps: None,
             value: ValueJson::Raw(value),
             value_show: String::new(),
+            non_finite_pitch: None,
             log_line: None,
+            suppress_local_audio: false,
+            is_part_update: false,
         }
     }
 
     #[test]
     fn a_hap_without_a_port_is_not_a_midi_hap() {
         assert!(midi_onset(&onset(serde_json::json!({ "note": 60, "s": "bd" }))).is_none());
+        let update = serde_json::json!({ "midiport": "x", "dough": "update_group" });
+        assert!(midi_onset(&onset(update)).is_none());
     }
 
     #[test]

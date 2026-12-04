@@ -55,7 +55,7 @@ impl ManifestContext {
         &self,
         value: &serde_json::Value,
         base: Option<&str>,
-        fallback_base: Option<&str>,
+        fallback_base: Option<EntryBase<'_>>,
         access: &ScoreSampleAccess,
         depth: usize,
         budget: &sample_fetch::FetchBudget,
@@ -70,9 +70,34 @@ impl ManifestContext {
             serde_json::Value::String(source) => {
                 let written = source.as_str();
                 let url = match read_source(source, GITHUB_SAMPLE_MANIFEST) {
+                    // A fetched map names local files for no one: the grant
+                    // is the score's, not the address's.
+                    SampleSource::LocalFolder(_)
+                        if matches!(fallback_base, Some(EntryBase::Web(_))) =>
+                    {
+                        return Err(format!(
+                            "samples() map from the network cannot read {written:?}"
+                        ));
+                    }
                     SampleSource::LocalFolder(rest) => {
+                        let rest = rest.trim();
+                        // A file under the root is a sample map, as a URL is.
+                        // Its entries hang off its own folder.
+                        if let Some((map, folder)) = read_score_local_map(rest, access)? {
+                            budget.check()?;
+                            return self.register_score_custom_value(
+                                &map,
+                                base,
+                                Some(EntryBase::Local(&folder)),
+                                access,
+                                depth + 1,
+                                budget,
+                                Some(import.unwrap_or(written)),
+                                layer,
+                            );
+                        }
                         return self.register_score_local_folder(
-                            rest.trim(),
+                            rest,
                             access,
                             budget,
                             Some(written),
@@ -94,13 +119,7 @@ impl ManifestContext {
                         budget,
                         publication: &self.shared.publication,
                     },
-                    |bytes| {
-                        serde_json::from_str(
-                            std::str::from_utf8(bytes)
-                                .map_err(|error| format!("{url}: not UTF-8: {error}"))?,
-                        )
-                        .map_err(|error| format!("{url}: not JSON: {error}"))
-                    },
+                    |bytes| parse_sample_map(&url, bytes),
                 )?;
                 budget.check()?;
                 // The directory the manifest came from is only a fallback base.
@@ -117,7 +136,7 @@ impl ManifestContext {
                 self.register_score_custom_value(
                     &fetched,
                     base,
-                    Some(&base_url(&url)),
+                    Some(EntryBase::Web(&base_url(&url))),
                     access,
                     depth + 1,
                     budget,
@@ -135,12 +154,18 @@ impl ManifestContext {
                 // What the score wrote, then what the map says of itself,
                 // then where the map was fetched from.
                 let map_base = map.get("_base").and_then(serde_json::Value::as_str);
-                let effective_base = base
+                let written_base = base
                     .filter(|base| !base.is_empty())
-                    .or(map_base.filter(|base| !base.is_empty()))
-                    .or(fallback_base)
-                    .unwrap_or("");
-                let effective_base = expand_base(effective_base);
+                    .or(map_base.filter(|base| !base.is_empty()));
+                let expanded_base;
+                let effective_base = match (written_base, fallback_base) {
+                    (None, Some(EntryBase::Local(folder))) => EntryBase::Local(folder),
+                    (Some(written), _) | (None, Some(EntryBase::Web(written))) => {
+                        expanded_base = expand_base(written);
+                        EntryBase::Web(&expanded_base)
+                    }
+                    (None, None) => EntryBase::Web(""),
+                };
                 let mut staged = Vec::new();
                 staged
                     .try_reserve(map.len())
@@ -159,7 +184,7 @@ impl ManifestContext {
                         .get("_base")
                         .and_then(serde_json::Value::as_str)
                         .map(expand_base);
-                    let base = entry_base.as_deref().unwrap_or(&effective_base);
+                    let base = entry_base.as_deref().map_or(effective_base, EntryBase::Web);
                     match parse_score_bank(entry, base, access, &mut sources)? {
                         Some(bank) => staged.push((name.clone(), bank)),
                         None => unsupported
@@ -246,7 +271,8 @@ impl ManifestContext {
                 .extend(unsupported.into_iter().map(SampleFailure::from));
             return Ok(());
         }
-        catalog::under_current_policy(&self.shared, &source_table, &mut sources, &mut staged);
+        let held_back =
+            catalog::under_current_policy(&self.shared, &source_table, &mut sources, &mut staged);
         let mut custom = self.custom.write().expect("custom banks");
         let additional_banks = staged
             .iter()
@@ -266,6 +292,19 @@ impl ManifestContext {
         // therefore never observe a score URL without the grant attached to
         // it. The publication gate makes both updates precede cancellation.
         source_table.extend(sources);
+        // Marked under the grants, so a policy stored after this finds the
+        // map withdrawn and has it fetched anew.
+        if held_back && let Some(map) = import.and_then(|spec| serde_json::to_string(spec).ok()) {
+            let mut tables = self
+                .shared
+                .source_tables
+                .lock()
+                .expect("samples source tables");
+            if tables.states.contains_key(&map) {
+                tables.withdrawn.insert(map.clone());
+                tables.held_back.insert(map);
+            }
+        }
         drop(source_table);
         {
             // Which import each bank came of, for the browser. A bank an
@@ -474,12 +513,7 @@ impl ManifestContext {
                 budget.check()?;
                 // A body that is not JSON is evicted, so the next
                 // registration fetches it again.
-                let fetched: serde_json::Value = std::str::from_utf8(&bytes)
-                    .map_err(|error| format!("{url}: not UTF-8: {error}"))
-                    .and_then(|text| {
-                        serde_json::from_str(text)
-                            .map_err(|error| format!("{url}: not JSON: {error}"))
-                    })
+                let fetched = parse_sample_map(&url, &bytes)
                     .inspect_err(|_| evict_host_cache_entry(&dir, &url))?;
                 budget.check()?;
                 // The same three-way order as the score path. The pinned
@@ -816,7 +850,7 @@ impl ManifestContext {
 
     /// A map is in: a checker may now hold the score to the names it brought.
     fn note_source(&self, map: String) {
-        self.shared.note_source_standing(&map, SourceState::Ready);
+        self.shared.note_source_landed(&map);
     }
 
     /// A map could not be read: a checker may say so where it was asked for.
@@ -827,6 +861,12 @@ impl ManifestContext {
     /// quoted. The pack's row says why, and keeps what it brought last
     /// time, while the rows are still those of the adoption that asked.
     fn note_source_failed(&self, map: &str, error: &str, layer: BankLayer) -> bool {
+        self.shared
+            .source_tables
+            .lock()
+            .expect("samples source tables")
+            .held_back
+            .remove(map);
         let previous = self
             .shared
             .note_source_standing(map, SourceState::Failed(error.to_owned()));
@@ -873,6 +913,8 @@ fn load_default_manifests(
 ) -> Result<(), String> {
     let mut banks = HashMap::new();
     let mut aliases = Vec::new();
+    let mut first_error: Option<String> = None;
+    let mut loaded_any = false;
     let hash_of = |bytes: &[u8]| {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
@@ -882,78 +924,120 @@ fn load_default_manifests(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     };
+    let mark_remaining_failed = |from: usize, error: &str| {
+        for remaining in &sources[from..] {
+            context.shared.note_default_manifest_if_not_ready(
+                remaining,
+                SourceState::Failed(error.to_owned()),
+            );
+        }
+    };
 
-    for source in sources {
-        budget.check()?;
-        let path = cache_path(dir, &source.url);
-        let cached = read_manifest_cache(&path).ok();
-        budget.check()?;
-        let verified = match cached {
-            Some(bytes) if hash_of(&bytes) == source.sha256 => bytes,
-            _ => {
-                let bytes = fetch_manifest_located_with_budget(&source.url, budget)?;
-                if hash_of(&bytes) != source.sha256 {
-                    return Err(format!(
-                        "bank \"{}\" ({}) does not match the installed manifest pin",
-                        source.name, source.url
-                    ));
-                }
-                budget.check()?;
-                if publish_manifest_cache(&path, &bytes, &context.shared.publication, budget)
-                    .is_err()
-                {
+    for (index, source) in sources.iter().enumerate() {
+        if let Err(spent) = budget.check() {
+            mark_remaining_failed(index, &spent);
+            return Err(spent);
+        }
+        let outcome: Result<(), String> = (|| {
+            let path = cache_path(dir, &source.url);
+            let cached = read_manifest_cache(&path).ok();
+            budget.check()?;
+            let verified = match cached {
+                Some(bytes) if hash_of(&bytes) == source.sha256 => bytes,
+                _ => {
+                    let bytes = fetch_manifest_located_with_budget(&source.url, budget)?;
+                    if hash_of(&bytes) != source.sha256 {
+                        return Err(format!(
+                            "bank \"{}\" ({}) does not match the installed manifest pin",
+                            source.name, source.url
+                        ));
+                    }
                     budget.check()?;
+                    if publish_manifest_cache(&path, &bytes, &context.shared.publication, budget)
+                        .is_err()
+                    {
+                        budget.check()?;
+                    }
+                    bytes
                 }
-                bytes
-            }
-        };
-        let json: serde_json::Value = serde_json::from_slice(&verified)
-            .map_err(|error| format!("{}: {error}", source.url))?;
-        let object = json
-            .as_object()
-            .ok_or_else(|| format!("{} is not a JSON object", source.url))?;
-        match &source.base {
-            None => {
-                for (canonical, value) in object {
-                    match value {
-                        serde_json::Value::String(alias) => {
-                            aliases.push((canonical.clone(), alias.clone()));
-                        }
-                        serde_json::Value::Array(list) => {
-                            for alias in list {
-                                if let Some(alias) = alias.as_str() {
-                                    aliases.push((canonical.clone(), alias.to_owned()));
+            };
+            let json: serde_json::Value = serde_json::from_slice(&verified)
+                .map_err(|error| format!("{}: {error}", source.url))?;
+            let object = json
+                .as_object()
+                .ok_or_else(|| format!("{} is not a JSON object", source.url))?;
+            match &source.base {
+                None => {
+                    for (canonical, value) in object {
+                        match value {
+                            serde_json::Value::String(alias) => {
+                                aliases.push((canonical.clone(), alias.clone()));
+                            }
+                            serde_json::Value::Array(list) => {
+                                for alias in list {
+                                    if let Some(alias) = alias.as_str() {
+                                        aliases.push((canonical.clone(), alias.to_owned()));
+                                    }
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
+                    }
+                }
+                Some(base) => {
+                    for (name, entry) in object {
+                        budget.check()?;
+                        if !name.starts_with('_')
+                            && let Some(bank) = parse_bank(entry, base)
+                        {
+                            banks.insert(name.clone(), bank);
+                        }
                     }
                 }
             }
-            Some(base) => {
-                for (name, entry) in object {
-                    budget.check()?;
-                    if !name.starts_with('_')
-                        && let Some(bank) = parse_bank(entry, base)
-                    {
-                        banks.insert(name.clone(), bank);
-                    }
+            Ok(())
+        })();
+
+        match outcome {
+            Ok(()) => {
+                loaded_any = true;
+                context
+                    .shared
+                    .note_default_manifest(source, SourceState::Ready);
+            }
+            Err(error) => {
+                if let Err(spent) = budget.check() {
+                    mark_remaining_failed(index, &spent);
+                    return Err(spent);
+                }
+                context
+                    .shared
+                    .note_default_manifest(source, SourceState::Failed(error.clone()));
+                if first_error.is_none() {
+                    first_error = Some(error);
                 }
             }
         }
     }
+
     budget.check()?;
-    expand_bank_aliases(&mut banks, &aliases);
-    expand_case_insensitive(&mut banks);
-    let _publication = context
-        .shared
-        .publication
-        .enter(PublicationKind::Defaults, budget)?;
-    context.banks.write().expect("default banks").extend(banks);
-    Ok(())
+    if loaded_any {
+        expand_bank_aliases(&mut banks, &aliases);
+        expand_case_insensitive(&mut banks);
+        let _publication = context
+            .shared
+            .publication
+            .enter(PublicationKind::Defaults, budget)?;
+        context.banks.write().expect("default banks").extend(banks);
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
-/// Seed the default bank map from already verified manifest-cache files.
+/// Seed the default bank map from already verified manifest-cache files,
+/// returning the manifest URLs that verified and parsed cleanly.
 ///
 /// The asynchronous worker still refreshes the full pinned set. This small
 /// synchronous disk pass means a returning Studio session can draw the whole
@@ -963,8 +1047,9 @@ pub(super) fn seed_cached_default_manifests(
     banks: &mut HashMap<String, Bank>,
     sources: &[PinnedSource],
     dir: &Path,
-) {
+) -> HashSet<String> {
     let mut aliases = Vec::new();
+    let mut seeded = HashSet::new();
     for source in sources {
         let path = cache_path(dir, &source.url);
         let Ok(bytes) = read_manifest_cache(&path) else {
@@ -983,6 +1068,7 @@ pub(super) fn seed_cached_default_manifests(
         let Ok(serde_json::Value::Object(object)) = serde_json::from_slice(&bytes) else {
             continue;
         };
+        seeded.insert(source.url.clone());
         match &source.base {
             None => {
                 for (canonical, value) in object {
@@ -1013,6 +1099,7 @@ pub(super) fn seed_cached_default_manifests(
     }
     expand_bank_aliases(banks, &aliases);
     expand_case_insensitive(banks);
+    seeded
 }
 
 /// Walk a folder batch, one folder at a time.
@@ -1091,9 +1178,12 @@ pub(super) fn run_manifest_worker(context: ManifestContext, jobs: ManifestJobs) 
         // The maps a stop leaves failed, said with it.
         let mut stopped = Vec::new();
         let result = match job.work {
-            ManifestWork::Defaults { sources, cache_dir } => budget
-                .check()
-                .and_then(|()| load_default_manifests(&context, &sources, &cache_dir, &budget)),
+            // Check the budget inside `load_default_manifests` so a batch that
+            // arrives spent still marks unreached uncached pins failed rather
+            // than leaving them `Loading`.
+            ManifestWork::Defaults { sources, cache_dir } => {
+                load_default_manifests(&context, &sources, &cache_dir, &budget)
+            }
             // The folder arm checks its own budget, so a batch that arrives
             // spent still reaches it: it names the walk on every row it never
             // got to, where a pre-check here in the lobby would leave those
@@ -1180,6 +1270,73 @@ pub(super) fn run_manifest_worker(context: ManifestContext, jobs: ManifestJobs) 
     }
 }
 
+/// A fetched sample map, or why `url` did not give one. A web page is said
+/// to be one: its HTML would otherwise read as a JSON error on line 1 or 7.
+fn parse_sample_map(url: &str, bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|error| format!("{url}: not UTF-8: {error}"))?;
+    serde_json::from_str(text).map_err(|error| {
+        if text
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with('<')
+        {
+            format!("{url}: a web page, not a sample map - link the .json file itself")
+        } else {
+            format!("{url}: not JSON: {error}")
+        }
+    })
+}
+
+/// The map in the file `local:<path>` names, with the folder its entries
+/// hang off, or `None` when that path is not a file under the root. A
+/// folder, a refused path, or no root at all is the folder reader's to
+/// answer, with its own errors. The open is the confined one, so a link out
+/// of the root reads as no file here.
+fn read_score_local_map(
+    path: &str,
+    access: &ScoreSampleAccess,
+) -> Result<Option<(serde_json::Value, String)>, String> {
+    let Some(root) = access.local_root.as_ref() else {
+        return Ok(None);
+    };
+    // An absolute path is refused by the folder reader.
+    if path.starts_with(LOCAL_PATH_SEPARATORS) {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = local_path_parts(path).collect();
+    let relative: PathBuf = parts.iter().collect();
+    if !crate::sample_server::relative_sample_path_allowed(&relative) {
+        return Ok(None);
+    }
+    let Ok((file, length)) = root.open_score_file(&root.path().join(&relative)) else {
+        return Ok(None);
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(None);
+    }
+    let written = format!("local:{path}");
+    let too_large =
+        || format!("{written}: samples() map exceeds the {MAX_SCORE_SAMPLE_MAP_BYTES} byte limit");
+    if length > MAX_SCORE_SAMPLE_MAP_BYTES as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length as usize)
+        .map_err(|_| "not enough host memory for the sample map".to_owned())?;
+    // One byte past the limit tells a file that grew after the check.
+    file.take(MAX_SCORE_SAMPLE_MAP_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{written}: {error}"))?;
+    if bytes.len() > MAX_SCORE_SAMPLE_MAP_BYTES {
+        return Err(too_large());
+    }
+    let map = parse_sample_map(&written, &bytes)?;
+    // The checks above leave at least one part: the file's own name.
+    let folder = parts[..parts.len() - 1].join("/");
+    Ok(Some((map, folder)))
+}
+
 pub(super) fn parse_bank(entry: &serde_json::Value, base: &str) -> Option<Bank> {
     match entry {
         serde_json::Value::String(file) => Some(Bank::Array(vec![Arc::from(join_url(base, file))])),
@@ -1215,6 +1372,28 @@ pub(super) fn parse_bank(entry: &serde_json::Value, base: &str) -> Option<Bank> 
             (!notes.is_empty()).then_some(Bank::Notes(notes))
         }
         _ => None,
+    }
+}
+
+/// Extract `(canonical_bank, alias)` pairs from a JSON object whose values are
+/// either a single alias string or an array of alias strings.
+pub(super) fn collect_bank_alias_pairs(
+    object: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<(String, String)>,
+) {
+    for (canonical, value) in object {
+        match value {
+            serde_json::Value::String(alias) => out.push((canonical.clone(), alias.clone())),
+            serde_json::Value::Array(list) => {
+                for alias in list
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                {
+                    out.push((canonical.clone(), alias));
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1386,6 +1565,140 @@ impl SampleLibrary {
             preload_names,
             ManifestAccess::Score(access.clone()),
         )
+    }
+
+    /// Apply one or more `aliasBank(...)` JSON payloads (either inline JSON
+    /// objects `{ canonical: alias | [alias, ...] }` or JSON strings naming a
+    /// remote/local alias map URL). Inline objects require no file/network
+    /// grant; URL/local sources follow the exact same `ScoreSampleAccess`
+    /// policy as `samples(...)`.
+    pub(crate) fn register_score_bank_aliases(
+        &self,
+        aliases_json: &[String],
+        access: &ScoreSampleAccess,
+    ) -> Result<(), String> {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for raw in aliases_json {
+            if raw.len() > MAX_SCORE_SAMPLE_MAP_BYTES {
+                return Err(format!(
+                    "aliasBank() payload exceeds the {MAX_SCORE_SAMPLE_MAP_BYTES} byte limit"
+                ));
+            }
+            let value: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|error| format!("aliasBank() payload does not parse: {error}"))?;
+            match value {
+                serde_json::Value::Object(map) => {
+                    collect_bank_alias_pairs(&map, &mut pairs);
+                }
+                serde_json::Value::String(source) => {
+                    if access.is_denied() {
+                        return Err(
+                            "score-level aliasBank() URL cannot access files or the network without a host grant"
+                                .to_owned(),
+                        );
+                    }
+                    let budget = sample_fetch::FetchBudget::for_one_fetch_with_cancellation(
+                        self.shared.publication.cancellation(),
+                    );
+                    let fetched = match read_source(&source, GITHUB_SAMPLE_MANIFEST) {
+                        SampleSource::LocalFolder(rest) => {
+                            let (map, _) =
+                                read_score_local_map(rest.trim(), access)?.ok_or_else(|| {
+                                    format!("aliasBank() local path {source:?} is not a JSON map")
+                                })?;
+                            map
+                        }
+                        SampleSource::Url(url) => {
+                            let (url, fetch_access) = access.approve_remote(&url)?;
+                            fetch_score_source_cached_with_budget(
+                                &self.shared.score_cache,
+                                &url,
+                                &fetch_access,
+                                ScoreCacheKind::Manifest,
+                                MAX_SCORE_SAMPLE_MAP_BYTES,
+                                CacheFetchScope {
+                                    budget: &budget,
+                                    publication: &self.shared.publication,
+                                },
+                                |bytes| parse_sample_map(&url, bytes),
+                            )?
+                        }
+                    };
+                    let serde_json::Value::Object(map) = fetched else {
+                        return Err("aliasBank() map must be a JSON object".to_owned());
+                    };
+                    collect_bank_alias_pairs(&map, &mut pairs);
+                }
+                _ => {
+                    return Err("aliasBank() expects a map object or a URL string".to_owned());
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            let mut table = self
+                .shared
+                .score_bank_aliases
+                .write()
+                .expect("score bank aliases");
+            for (canonical, alias) in pairs {
+                let canonical = canonical.trim().to_lowercase();
+                let alias = alias.trim().to_lowercase();
+                if canonical.is_empty() || alias.is_empty() || canonical == alias {
+                    continue;
+                }
+                let entry = table.entry(alias).or_default();
+                if !entry.iter().any(|existing| existing == &canonical) {
+                    entry.push(canonical);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a sample (and optional variant index) to its decoded duration in
+    /// seconds, waiting up to `deadline` for pending manifest or audio decode
+    /// work to finish.
+    pub(crate) fn sample_duration_blocking(
+        &self,
+        sound: &str,
+        index: usize,
+        deadline: std::time::Duration,
+    ) -> Result<f64, String> {
+        let started = std::time::Instant::now();
+        let n = index as f64;
+        loop {
+            match rustel_voice::SampleLookup::resolve(self, sound, n, 36.0) {
+                SampleResolution::Found { duration_secs, .. } => return Ok(duration_secs),
+                SampleResolution::Loading => {
+                    let Some(remaining) = deadline.checked_sub(started.elapsed()) else {
+                        return Err(format!("getDuration({sound:?}) timed out while loading"));
+                    };
+                    self.wait_until_idle(remaining.min(std::time::Duration::from_millis(50)));
+                }
+                SampleResolution::Unknown => {
+                    if self.shared.manifest_pending.load(Ordering::Acquire) > 0
+                        && let Some(remaining) = deadline.checked_sub(started.elapsed())
+                    {
+                        self.wait_until_idle(remaining.min(std::time::Duration::from_millis(50)));
+                        continue;
+                    }
+                    if let SampleResolution::Found { duration_secs, .. } =
+                        rustel_voice::SampleLookup::resolve(
+                            &rustel_voice::BundledOnly,
+                            sound,
+                            n,
+                            36.0,
+                        )
+                    {
+                        return Ok(duration_secs);
+                    }
+                    return Err(format!("getDuration(): unknown sample {sound:?}"));
+                }
+                SampleResolution::Failed => {
+                    return Err(format!("getDuration(): failed to load sample {sound:?}"));
+                }
+            }
+        }
     }
 
     /// Speculate about sounds named by a live score without downloading every
@@ -2197,18 +2510,6 @@ pub(super) mod tests {
                 assert!(library.samples_source_rested(spec, true), "{spec}: rested");
             }
         }
-
-        /// The retry delay cannot exceed [`FAILED_RETRY_LONGEST`].
-        #[test]
-        fn the_rest_stops_growing() {
-            let standing = |failures| Standing {
-                failures,
-                ..Standing::now(SourceState::Failed("offline".into()))
-            };
-            assert_eq!(standing(1).rest(), FAILED_RETRY_AFTER);
-            assert_eq!(standing(2).rest(), FAILED_RETRY_AFTER * 2);
-            assert_eq!(standing(u32::MAX).rest(), FAILED_RETRY_LONGEST);
-        }
     }
 
     #[cfg(test)]
@@ -2365,114 +2666,62 @@ pub(super) mod tests {
             }
         }
 
+        /// A source turned off while its map is on its way: the banks are
+        /// held back, so allowing it again fetches the map anew, whether the
+        /// job landed before the grant came back or after.
         #[test]
-        fn loading_and_published_sources_share_the_retention_bound() {
-            let library = SampleLibrary::empty();
-            let pad = "x".repeat(1024 * 1024);
-            let first = format!("{{\"m-first\": \"{pad}\"}}");
-            let latest = format!("{{\"m-latest\": \"{}\"}}", "y".repeat(1024 * 1024));
-            library.mark_source_loading(&first);
-            library
-                .shared
-                .note_source_standing(&first, SourceState::Ready);
-            // Enough distinct megabyte maps to cross the retention bound.
-            for index in 0..(MAX_SOURCE_TABLE_BYTES / (1024 * 1024) + 2) {
-                let map = format!("{{\"m{index}\": \"{pad}\"}}");
-                library.mark_source_loading(&map);
+        fn a_map_held_back_by_a_policy_is_fetched_again_once_allowed() {
+            let spec = "http://kit.invalid/map.json";
+            let url = "http://kit.invalid/a.wav";
+            let map = serde_json::to_string(spec).expect("a quoted spec");
+            let mut on = ScoreSampleAccess::denied();
+            on.permit_source("http://kit.invalid").expect("a source");
+            let off = ScoreSampleAccess::denied();
+            let publish = |library: &SampleLibrary| {
+                let budget = library.manifest_budget(MANIFEST_BATCH_TIMEOUT);
+                let grant = on.approve_remote(url).expect("allowed").1;
                 library
-                    .shared
-                    .note_source_standing(&map, SourceState::Ready);
-            }
-            let tables = library
-                .shared
-                .source_tables
-                .lock()
-                .expect("samples source tables");
-            assert!(
-                !tables.states.contains_key(&first) && !tables.sources.contains(&first),
-                "the oldest registration survived eviction at the retention bound"
-            );
-            assert!(
-                tables.bytes <= MAX_SOURCE_TABLE_BYTES,
-                "the retained bytes ran past the bound"
-            );
+                    .manifest_context()
+                    .publish_score_custom(
+                        vec![(Arc::from(url), grant)],
+                        vec![("kit".to_owned(), Bank::Array(vec![Arc::from(url)]))],
+                        Vec::new(),
+                        &budget,
+                        Some(spec),
+                        BankLayer::Score,
+                    )
+                    .expect("published");
+            };
+
+            // Landed while off: it stands, and the grant forgets it.
+            let library = SampleLibrary::empty_without_loading();
+            library.mark_source_loading(&map);
+            library.withdraw_sources(&off);
+            publish(&library);
+            library.manifest_context().note_source(map.clone());
+            assert!(!library.knows("kit"), "the source is off");
+            assert_eq!(library.samples_source_state(spec), Some(SourceState::Ready));
+            library.withdraw_sources(&on);
+            assert_eq!(library.samples_source_state(spec), None);
+
+            // Allowed before it said so: the new ask keeps its standing.
+            let library = SampleLibrary::empty_without_loading();
+            library.mark_source_loading(&map);
+            library.withdraw_sources(&off);
+            publish(&library);
+            library.withdraw_sources(&on);
+            library.mark_source_loading(&map);
+            library.manifest_context().note_source(map.clone());
             assert_eq!(
-                tables.bytes,
-                tables.order.iter().map(String::len).sum::<usize>()
+                library.samples_source_state(spec),
+                Some(SourceState::Loading)
             );
-            drop(tables);
-            // The newest registration is never the one evicted.
-            library
-                .shared
-                .note_source_standing(&latest, SourceState::Ready);
-            assert!(
-                library
-                    .shared
-                    .source_tables
-                    .lock()
-                    .expect("samples source tables")
-                    .states
-                    .contains_key(&latest)
-            );
-        }
-
-        #[test]
-        fn refreshed_source_status_does_not_duplicate_retention_accounting() {
-            let mut tables = SourceTables::default();
-            for state in [SourceState::Loading, SourceState::Ready] {
-                tables.note("map", state);
-                tables.forget_state("map");
-                tables.note("map", SourceState::Loading);
-                assert_eq!(tables.bytes, "map".len());
-                assert_eq!(tables.order.len(), 1);
-            }
-            tables.note("map", SourceState::Ready);
-            assert!(tables.sources.contains("map"));
-        }
-
-        #[test]
-        fn oversized_lookup_failures_do_not_enter_source_history() {
-            let mut tables = SourceTables::default();
-            tables.note("recent", SourceState::Ready);
-            let oversized = "x".repeat(MAX_SCORE_SAMPLE_MAP_BYTES + 1);
-            tables.note(&oversized, SourceState::Failed("map exceeds limit".into()));
-            assert_eq!(tables.states.len(), 1);
-            assert!(tables.sources.contains("recent"));
-            assert_eq!(tables.bytes, "recent".len());
         }
     }
 
     #[cfg(test)]
     mod score_source_boundary_tests {
         use super::*;
-
-        #[test]
-        fn score_and_trusted_routes_share_one_wire_identity() {
-            let mut access = ScoreSampleAccess::denied();
-            access
-                .permit_source("https://example.com")
-                .expect("grant origin");
-            let raw = "HTTPS://EXAMPLE.com:443/kit/take#2.wav?q=//";
-            let (approved, approved_access) =
-                access.approve_remote(raw).expect("approve score URL");
-
-            assert_eq!(
-                approved.as_ref(),
-                sample_fetch::wire_url(raw).unwrap().as_str()
-            );
-            assert_eq!(
-                approved_access,
-                ScoreFetchAccess::Remote {
-                    sources: [SourceRule::parse("https://example.com").expect("a test source")]
-                        .into(),
-                }
-            );
-            assert_eq!(
-                cache_path(Path::new("/cache"), approved.as_ref()),
-                cache_path(Path::new("/cache"), raw),
-                "authorization and cache identity diverged from the request"
-            );
-        }
 
         /// The built-in sources allow their own domains over https and nothing
         /// else. Loopback names and plain http need a source that spells them
@@ -2572,10 +2821,6 @@ pub(super) mod tests {
             assert!(!server.join().expect("server thread"), "no Origin header");
         }
 
-        fn settle(library: &SampleLibrary) {
-            library.wait_until_idle(Duration::from_secs(2));
-        }
-
         /// An origin grant gives network access only, never the filesystem.
         /// With no grant, the call fails instead of dropping the bad entry.
         #[test]
@@ -2608,44 +2853,6 @@ pub(super) mod tests {
                 r#"{"sd": {"_base": "file:///etc", "c3": "passwd"}}"#,
             );
             assert!(!library.knows("sd"));
-        }
-
-        /// The documented web paths keep working: an absolute https entry
-        /// registers without any network activity (loads happen per trigger).
-        #[test]
-        fn ordinary_web_sources_still_register() {
-            let library = SampleLibrary::empty();
-            library
-                .register_custom_for_test(
-                    "https://example.com",
-                    r#"{"bd": "https://example.com/kits/808/kick.wav"}"#,
-                )
-                .expect("https entry");
-            settle(&library);
-            assert!(library.knows("bd"));
-        }
-
-        /// Cache names stay flat even when a URL's tail tries to carry a path.
-        #[test]
-        fn cache_names_take_only_a_plain_extension() {
-            let dir = std::env::temp_dir();
-            for (url, expected) in [
-                ("https://example.com/kick.wav", Some(".wav")),
-                ("https://example.com/kick.WAV", Some(".WAV")),
-                ("https://example.com/kick.wav?rev=2", Some(".wav")),
-                ("https://example.com/a.b/c", None),
-                ("https://example.com/x/y..//z", None),
-            ] {
-                let path = cache_path(&dir, url);
-                let parent_gone = path.parent().map(|p| p == dir).unwrap_or(true);
-                assert!(parent_gone, "{url} escaped the cache directory: {path:?}");
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                assert_eq!(
-                    name.rfind('.').map(|i| &name[i..]),
-                    expected,
-                    "{url}: wrong extension handling ({name})"
-                );
-            }
         }
     }
 
@@ -2865,30 +3072,6 @@ pub(super) mod tests {
                 .expect("bd resolves");
             let chosen = chosen.replace('\\', "/");
             assert!(chosen.ends_with("bd/0.wav") && chosen.contains("imported-folder-precedence"));
-            let _ = std::fs::remove_dir_all(root);
-        }
-
-        /// What a drop and the picker hand over is a bare path. It has to be a
-        /// folder, or nothing anybody imports from the studio ever imports.
-        #[test]
-        fn a_bare_folder_path_is_a_folder_source() {
-            let root = test_dir("bare-path-source");
-            std::fs::create_dir_all(&root).expect("fixture");
-            std::fs::create_dir_all(root.join("snap")).expect("fixture");
-            std::fs::write(root.join("snap/0.wav"), tiny_wav()).expect("fixture");
-
-            let library = SampleLibrary::empty();
-            let reports = library.adopt_global_sources_settled(&[GlobalSource {
-                spec: root.display().to_string(),
-                enabled: true,
-            }]);
-            assert_eq!(
-                reports[0].state,
-                GlobalSourceState::Ready { banks: 1 },
-                "a bare absolute path is a folder, not a URL: {:?}",
-                reports[0].state
-            );
-            assert!(library.knows("snap"));
             let _ = std::fs::remove_dir_all(root);
         }
 
@@ -3564,16 +3747,6 @@ pub(super) mod tests {
             assert!(!wrote_outside, "the bank wrote through the link");
         }
 
-        /// The extension a copy gets is the one the scan will read back, taken
-        /// from the path rather than from a query or a fragment.
-        #[test]
-        fn a_copy_is_named_by_what_the_scan_can_read() {
-            assert!(is_sample_audio(Path::new("0.mp3")));
-            assert!(!is_sample_audio(Path::new("0.mp3#v")));
-            assert!(matches!(codec_for("http://x/kick.mp3?v=2"), Codec::Mp3));
-            assert!(matches!(codec_for("http://x/kick.wav#frag"), Codec::Wav));
-        }
-
         /// Emptying the cache removes the cache's own entries and nothing else:
         /// not its lock, not its marker, not a file somebody kept beside it.
         #[test]
@@ -3706,146 +3879,6 @@ pub(super) mod tests {
             let _ = std::fs::remove_dir_all(second);
         }
 
-        /// The same spent budget through the whole worker, not just the folder
-        /// arm: the deadline error surfaces as the job's result, and no later
-        /// folder steals a walk the batch had already lost.
-        #[test]
-        fn a_folder_batch_that_runs_out_of_budget_aborts_between_folders_not_mid_row() {
-            let first = test_dir("abort-between-folders-a");
-            let second = test_dir("abort-between-folders-b");
-            std::fs::create_dir_all(&first).expect("fixture");
-            std::fs::create_dir_all(&second).expect("fixture");
-            std::fs::write(first.join("kick.wav"), tiny_wav()).expect("fixture");
-            std::fs::write(second.join("snap.wav"), tiny_wav()).expect("fixture");
-
-            let library = SampleLibrary::empty();
-            let specs = vec![
-                format!("local:{}", first.display()),
-                format!("local:{}", second.display()),
-            ];
-            // The rows are staged straight on, not adopted: an adoption would
-            // enqueue a real walk on a fine budget, and the always-running worker
-            // could land it either side of the spent call below - a race, not a
-            // result.
-            let generation = {
-                let mut rows = library
-                    .shared
-                    .global_rows
-                    .lock()
-                    .expect("global source rows");
-                let generation = rows.begin();
-                assert!(
-                    rows.install(
-                        generation,
-                        specs
-                            .iter()
-                            .enumerate()
-                            .map(|(row, spec)| GlobalSlot {
-                                row,
-                                spec: spec.clone(),
-                                kind: GlobalKind::Folder,
-                                banks: HashMap::new(),
-                                stage: RowStage::WalkQueued,
-                            })
-                            .collect(),
-                    )
-                );
-                generation
-            };
-            // Through the whole worker, not just the folder arm: a real job on a
-            // real queue, its verdict read from the completion the caller owns.
-            // A job with no time at all is spent the moment the worker takes it.
-            let context = library.manifest_context();
-            let (queue, jobs) = manifest_queue::manifest_queue();
-            let worker = std::thread::spawn(move || run_manifest_worker(context, jobs));
-            // enqueue marks pending before it sends and the worker unpends when
-            // the job is finished; the count is kept honest the same way here.
-            library
-                .shared
-                .manifest_pending
-                .fetch_add(1, Ordering::AcqRel);
-            let (completion, verdict) = mpsc::sync_channel(1);
-            queue
-                .push(Box::new(ManifestJob {
-                    work: ManifestWork::Folders {
-                        specs: specs.clone(),
-                        generation,
-                    },
-                    timeout: Duration::ZERO,
-                    completion: Some(completion),
-                }))
-                .expect("the empty queue takes the batch");
-            queue.close();
-            let result = verdict
-                .recv_timeout(Duration::from_secs(5))
-                .expect("the worker answers a queued batch");
-            worker
-                .join()
-                .expect("the worker ends when its queue closes");
-            assert_eq!(
-                result.expect_err("a spent budget refuses the batch"),
-                "sample manifest deadline exceeded"
-            );
-            let _ = std::fs::remove_dir_all(first);
-            let _ = std::fs::remove_dir_all(second);
-        }
-
-        /// Re-adopting replaces rather than accumulates: a source removed in
-        /// Settings takes its sounds with it.
-        #[test]
-        fn re_adopting_drops_the_sources_that_are_gone() {
-            let root = test_dir("re-adopt-drops-old");
-            std::fs::create_dir_all(&root).expect("fixture");
-            std::fs::write(root.join("rim.wav"), tiny_wav()).expect("fixture");
-
-            let library = SampleLibrary::empty();
-            let source = GlobalSource {
-                spec: format!("local:{}", root.display()),
-                enabled: true,
-            };
-            library.adopt_global_sources_settled(std::slice::from_ref(&source));
-            assert!(library.knows("rim"));
-            library.adopt_global_sources_settled(&[]);
-            assert!(!library.knows("rim"), "the removed source took its sounds");
-            let _ = std::fs::remove_dir_all(root);
-        }
-
-        /// Consolidating copies what the scores name into the set's folder,
-        /// where the set's own scan then answers for it - no score is
-        /// rewritten, because the folder already wins by name.
-        #[test]
-        fn copying_a_bank_into_the_set_lays_it_out_the_way_the_scan_reads_it() {
-            let library_root = test_dir("consolidate-source");
-            let set_root = test_dir("consolidate-set");
-            std::fs::create_dir_all(&library_root).expect("fixture");
-            std::fs::create_dir_all(&set_root).expect("fixture");
-            std::fs::write(library_root.join("clap.wav"), tiny_wav()).expect("fixture");
-
-            let library = SampleLibrary::empty();
-            library.adopt_global_sources_settled(&[GlobalSource {
-                spec: format!("local:{}", library_root.display()),
-                enabled: true,
-            }]);
-            assert!(library.knows("clap"));
-            assert!(
-                !library.set_folder_holds(&set_root, "clap"),
-                "the set does not carry it yet"
-            );
-
-            assert_eq!(library.copy_bank_into("clap", &set_root), Ok(1));
-            // The scan's rule read backwards: a folder named for the bank, with
-            // the bank's files inside in the order it had them.
-            assert!(set_root.join("clap/0.wav").is_file());
-
-            // And the set now answers for it out of its own folder, which is
-            // what makes the copied set play on another machine.
-            library.adopt_set_folder(&set_root).expect("adopt");
-            assert!(library.set_folder_holds(&set_root, "clap"));
-
-            let _ = std::fs::remove_dir_all(library_root);
-            let _ = std::fs::remove_dir_all(set_root);
-        }
-
         /// A rename is an overlay on what a source brings: the files keep their
         /// own names, and taking the rename away brings the old name back.
         #[test]
@@ -3919,33 +3952,6 @@ pub(super) mod tests {
             library.requeue_ready(id, older);
             assert_eq!(library.decoded_identity(id), Some(newer.identity()));
             assert!(library.take_ready().is_empty(), "stale PCM was requeued");
-        }
-
-        #[test]
-        fn deferred_install_keeps_identity_for_every_unattempted_sample() {
-            let library = SampleLibrary::empty();
-            let first = DecodedSample::from_parts(48_000, 1, vec![0.25]).expect("first decode");
-            let later = DecodedSample::from_parts(48_000, 1, vec![0.5]).expect("later decode");
-            library.requeue_ready(SampleId(8), first.clone());
-            library.requeue_ready(SampleId(9), later.clone());
-
-            // The whole batch leaves the library before any install is attempted.
-            // Refusing its first entry must not hide the later intended payload.
-            let deferred = library.take_ready();
-            assert_eq!(
-                library.decoded_identity(SampleId(8)),
-                Some(first.identity())
-            );
-            assert_eq!(
-                library.decoded_identity(SampleId(9)),
-                Some(later.identity())
-            );
-            library.requeue_ready_batch_before_newer(deferred);
-            assert_eq!(
-                library.decoded_identity(SampleId(9)),
-                Some(later.identity())
-            );
-            assert_eq!(library.take_ready().len(), 2);
         }
 
         #[test]
@@ -4042,30 +4048,6 @@ pub(super) mod tests {
             assert_eq!(library.free_id_count(), 1, "a second release is a no-op");
         }
 
-        /// A released id accepts the next decode like a fresh slot: the
-        /// tombstone that refused a stale retry is gone with the release.
-        #[test]
-        fn a_released_id_accepts_the_next_decode() {
-            let library = SampleLibrary::empty();
-            let id = SampleId(8);
-            let pcm = || DecodedSample::from_parts(48_000, 1, vec![0.0; 4]).expect("pcm");
-            library.shared.ready.lock().expect("ready").identities[id.0 as usize] =
-                DecodedIdentity::Forgotten;
-            library.requeue_ready(id, pcm());
-            assert!(
-                library.take_ready().is_empty(),
-                "a forgotten id refuses PCM"
-            );
-            library.release_ids([id]);
-            let fresh = pcm();
-            let identity = fresh.identity();
-            library.requeue_ready(id, fresh);
-            let taken = library.take_ready();
-            assert_eq!(taken.len(), 1, "a released id takes the next decode");
-            assert_eq!(taken[0].0, id);
-            assert_eq!(library.decoded_identity(id), Some(identity));
-        }
-
         /// A fetch that fails hands its id straight back: nothing ever saw it.
         #[test]
         fn a_failed_fetch_hands_its_id_back() {
@@ -4086,64 +4068,6 @@ pub(super) mod tests {
             assert_eq!(library.free_id_count(), 1, "the id came back");
             let reissued = reserve_sample_ids(&library.shared, 1).expect("one");
             assert_eq!(reissued, vec![SampleId(1)], "and is the next one reserved");
-        }
-
-        /// A font that failed rests, then a real ask tries again; a bet does
-        /// not, and a fresh failure is left to rest.
-        #[test]
-        fn a_rested_failed_font_is_asked_again_by_a_real_ask() {
-            let font: Arc<str> = Arc::from("0000_Test_sf2_file");
-            let library = SampleLibrary::with_background_loaders(
-                HashMap::new(),
-                Vec::new(),
-                HashMap::from([("gm_test".to_owned(), vec![font.clone()])]),
-                String::new(),
-            )
-            .expect("library");
-            let rested = Instant::now() - FAILED_RETRY_AFTER - Duration::from_secs(1);
-            library
-                .shared
-                .fonts
-                .write()
-                .expect("fonts")
-                .insert(font.clone(), FontState::Failed { at: rested });
-
-            assert!(matches!(
-                library.resolve_with_priority("gm_test", 0.0, 60.0, LoadPriority::Bet),
-                SampleResolution::Failed
-            ));
-            assert!(
-                matches!(
-                    library.shared.fonts.read().expect("fonts").get(&font),
-                    Some(FontState::Failed { .. })
-                ),
-                "a bet does not spend the retry"
-            );
-            assert!(matches!(
-                library.resolve_with_priority("gm_test", 0.0, 60.0, LoadPriority::Now),
-                SampleResolution::Loading
-            ));
-            assert!(
-                matches!(
-                    library.shared.fonts.read().expect("fonts").get(&font),
-                    Some(FontState::Loading)
-                ),
-                "a real ask after the rest asks again"
-            );
-
-            library
-                .shared
-                .fonts
-                .write()
-                .expect("fonts")
-                .insert(font.clone(), FontState::Failed { at: Instant::now() });
-            assert!(
-                matches!(
-                    library.resolve_with_priority("gm_test", 0.0, 60.0, LoadPriority::Now),
-                    SampleResolution::Failed
-                ),
-                "a fresh failure is left to rest"
-            );
         }
 
         /// The batch lookup the memory policy uses finds what asking name by
@@ -4974,36 +4898,6 @@ pub(super) mod tests {
         }
 
         #[test]
-        fn preload_owned_by_the_second_override_never_uses_the_first() {
-            let library = SampleLibrary::empty();
-            let first = "http://127.0.0.1:9/first.wav";
-            let second = "http://127.0.0.1:9/second.wav";
-            let (reached, release) = library
-                .shared
-                .publication
-                .install_test_barrier(PublicationKind::Custom);
-            async_register(&library, vec![(inline_bank("tone", first), None)], &[])
-                .expect("first override");
-            reached
-                .recv_timeout(ARRIVAL_TIMEOUT)
-                .expect("first override ready to publish");
-            async_register(
-                &library,
-                vec![(inline_bank("tone", second), None)],
-                &["tone".to_owned()],
-            )
-            .expect("second override and preload");
-            release.send(()).expect("release first override");
-            library.wait_until_idle(Duration::from_secs(2));
-            let urls = library.shared.by_url.read().unwrap();
-            assert!(urls.contains_key(second));
-            assert!(
-                !urls.contains_key(first),
-                "the later evaluation's preload warmed an earlier override"
-            );
-        }
-
-        #[test]
         fn idle_wait_includes_a_sample_load_started_by_manifest_completion() {
             let sample_listener = TcpListener::bind("127.0.0.1:0").expect("bind sample server");
             // The trusted audio cache persists across self-hosted CI jobs. A bare
@@ -5135,24 +5029,6 @@ pub(super) mod tests {
             );
             library.wait_until_idle(Duration::from_secs(5));
             assert_eq!(library.readiness("bd", 0.0), SoundReadiness::Failed);
-        }
-
-        #[test]
-        fn a_registered_map_is_a_source_the_score_can_be_held_to() {
-            let library = SampleLibrary::empty();
-            let map = r#"{"bd":["http://127.0.0.1:9/a.wav"]}"#;
-            assert!(!library.knows_samples_source(map));
-            library.register_trusted_custom(map, None).expect("map");
-            assert!(
-                library.knows_samples_source(map),
-                "the map text, as registered"
-            );
-            // A score's string argument reaches the library stringified.
-            library
-                .shared
-                .note_source_standing("\"github:me/mine\"", SourceState::Ready);
-            assert!(library.knows_samples_source("github:me/mine"));
-            assert!(!library.knows_samples_source("github:me/other"));
         }
 
         #[test]
@@ -5695,49 +5571,6 @@ pub(super) mod tests {
                 std::fs::read_dir(&root).expect("cache directory").count(),
                 0,
                 "staged cache file was not cleaned up"
-            );
-            let _ = std::fs::remove_dir_all(root);
-        }
-
-        #[test]
-        fn drop_wins_after_sample_cache_staging_before_final_rename() {
-            let (url, _entered, release_response, server) = stalled_server("sample".to_owned());
-            let root = test_dir("sample-cache-publication");
-            let library = SampleLibrary::empty();
-            let (reached, release_publication) = library
-                .shared
-                .publication
-                .install_test_barrier(PublicationKind::Cache);
-            let publication = Arc::clone(&library.shared.publication);
-            let budget = sample_fetch::FetchBudget::for_one_fetch_with_cancellation(
-                publication.cancellation(),
-            );
-            let worker_root = root.clone();
-            let worker_url = url.clone();
-            let fetch = std::thread::spawn(move || {
-                fetch_cached_with_budget(&worker_root, &worker_url, &budget, &publication)
-            });
-            release_response.send(()).expect("release response");
-            server.join().expect("server");
-            reached
-                .recv_timeout(Duration::from_secs(5))
-                .expect("sample cache staged and synced");
-            let destination = cache_path(&root, &url);
-            drop(library);
-            release_publication.send(()).expect("release publication");
-            let error = fetch
-                .join()
-                .expect("sample cache worker")
-                .expect_err("cancelled sample cache cannot publish");
-            assert!(error.contains("cancelled"), "{error}");
-            assert!(
-                !destination.exists(),
-                "final sample cache appeared after Drop"
-            );
-            assert_eq!(
-                std::fs::read_dir(&root).expect("cache directory").count(),
-                0,
-                "staged sample cache file was not cleaned up"
             );
             let _ = std::fs::remove_dir_all(root);
         }

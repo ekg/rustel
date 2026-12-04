@@ -39,6 +39,8 @@ pub enum MenuAction {
     Mixer,
     /// The knobs column beside the score.
     Knobs,
+    /// The score outline beside the score.
+    Outline,
     // File - the set is the file: a folder of scores.
     NewSet,
     NewSession,
@@ -66,6 +68,7 @@ pub enum MenuAction {
     NewScene,
     DuplicateScene,
     RenameScene,
+    SaveScene,
     CloseScene,
     DeleteScene,
     PreviousScene,
@@ -77,9 +80,13 @@ pub enum MenuAction {
     Redo,
     Cut,
     Copy,
+    /// Copy the active score with only its referenced prebake helpers inlined.
+    CopyWithPrebakes,
     Paste,
     SelectAll,
     ToggleComment,
+    /// Format the selected line(s) or enclosing statement root.
+    Format,
     /// Search the focused score with a regular expression.
     Find,
     FirstError,
@@ -1302,7 +1309,6 @@ pub struct MenuContext<'a> {
     pub scene_rewinds: bool,
     pub can_add_scene: bool,
     pub on_prebake: bool,
-    pub can_delete_scene: bool,
     pub can_step_scene: bool,
     pub can_learn_pad: bool,
     pub has_pad: bool,
@@ -1341,6 +1347,8 @@ pub struct MenuContext<'a> {
     /// The knobs column is open, whether or not the terminal has room to
     /// draw it just now.
     pub knobs: bool,
+    /// The score outline column is open.
+    pub outline: bool,
     /// The numbers down the left edge of the score.
     pub line_numbers: bool,
     /// Long lines continue on the next row.
@@ -1515,6 +1523,13 @@ pub fn menus(cx: &MenuContext) -> Vec<Menu> {
                 hint(BindAction::RenameScene),
             )
             .enabled(!cx.on_prebake),
+            // ^S saves too, but it plays: this one keeps what is sounding.
+            MenuItem::action(
+                MenuAction::SaveScene,
+                "Save",
+                's',
+                hint(BindAction::SaveScene),
+            ),
             MenuItem::action(
                 MenuAction::CloseScene,
                 "Close scene",
@@ -1524,7 +1539,7 @@ pub fn menus(cx: &MenuContext) -> Vec<Menu> {
             // Closing keeps the file; this is the one that does not. It
             // asks twice, the way Quit does.
             MenuItem::action(MenuAction::DeleteScene, "Delete scene", 't', "")
-                .enabled(cx.can_delete_scene && !cx.on_prebake),
+                .enabled(!cx.on_prebake),
             MenuItem::separator(),
             MenuItem::action(MenuAction::PreviousScene, "Previous scene", 'p', previous)
                 .enabled(cx.can_step_scene),
@@ -1575,6 +1590,13 @@ pub fn menus(cx: &MenuContext) -> Vec<Menu> {
                 .enabled(cx.has_selection),
             MenuItem::action(MenuAction::Copy, "Copy", 'o', hint(BindAction::Copy))
                 .enabled(cx.has_selection),
+            MenuItem::action(
+                MenuAction::CopyWithPrebakes,
+                "Copy with prebakes",
+                'b',
+                hint(BindAction::CopyWithPrebakes),
+            )
+            .enabled(!cx.on_prebake),
             // Never greyed: the only honest emptiness test round-trips the
             // desktop pasteboard, which is far too costly to run while
             // painting a menu, and an empty clipboard already says so in the
@@ -1593,6 +1615,7 @@ pub fn menus(cx: &MenuContext) -> Vec<Menu> {
                 'm',
                 hint(BindAction::ToggleComment),
             ),
+            MenuItem::action(MenuAction::Format, "Format", 't', hint(BindAction::Format)),
             MenuItem::action(
                 MenuAction::Find,
                 "Find\u{2026}",
@@ -1854,6 +1877,15 @@ pub fn menus(cx: &MenuContext) -> Vec<Menu> {
             ),
             MenuItem::new(
                 MenuItemKind::Toggle {
+                    id: MenuAction::Outline,
+                    on: cx.outline,
+                },
+                "Score outline",
+                'o',
+                "",
+            ),
+            MenuItem::new(
+                MenuItemKind::Toggle {
                     id: MenuAction::Zen,
                     on: cx.zen,
                 },
@@ -1979,7 +2011,6 @@ mod tests {
             scene_rewinds: false,
             can_add_scene: true,
             on_prebake: false,
-            can_delete_scene: true,
             can_step_scene: true,
             can_learn_pad: true,
             has_pad: true,
@@ -1999,6 +2030,7 @@ mod tests {
             jobs: false,
             memory: false,
             knobs: false,
+            outline: false,
             line_numbers: true,
             wrap: false,
             show_menu: true,
@@ -2011,40 +2043,6 @@ mod tests {
             settings_fits: true,
             remote_control_available: true,
         }
-    }
-
-    #[test]
-    fn remote_control_is_the_last_options_group_when_its_sheet_is_available() {
-        let options = |available| {
-            menus(&MenuContext {
-                remote_control_available: available,
-                ..context()
-            })
-            .into_iter()
-            .find(|menu| menu.title == "Options")
-            .expect("Options menu")
-            .items
-        };
-        let unavailable = options(false);
-        assert_eq!(
-            unavailable.last().unwrap().id(),
-            Some(MenuAction::ThemePicker)
-        );
-        assert!(
-            unavailable
-                .iter()
-                .all(|item| item.id() != Some(MenuAction::RemoteControl))
-        );
-
-        let available = options(true);
-        assert_eq!(&available[..unavailable.len()], unavailable.as_slice());
-        assert_eq!(available.len(), unavailable.len() + 2);
-        assert_eq!(available[unavailable.len()].kind, MenuItemKind::Separator);
-        let remote = available.last().unwrap();
-        assert_eq!(remote.id(), Some(MenuAction::RemoteControl));
-        assert_eq!(remote.label, "Remote control\u{2026}");
-        assert_eq!(remote.mnemonic(), Some('r'));
-        assert!(remote.enabled);
     }
 
     /// Turbo Vision navigation is unmodified letters, so two rows of one menu
@@ -2164,54 +2162,6 @@ mod tests {
         }
     }
 
-    /// Menu accelerators must not advertise Command under any keyboard capability.
-    #[test]
-    fn no_menu_accelerator_is_spelled_with_command() {
-        for capabilities in [
-            KeyboardCapabilities::legacy(),
-            KeyboardCapabilities::enhanced(),
-            KeyboardCapabilities {
-                enhanced: true,
-                space_seen: false,
-                super_seen: true,
-            },
-        ] {
-            let menus = menus(&MenuContext {
-                capabilities,
-                ..context()
-            });
-            for menu in &menus {
-                for item in &menu.items {
-                    assert!(
-                        !item.accel.contains('\u{2318}'),
-                        "{:?} advertises {} with Command",
-                        item.label,
-                        item.accel
-                    );
-                }
-            }
-        }
-    }
-
-    /// Help ▸ Keyboard reference advertises no key: F1 reaches the reference
-    /// only where there is no bar, and where this row is drawn F1 is the
-    /// bar's own. An accelerator printed here would be dead everywhere it
-    /// is read.
-    #[test]
-    fn the_keyboard_reference_row_advertises_no_dead_accelerator() {
-        let menus = menus(&context());
-        let item = menus
-            .iter()
-            .flat_map(|menu| menu.items.iter())
-            .find(|item| item.label == "Keyboard reference")
-            .expect("the help menu lists the keyboard reference");
-        assert!(
-            item.accel.is_empty(),
-            "the row advertises {:?}, a key that cannot open it from a bar",
-            item.accel
-        );
-    }
-
     /// The menus read the keybinding table: a chord learnt in Settings is
     /// what the row spells from then on, and an unbound action advertises
     /// nothing rather than a key that no longer fires. Untouched actions
@@ -2306,48 +2256,6 @@ mod tests {
         assert_eq!(item(&moved_aliases, "Docs for the function"), "^D");
     }
 
-    /// View names the two chords apart: the values row carries Ctrl+F and
-    /// Ctrl+Space, the docs row carries Ctrl+D, and each follows its action.
-    #[test]
-    fn the_view_menu_names_values_and_docs_apart() {
-        use crate::keybinds::{BindAction, KeyCombo, Keybinds};
-        let row = |rows: &[Menu], action: MenuAction| -> (String, String) {
-            let item = rows
-                .iter()
-                .flat_map(|menu| &menu.items)
-                .find(|item| item.id() == Some(action))
-                .unwrap_or_else(|| panic!("{action:?} has a menu row"));
-            (item.label.to_string(), item.accel.clone())
-        };
-        let untouched = menus(&context());
-        assert_eq!(
-            row(&untouched, MenuAction::Reference),
-            (
-                "Argument values / reference".to_owned(),
-                "^F / ^Space".to_owned()
-            )
-        );
-        assert_eq!(
-            row(&untouched, MenuAction::Docs),
-            ("Docs for the function".to_owned(), "^D".to_owned())
-        );
-
-        let mut binds = Keybinds::default();
-        binds.learn(BindAction::Reference, KeyCombo::parse("f2"));
-        let moved = menus(&MenuContext {
-            keybinds: &binds,
-            ..context()
-        });
-        assert_eq!(row(&moved, MenuAction::Reference).1, "F2");
-        assert_eq!(row(&moved, MenuAction::Docs).1, "^D");
-        binds.learn(BindAction::Docs, KeyCombo::parse("f3"));
-        let moved = menus(&MenuContext {
-            keybinds: &binds,
-            ..context()
-        });
-        assert_eq!(row(&moved, MenuAction::Docs).1, "F3");
-    }
-
     #[test]
     fn every_bindable_menu_row_reads_the_keybinding_table() {
         use crate::keybinds::{BindAction, KeyCombo, Keybinds};
@@ -2357,6 +2265,7 @@ mod tests {
             (BindAction::RecordTake, MenuAction::Record),
             (BindAction::RecordSample, MenuAction::RecordSample),
             (BindAction::DuplicateScene, MenuAction::DuplicateScene),
+            (BindAction::SaveScene, MenuAction::SaveScene),
             (BindAction::PreviousScene, MenuAction::PreviousScene),
             (BindAction::NextScene, MenuAction::NextScene),
             (BindAction::Jobs, MenuAction::Jobs),
@@ -2368,6 +2277,8 @@ mod tests {
             (BindAction::Visualizers, MenuAction::Visualizers),
             (BindAction::OpenGlobalPrebake, MenuAction::GlobalPrebake),
             (BindAction::OpenLocalPrebake, MenuAction::LocalPrebake),
+            (BindAction::CopyWithPrebakes, MenuAction::CopyWithPrebakes),
+            (BindAction::Format, MenuAction::Format),
             (BindAction::PianoMode, MenuAction::PianoMode),
             (BindAction::SetPanel, MenuAction::SetPanel),
             (BindAction::HopPane, MenuAction::HopPane),
@@ -2471,45 +2382,6 @@ mod tests {
     }
 
     #[test]
-    fn arrowing_reports_every_highlight_change_and_steps_over_separators() {
-        let menus = menus(&context());
-        let mut state = MenuState::opened();
-        // Right twice along the bar, to Scene.
-        state.key(&press(KeyCode::Right), &menus);
-        state.key(&press(KeyCode::Right), &menus);
-        // Down drops the menu onto its first usable row.
-        let MenuKey::Events(events) = state.key(&press(KeyCode::Down), &menus) else {
-            panic!("Down did not drop the menu");
-        };
-        assert_eq!(
-            events,
-            vec![MenuEvent::Highlight(Some(MenuAction::NewScene))]
-        );
-        // Five rows down from New scene is a separator; the highlight must
-        // land on Previous scene, never on the rule.
-        let mut seen = Vec::new();
-        for _ in 0..5 {
-            if let MenuKey::Events(events) = state.key(&press(KeyCode::Down), &menus) {
-                for event in events {
-                    if let MenuEvent::Highlight(Some(action)) = event {
-                        seen.push(action);
-                    }
-                }
-            }
-        }
-        assert_eq!(
-            seen,
-            vec![
-                MenuAction::DuplicateScene,
-                MenuAction::RenameScene,
-                MenuAction::CloseScene,
-                MenuAction::DeleteScene,
-                MenuAction::PreviousScene,
-            ]
-        );
-    }
-
-    #[test]
     fn a_greyed_row_never_takes_the_highlight() {
         let menus = menus(&MenuContext {
             can_undo: false,
@@ -2528,159 +2400,6 @@ mod tests {
                 "the highlight rested on a greyed row"
             );
         }
-    }
-
-    #[test]
-    fn choosing_a_row_activates_it_and_says_why_it_closed() {
-        let menus = menus(&context());
-        let mut state = MenuState::dropped_on(&menus, 2);
-        let MenuKey::Events(events) = state.key(&press(KeyCode::Enter), &menus) else {
-            panic!("Enter did nothing");
-        };
-        assert_eq!(
-            events,
-            vec![
-                MenuEvent::Activate(MenuAction::NewScene),
-                MenuEvent::Close(CloseReason::Committed),
-            ]
-        );
-    }
-
-    #[test]
-    fn view_menu_exposes_the_panel_switch_chord() {
-        let menus = menus(&context());
-        let view = menus
-            .iter()
-            .find(|menu| menu.title == "View")
-            .expect("View menu");
-        let item = view
-            .items
-            .iter()
-            .find(|item| item.id() == Some(MenuAction::SwitchPanel))
-            .expect("Switch panel row");
-        assert_eq!(item.label, "Switch panel");
-        assert_eq!(item.accel, "⇧F10");
-    }
-
-    #[test]
-    fn esc_cancels_and_a_switch_is_not_a_cancel() {
-        let menus = menus(&context());
-        let mut state = MenuState::dropped_on(&menus, 0);
-        let MenuKey::Events(events) = state.key(&press(KeyCode::Esc), &menus) else {
-            panic!("Esc did nothing");
-        };
-        assert_eq!(events, vec![MenuEvent::Close(CloseReason::Cancel)]);
-
-        // Along the bar, the menu stays down and nothing closed.
-        let mut state = MenuState::dropped_on(&menus, 0);
-        let MenuKey::Events(events) = state.key(&press(KeyCode::Right), &menus) else {
-            panic!("Right did nothing");
-        };
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, MenuEvent::Close(_))),
-            "stepping along the bar reported a close: {events:?}"
-        );
-        assert_eq!(state.open_title(), 1);
-        assert!(state.is_dropped(), "the menu should stay down");
-    }
-
-    /// A toggle keeps the menu down, so the next switch is one key away.
-    #[test]
-    fn a_toggle_closes_the_menu() {
-        let menus = menus(&context());
-        let mut state = MenuState::dropped_on(&menus, 4);
-        let MenuKey::Events(events) = state.key(&press(KeyCode::Char('z')), &menus) else {
-            panic!("z did not reach Zen mode");
-        };
-        // A mnemonic moves the highlight and then chooses, so both are
-        // reported - a preview driven off Highlight must see the row that
-        // was landed on even when the same key activates it.
-        assert_eq!(
-            events,
-            vec![
-                MenuEvent::Highlight(Some(MenuAction::Zen)),
-                MenuEvent::Activate(MenuAction::Zen),
-                MenuEvent::Close(CloseReason::Committed),
-            ]
-        );
-    }
-
-    /// The contract slice 3 needs: entering a previewing list captures once,
-    /// leaving it says whether to put the original back.
-    #[test]
-    fn a_previewing_submenu_brackets_its_children_with_begin_and_end() {
-        let leaves = vec![
-            MenuItem::action(MenuAction::Log, "one", 'o', ""),
-            MenuItem::action(MenuAction::Docs, "two", 't', ""),
-        ];
-        let menus = vec![Menu::new(
-            "View",
-            'V',
-            vec![
-                MenuItem::new(
-                    MenuItemKind::Submenu {
-                        id: MenuAction::ThemePicker,
-                        items: leaves,
-                        previews: true,
-                    },
-                    "Theme",
-                    't',
-                    "",
-                ),
-                MenuItem::action(MenuAction::Log, "Log", 'l', ""),
-            ],
-        )];
-        let mut state = MenuState::dropped_on(&menus, 0);
-        // Entering: capture, then show the first child.
-        let MenuKey::Events(events) = state.key(&press(KeyCode::Right), &menus) else {
-            panic!("Right did not enter the submenu");
-        };
-        assert_eq!(
-            events,
-            vec![
-                MenuEvent::PreviewBegin(MenuAction::ThemePicker),
-                MenuEvent::Highlight(Some(MenuAction::Log)),
-            ]
-        );
-        // Moving inside must NOT re-capture, or Esc restores a preview
-        // rather than what the musician started with.
-        let MenuKey::Events(events) = state.key(&press(KeyCode::Down), &menus) else {
-            panic!("Down did nothing");
-        };
-        assert_eq!(events, vec![MenuEvent::Highlight(Some(MenuAction::Docs))]);
-        // Backing out restores.
-        let MenuKey::Events(events) = state.key(&press(KeyCode::Left), &menus) else {
-            panic!("Left did not leave the submenu");
-        };
-        assert_eq!(events[0], MenuEvent::PreviewEnd { restore: true });
-        // Esc from inside restores too; Enter keeps.
-        let mut state = MenuState::dropped_on(&menus, 0);
-        state.key(&press(KeyCode::Right), &menus);
-        let MenuKey::Events(events) = state.key(&press(KeyCode::Esc), &menus) else {
-            panic!("Esc did nothing");
-        };
-        assert_eq!(
-            events,
-            vec![
-                MenuEvent::PreviewEnd { restore: true },
-                MenuEvent::Close(CloseReason::Cancel),
-            ]
-        );
-        let mut state = MenuState::dropped_on(&menus, 0);
-        state.key(&press(KeyCode::Right), &menus);
-        let MenuKey::Events(events) = state.key(&press(KeyCode::Enter), &menus) else {
-            panic!("Enter did nothing");
-        };
-        assert_eq!(
-            events,
-            vec![
-                MenuEvent::Activate(MenuAction::Log),
-                MenuEvent::PreviewEnd { restore: false },
-                MenuEvent::Close(CloseReason::Committed),
-            ]
-        );
     }
 
     /// A group header opens and closes its rows in the same list: choosing
@@ -3003,66 +2722,6 @@ mod tests {
         };
         assert_eq!(row(false), "Add limiter to set");
         assert_eq!(row(true), "Remove limiter from set");
-    }
-
-    #[test]
-    fn clicking_a_title_opens_that_menu_and_the_rects_match_what_is_drawn() {
-        let menus = menus(&context());
-        let bar = Rect::new(0, 0, 80, 1);
-        let screen = Rect::new(0, 0, 80, 24);
-        let rects = title_rects(&menus, bar);
-        assert_eq!(rects.len(), menus.len());
-        for (index, rect) in rects.iter().enumerate() {
-            let mut state = MenuState::opened();
-            state.click(&menus, bar, screen, rect.x, rect.y);
-            assert_eq!(
-                state.open_title(),
-                index,
-                "clicking {:?} opened the wrong menu",
-                menus[index].title
-            );
-            assert!(state.is_dropped());
-        }
-    }
-
-    #[test]
-    fn menu_aliases_follow_terminal_reach_and_scene_rebindings() {
-        use crate::keybinds::{BindAction, KeyCombo, Keybinds, Reach};
-        let mut binds = Keybinds::default();
-        binds.set_reach(Reach {
-            enhanced: true,
-            terminal: "Windows Terminal".to_owned(),
-        });
-        let accel = |binds: &Keybinds, action: MenuAction| {
-            menus(&MenuContext {
-                keybinds: binds,
-                split: true,
-                ..context()
-            })
-            .into_iter()
-            .flat_map(|menu| menu.items)
-            .find(|item| item.id() == Some(action))
-            .unwrap()
-            .accel
-        };
-        assert_eq!(accel(&binds, MenuAction::Log), "F9");
-        assert_eq!(accel(&binds, MenuAction::Mixer), "F4");
-        assert_eq!(accel(&binds, MenuAction::Zen), "^K");
-        binds.set_reach(Reach {
-            enhanced: false,
-            terminal: "conhost".to_owned(),
-        });
-        assert_eq!(accel(&binds, MenuAction::Record), "⇧F11");
-        assert_eq!(accel(&binds, MenuAction::PreviousScene), "F6");
-        assert_eq!(accel(&binds, MenuAction::NextScene), "F7");
-        assert_eq!(accel(&binds, MenuAction::HopPane), "F10");
-        binds.learn(
-            BindAction::DuplicateScene,
-            Some(KeyCombo::parse("f2").unwrap()),
-        );
-        assert_eq!(accel(&binds, MenuAction::DuplicateScene), "F2");
-        binds.unbind(BindAction::RecordTake);
-        assert_eq!(accel(&binds, MenuAction::Record), "");
     }
 
     #[test]

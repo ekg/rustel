@@ -250,7 +250,14 @@ impl SampleLibrary {
     }
 
     fn names_exactly(&self, name: &str) -> bool {
-        self.custom.read().expect("custom banks").contains_key(name)
+        (name.starts_with("__sf2:")
+            && self
+                .shared
+                .custom_soundfonts
+                .read()
+                .expect("custom soundfonts")
+                .contains_key(name))
+            || self.custom.read().expect("custom banks").contains_key(name)
             || self.global.read().expect("global banks").contains_key(name)
             || self.gm.contains_key(name)
             || self.banks.read().expect("default banks").contains_key(name)
@@ -368,6 +375,100 @@ impl SampleLibrary {
     pub fn knows(&self, s: &str) -> bool {
         self.look_up(s, |_| ()).is_some()
     }
+
+    /// Visit every sound name [`Self::knows_sound`] can play without a bank:
+    /// sample banks, General MIDI fonts, unambiguous local filenames, and
+    /// native synths.
+    pub(crate) fn visit_sound_names(&self, mut visit: impl FnMut(&str)) {
+        self.visit_library_keys(&mut visit);
+        local_names::visit_names(&self.shared, &mut visit);
+        for &synth in rustel_voice::NATIVE_SYNTH_SOUNDS {
+            visit(synth);
+        }
+    }
+
+    /// Visit every sound name playable under at least one of `banks`
+    /// (`{bank}_{sound}`, matched without regard to case) plus native synths.
+    pub(crate) fn visit_bank_sound_names(&self, banks: &[String], mut visit: impl FnMut(&str)) {
+        let folded: Vec<String> = banks.iter().map(|bank| bank.to_lowercase()).collect();
+        let mut emit = |known: &str| {
+            for bank in &folded {
+                if let Some(sound) = strip_bank_prefix(known, bank) {
+                    visit(sound);
+                }
+            }
+        };
+        self.visit_library_keys(&mut emit);
+        local_names::visit_names(&self.shared, &mut emit);
+        for &synth in rustel_voice::NATIVE_SYNTH_SOUNDS {
+            visit(synth);
+        }
+    }
+
+    /// Visit every bank family prefix [`Self::knows_bank`] recognizes: every
+    /// non-empty prefix before `_` in a sample bank or General MIDI key.
+    pub(crate) fn visit_bank_names(&self, mut visit: impl FnMut(&str)) {
+        self.visit_library_keys(|known| {
+            for (at, _) in known.match_indices('_') {
+                if at > 0 && at + 1 < known.len() {
+                    visit(&known[..at]);
+                }
+            }
+        });
+    }
+
+    fn visit_library_keys(&self, mut visit: impl FnMut(&str)) {
+        for key in self.custom.read().expect("custom banks").keys() {
+            visit(key);
+        }
+        for key in self.global.read().expect("global banks").keys() {
+            visit(key);
+        }
+        for key in self.gm.keys() {
+            visit(key);
+        }
+        for key in self.banks.read().expect("default banks").keys() {
+            visit(key);
+        }
+    }
+}
+
+/// The sound suffix of `known` under `bank_lower` (`{bank}_{sound}` matched
+/// without regard to case), or `None` when `known` does not belong to it.
+pub(crate) fn strip_bank_prefix<'a>(known: &'a str, bank_lower: &str) -> Option<&'a str> {
+    if bank_lower.is_empty() {
+        return None;
+    }
+    if bank_lower.is_ascii() {
+        let prefix_len = bank_lower.len();
+        let bytes = known.as_bytes();
+        if bytes.len() <= prefix_len + 1 || bytes[prefix_len] != b'_' {
+            return None;
+        }
+        if !bytes[..prefix_len].eq_ignore_ascii_case(bank_lower.as_bytes()) {
+            return None;
+        }
+        return Some(&known[prefix_len + 1..]);
+    }
+    let mut target = bank_lower.chars();
+    let mut chars = known.char_indices();
+    while let Some(expected) = target.next() {
+        let (_, actual) = chars.next()?;
+        let mut lowered = actual.to_lowercase();
+        if lowered.next() != Some(expected) {
+            return None;
+        }
+        for extra in lowered {
+            if target.next() != Some(extra) {
+                return None;
+            }
+        }
+    }
+    let (underscore_at, '_') = chars.next()? else {
+        return None;
+    };
+    let rest = &known[underscore_at + 1..];
+    (!rest.is_empty()).then_some(rest)
 }
 
 #[cfg(test)]
@@ -400,7 +501,7 @@ pub(super) mod tests {
             access
                 .permit_source("https://samples.example")
                 .expect("sample origin");
-            let bank = parse_score_bank(&entry, BASE, &access, &mut Vec::new())
+            let bank = parse_score_bank(&entry, EntryBase::Web(BASE), &access, &mut Vec::new())
                 .expect("approved bank")
                 .expect("note bank");
             assert_the_tie_plays_g2(&bank);
@@ -508,6 +609,33 @@ pub(super) mod tests {
                 Arc::from("font2"),
                 FontState::Ready(Arc::new(vec![zone(33, 0.0), zone(34, 64.0)])),
             );
+        }
+
+        /// A loaded font with no zone at a note is ready, and says which
+        /// notes it has; the note itself finds nothing to play.
+        #[test]
+        fn a_loaded_font_is_ready_below_its_lowest_note() {
+            let (library, _receiver) = library();
+            library.shared.fonts.write().unwrap().insert(
+                Arc::from("font0"),
+                FontState::Ready(Arc::new(vec![FontZone {
+                    key_lo: 48.0,
+                    key_hi: 96.0,
+                    base_detune: 6000.0,
+                    id: SampleId(30),
+                    duration_secs: 1.0,
+                    loop_secs: None,
+                }])),
+            );
+            assert!(matches!(
+                library.resolve("gm_test", 0.0, 36.0),
+                SampleResolution::Failed
+            ));
+            assert_eq!(library.note_range("gm_test", 0.0), Some((48.0, 96.0)));
+            assert_eq!(library.readiness("gm_test", 0.0), SoundReadiness::Ready);
+            // A font that has not loaded has no range yet.
+            assert_eq!(library.note_range("gm_test", 1.0), None);
+            assert_eq!(library.note_range("takes", 0.0), None);
         }
 
         fn ids(values: &[u32]) -> HashSet<SampleId> {

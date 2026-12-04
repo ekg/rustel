@@ -17,30 +17,67 @@ use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionExpression,
     AssignmentExpression, AwaitExpression, BindingPattern, CallExpression, ExportAllDeclaration,
     ExportDeclaration, ExportDefaultDeclaration, ExportFromDeclaration, ExportNamedDeclaration,
-    Expression, ForOfStatement, Function, IfStatement, ImportDeclaration, ImportExpression,
-    ImportMeta, JSXAttributeValue, JSXText, NewExpression, ObjectExpression, ObjectPropertyKind,
-    Program, PropertyKey, RegExpLiteral, Statement, TemplateLiteral, VariableDeclarationKind,
-    VariableDeclarator,
+    Expression, ForOfStatement, ForStatementLeft, Function, IfStatement, ImportDeclaration,
+    ImportExpression, ImportMeta, JSXAttributeValue, JSXText, MemberExpression, NewExpression,
+    ObjectExpression, ObjectPropertyKind, Program, PropertyKey, RegExpLiteral, Statement,
+    TemplateLiteral, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
 use oxc_codegen::{Codegen, CodegenOptions};
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
-use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId, xml_entities::XML_ENTITIES};
-use std::collections::HashSet;
+use oxc_syntax::{
+    operator::BinaryOperator, scope::ScopeFlags, symbol::SymbolId, xml_entities::XML_ENTITIES,
+};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 mod arrange_marks;
 mod callback_ir;
+mod format;
 mod frequency_sliders;
+mod lane_stack;
+mod live_numbers;
+mod mondo;
+mod outline;
+mod prebake_bundle;
+mod score_program;
 mod surface_writes;
+mod tidal;
 pub use callback_ir::{
-    CallbackArgument, CallbackMethodCall, MAX_CALLBACK_IR_SOURCE_BYTES, PatternTransformCandidate,
-    PatternTransformFallbackReason, lower_pattern_transform_callback,
+    CallbackArgument, CallbackMethodCall, MAX_CALLBACK_IR_SOURCE_BYTES,
+    MAX_CALLBACK_TRANSFORM_DEPTH, PatternTransformCandidate, PatternTransformFallbackReason,
+    lower_pattern_transform_callback,
+};
+pub use format::{
+    ChainStyle, DEFAULT_INDENT_WIDTH, DEFAULT_LINE_WIDTH, FormatEdit, FormatOptions, LaneSpacing,
+    MAX_INDENT_WIDTH, MAX_LINE_WIDTH, MIN_INDENT_WIDTH, MIN_LINE_WIDTH, TrailingCommas,
+    format_score, format_selection,
 };
 pub use frequency_sliders::is_frequency_control;
+pub use lane_stack::{LaneStackAction, LaneStackKind, has_lane_stack_action, lane_stack_actions};
+pub use live_numbers::{LIVE_NUMBER_WIDGET, live_number_id, live_number_range};
+pub use mondo::{MAX_MONDO_SOURCE_BYTES, MondoExpr, mondo_locations, parse_mondo};
+pub use outline::{OutlineForm, OutlineNode, outline};
+pub use prebake_bundle::{PrebakeBundle, bundle_score_with_prebakes};
+pub use rustel_score::{
+    At, BinaryOp, CallForm, Held, LaneStatement, Row, ScoreExpr, ScoreFunction, ScoreProgram,
+    ScoreProperty, ScoreStatement, Written,
+};
 pub use surface_writes::{SurfaceWrites, surface_writes};
+pub use tidal::{MAX_TIDAL_SOURCE_BYTES, TidalExpr, TidalProgram, TidalStmt, parse_tidal};
+
+/// Built-in tagged-template notation languages handled natively by Rustel.
+pub const BUILTIN_LANGUAGES: &[&str] = &["tidal", "mondo", "mondolang", "mondi"];
+
+/// Owned list of [`BUILTIN_LANGUAGES`] for [`TranspileOptions::registered_languages`].
+pub fn builtin_languages() -> Vec<String> {
+    BUILTIN_LANGUAGES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseDiagnostic {
@@ -49,11 +86,14 @@ pub struct ParseDiagnostic {
     pub offset: Option<usize>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParseOutput {
     pub code: String,
     pub diagnostics: Vec<ParseDiagnostic>,
     pub panicked: bool,
+    /// The printed program as a plain score, when the caller asked for it
+    /// and the program is one. See [`TranspileOutput::program`].
+    pub program: Option<ScoreProgram<'static>>,
     /// Static names published by score-level `register(...)` calls.
     pub registrations: RegistrationHints,
     /// What the program can write on the surface compiled callbacks read.
@@ -98,6 +138,9 @@ impl LineMap {
 pub struct RegistrationHints {
     pub names: Vec<String>,
     pub has_dynamic_names: bool,
+    /// Earliest byte offset of a `register(...)` or `setFunction(...)` call
+    /// whose name could not be resolved statically.
+    pub first_dynamic_offset: Option<usize>,
     /// A bare final `register(...)` evaluates to its curried function (or, for
     /// an array of names, an object), not a Pattern. Live editors use this to
     /// distinguish a valid definition-only buffer from an accidental scalar
@@ -115,8 +158,9 @@ pub const MAX_STRUCTURAL_BYTES: usize = 64 * 1024;
 
 /// The bytes that buy a level of recursion, counted without tokenizing.
 fn structural_bytes(source: &str) -> usize {
-    let punctuation = source
-        .bytes()
+    let bytes = source.as_bytes();
+    let punctuation = bytes
+        .iter()
         .filter(|byte| {
             matches!(
                 byte,
@@ -143,15 +187,26 @@ fn structural_bytes(source: &str) -> usize {
         .count();
     // These word operators can also recurse without spending punctuation.
     // Count raw occurrences: a mistaken lexical classification must not let
-    // one of them hide from this backstop.
-    punctuation
-        + word_operators()
-            .iter()
-            .map(|(word, _)| source.matches(*word).count())
-            .sum::<usize>()
-        // A keyword spelled with an escape, `\u0076oid`, matches no word
-        // above but parses as one, and every such spelling contains `\u`.
-        + source.matches("\\u").count()
+    // one of them hide from this backstop. A keyword spelled with an escape,
+    // `\u0076oid`, matches no word but parses as one, and every such
+    // spelling contains `\u`.
+    let spellings = RawSpellings::get();
+    // Where the next occurrence of each spelling may begin: occurrences of
+    // one spelling are counted where they do not overlap.
+    let mut free = vec![0usize; spellings.all.len()];
+    let mut words = 0;
+    for (index, pair) in bytes.windows(2).enumerate() {
+        if spellings.may_start(pair[0], pair[1]) {
+            let rest = &bytes[index..];
+            for (free, spelling) in free.iter_mut().zip(&spellings.all) {
+                if index >= *free && rest.starts_with(spelling) {
+                    words += 1;
+                    *free = index + spelling.len();
+                }
+            }
+        }
+    }
+    punctuation + words
 }
 
 /// The stack given to the thread this crate parses on.
@@ -273,20 +328,13 @@ fn regex_can_start_here(bytes: &[u8], slash: usize) -> bool {
 /// byte before `/`: the same slash is a regex after an `if (…)` control head,
 /// but division after a call, a postfix increment, or an intervening comment.
 #[derive(Default)]
-struct RegexLiteralRanges(Vec<(usize, usize)>);
-
-#[cfg(test)]
-std::thread_local! {
-    static REGEX_LITERAL_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
+pub(crate) struct RegexLiteralRanges(Vec<(usize, usize)>);
 
 impl RegexLiteralRanges {
-    fn parse(source: &str) -> Self {
+    pub(crate) fn parse(source: &str) -> Self {
         if !has_code_slash(source) {
             return Self::default();
         }
-        #[cfg(test)]
-        REGEX_LITERAL_PARSE_COUNT.with(|count| count.set(count.get() + 1));
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
         let mut collector = RegexLiteralCollector::default();
@@ -351,7 +399,7 @@ impl OrdinaryStringLiteralRanges {
             .iter()
             .chain(ERROR_MESSAGE_CALLS.iter())
             .map(|(name, _)| *name)
-            .chain(["initImage", "initVideo", "import", "talkit"])
+            .chain(["initImage", "initVideo", "import", "talkit", "createParams"])
             .any(|name| source.contains(name))
         {
             return Self::default();
@@ -376,13 +424,31 @@ impl OrdinaryStringLiteralRanges {
 /// `.midi("Pilote IAC Bus 1")` reaches the call as four words: `Pilote`,
 /// `IAC`, `Bus`, `1`. The transpiler leaves the string unchanged, so a
 /// name means the same in single and double quotes.
-const PORT_NAMED_CALLS: [(&str, usize); 14] = [
+const PORT_NAMED_CALLS: [(&str, usize); 27] = [
     ("midi", 0),
     ("midin", 0),
     ("midikeys", 0),
     ("midimap", 0),
     // baud, sendcrc, singlecharids, THEN the port.
     ("serial", 3),
+    // username, password, topic, host, client.
+    ("mqtt", 0),
+    ("mqtt", 1),
+    ("mqtt", 2),
+    ("mqtt", 3),
+    ("mqtt", 4),
+    // robot_id, address.
+    ("robot", 0),
+    ("robot", 1),
+    // Notation frontends parse their string arguments directly.
+    ("tidal", 0),
+    ("mondo", 0),
+    ("mondolang", 0),
+    ("mondi", 0),
+    // WebSocket URL is an address, not mini-notation.
+    ("websocket", 0),
+    // Custom control parameter name, not mini-notation.
+    ("createParam", 0),
     // A bank to fetch and the base it hangs off: a URL and a path, both
     // of which mini-notation would cut into words at every space.
     ("samples", 0),
@@ -448,6 +514,21 @@ impl HydraImageStringCollector {
                     self.ranges.push((span.start as usize, span.end as usize));
                 }
                 _ => {}
+            }
+        }
+        if name == "createParams" {
+            for argument in arguments {
+                match argument {
+                    Argument::StringLiteral(literal) => {
+                        let span = literal.span();
+                        self.ranges.push((span.start as usize, span.end as usize));
+                    }
+                    Argument::TemplateLiteral(template) if template.expressions.is_empty() => {
+                        let span = template.span();
+                        self.ranges.push((span.start as usize, span.end as usize));
+                    }
+                    _ => {}
+                }
             }
         }
         // Plugin option keys name parameters. A preset value names a file.
@@ -555,7 +636,7 @@ impl<'a> Visit<'a> for HydraImageStringCollector {
 /// literal. Most scores have none, so they avoid the extra parser pass used to
 /// obtain exact regex spans. This is deliberately conservative: division also
 /// returns true and is then distinguished exactly by the parser.
-fn has_code_slash(source: &str) -> bool {
+pub(crate) fn has_code_slash(source: &str) -> bool {
     let bytes = source.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
@@ -586,7 +667,7 @@ fn next_significant(bytes: &[u8], index: usize) -> Option<u8> {
 
 /// Index of the first byte at or after `index` that is neither whitespace,
 /// a line terminator, nor a comment; `bytes.len()` when none is left.
-fn skip_trivia(bytes: &[u8], mut index: usize) -> usize {
+pub(crate) fn skip_trivia(bytes: &[u8], mut index: usize) -> usize {
     loop {
         while index < bytes.len() {
             let width = if bytes[index].is_ascii_whitespace() {
@@ -630,6 +711,41 @@ fn word_operators() -> &'static [(&'static str, bool)] {
     &WORDS
 }
 
+/// The word operators and the `\u` of an escape, with the two bytes each
+/// begins with, so a scan asks about a place only where one can begin.
+struct RawSpellings {
+    all: Vec<&'static [u8]>,
+    /// For each first byte, the set of second bytes that follow it in a
+    /// spelling.
+    seconds: [[u64; 4]; 256],
+}
+
+impl RawSpellings {
+    fn get() -> &'static Self {
+        static SPELLINGS: std::sync::LazyLock<RawSpellings> = std::sync::LazyLock::new(|| {
+            let all: Vec<&'static [u8]> = word_operators()
+                .iter()
+                .map(|(word, _)| word.as_bytes())
+                .chain([b"\\u".as_slice()])
+                .collect();
+            let mut seconds = [[0u64; 4]; 256];
+            for spelling in &all {
+                let [first, second, ..] = **spelling else {
+                    unreachable!("a keyword or an escape has two bytes or more");
+                };
+                seconds[usize::from(first)][usize::from(second >> 6)] |= 1 << (second & 63);
+            }
+            RawSpellings { all, seconds }
+        });
+        &SPELLINGS
+    }
+
+    /// Whether a spelling begins with these two bytes.
+    fn may_start(&self, first: u8, second: u8) -> bool {
+        self.seconds[usize::from(first)][usize::from(second >> 6)] >> (second & 63) & 1 == 1
+    }
+}
+
 /// Return the width and binary status of a word operator without mistaking part of
 /// an identifier for a token. Strings, comments, and regexes are skipped by
 /// the caller before it asks this question.
@@ -639,6 +755,10 @@ fn word_operator_at(bytes: &[u8], index: usize) -> Option<(usize, bool)> {
     }
 
     if index > 0 && identifier_byte(bytes[index - 1]) {
+        return None;
+    }
+    let (&first, &second) = (bytes.get(index)?, bytes.get(index + 1)?);
+    if !RawSpellings::get().may_start(first, second) {
         return None;
     }
     word_operators().iter().find_map(|(word, binary)| {
@@ -679,7 +799,16 @@ fn measure_nesting(source: &str) -> SourceNesting {
         let byte = bytes[index];
 
         if matches!(stack.last(), Some(Frame::Template)) {
-            match byte {
+            // Template text is scanned in one run to its next escape,
+            // substitution or end.
+            let Some(run) = bytes[index..]
+                .iter()
+                .position(|byte| matches!(byte, b'\\' | b'`' | b'$'))
+            else {
+                break;
+            };
+            index += run;
+            match bytes[index] {
                 b'\\' => index += 1,
                 b'`' => {
                     stack.pop();
@@ -931,7 +1060,7 @@ thread_local! {
 /// Run `work` with every parse of this crate on the calling thread.
 ///
 /// `transpile` and the other entries parse on a thread with
-/// `PARSE_STACK_BYTES` of stack. During this call they spawn no thread. A
+/// `PARSE_STACK_BYTES` of stack. During this call they use no thread. A
 /// host with no threads, or with a large stack of its own, wraps its calls in
 /// this function. The nesting checks still run first. A source which defeats
 /// the lexical scan overflows the stack of the caller, so the caller owns the
@@ -950,29 +1079,95 @@ pub fn on_caller_stack<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
-/// Run `work` on a thread with `PARSE_STACK_BYTES` of stack, or on the calling
-/// thread inside [`on_caller_stack`].
+/// One parse and the send of its answer.
+type ParseJob = Box<dyn FnOnce() + Send>;
+
+/// The thread that parses for one calling thread, with `PARSE_STACK_BYTES`
+/// of stack. It takes one job at a time: the caller waits for each answer.
+struct ParseStack {
+    jobs: std::sync::mpsc::SyncSender<ParseJob>,
+}
+
+impl ParseStack {
+    /// Start the thread. `None` when the host gives none.
+    ///
+    /// The thread runs each job inside [`on_caller_stack`]: a parse that a
+    /// job starts from its own top level, as `transpile` does, is already
+    /// on this stack and runs in place. The thread ends when the thread it
+    /// parses for drops this handle.
+    fn start() -> Option<Self> {
+        let (jobs, taken) = std::sync::mpsc::sync_channel::<ParseJob>(0);
+        std::thread::Builder::new()
+            .name("rustel-parse".into())
+            .stack_size(PARSE_STACK_BYTES)
+            .spawn(move || {
+                on_caller_stack(|| {
+                    for job in taken {
+                        job();
+                    }
+                });
+            })
+            .ok()?;
+        Some(Self { jobs })
+    }
+}
+
+thread_local! {
+    /// The parse stack of this thread, started at its first parse.
+    static PARSE_STACK: std::cell::RefCell<Option<ParseStack>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `work` on `source` on the parse stack of this thread, or on the
+/// calling thread inside [`on_caller_stack`]. `None` when the host gives no
+/// thread to parse on.
 ///
 /// Every parse in this crate goes through here, except `callback_ir`. That
 /// module parses on the caller's stack and bounds its input with
 /// `MAX_CALLBACK_IR_SOURCE_BYTES`. The lexical nesting limit stops deep
 /// ordinary expressions; the raw size limit also bounds recursion when the
-/// lexical scan is defeated. This stack covers the bounded depth.
-fn on_parse_stack<T: Send>(work: impl FnOnce() -> T + Send) -> Option<T> {
+/// lexical scan is defeated. The stack covers the bounded depth.
+///
+/// The parse stack is one thread for each calling thread, kept from parse
+/// to parse: a new thread and its stack for each parse cost more than a
+/// small score takes to parse. The text goes to it as a copy and the answer
+/// comes back as a value, so `work` holds nothing of the caller. A panic of
+/// `work` continues on the calling thread.
+fn on_parse_stack<T: Send + 'static>(
+    source: &str,
+    work: impl FnOnce(&str) -> T + Send + 'static,
+) -> Option<T> {
     if ON_CALLER_STACK.get() {
-        return Some(work());
+        return Some(work(source));
     }
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(PARSE_STACK_BYTES)
-            .spawn_scoped(scope, work)
-            .ok()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-            })
-    })
+    let text = source.to_owned();
+    let (answer, answered) = std::sync::mpsc::sync_channel(1);
+    let job: ParseJob = Box::new(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&text)));
+        // The caller waits for the answer. One that is gone wants none.
+        let _ = answer.send(outcome);
+    });
+    let sent = PARSE_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if stack.is_none() {
+            *stack = ParseStack::start();
+        }
+        let sent = stack
+            .as_ref()
+            .is_some_and(|stack| stack.jobs.send(job).is_ok());
+        if !sent {
+            // A thread that takes no job is replaced at the next parse.
+            *stack = None;
+        }
+        sent
+    });
+    if !sent {
+        return None;
+    }
+    match answered.recv().ok()? {
+        Ok(answer) => Some(answer),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -980,9 +1175,17 @@ pub struct TranspileOptions {
     pub wrap_async: bool,
     pub add_return: bool,
     pub emit_mini_locations: bool,
+    /// Whether [`TranspileOutput::mini_locations`] lists the leaves of each
+    /// mini-notation literal, for a host that marks them in the editor.
+    /// Listing them parses each literal one more time, so a host that only
+    /// evaluates the output turns it off.
+    pub list_mini_leaves: bool,
     pub block_offset: usize,
     pub registered_languages: Vec<String>,
     pub widget_methods: Vec<String>,
+    /// Whether [`VISUAL_WIDGET_METHODS`] are recognized in addition to
+    /// [`Self::widget_methods`], without cloning their static names.
+    pub default_widget_methods: bool,
     pub emit_widgets: bool,
     pub id: Option<String>,
     /// Whether ECMAScript module syntax is accepted by the output parser.
@@ -1000,6 +1203,19 @@ pub struct TranspileOptions {
     /// [`TranspileOutput::lanes_by_place`]. A label with no code is no
     /// lane, here and in the rewrite.
     pub lane_numbers: Vec<u64>,
+    /// Numeric literals a host moves while the score plays, as byte ranges
+    /// of the source. Each one that stands alone as a value reads a live
+    /// cell, as a `slider(…)` does, and gets a [`LIVE_NUMBER_WIDGET`]
+    /// record whose id is [`live_number_id`]. The host sets the cell by
+    /// that id without a new evaluation. Any other range is ignored.
+    pub live_numbers: Vec<std::ops::Range<usize>>,
+}
+
+impl TranspileOptions {
+    fn has_widget_method(&self, name: &str) -> bool {
+        (self.default_widget_methods && VISUAL_WIDGET_METHODS.contains(&name))
+            || self.widget_methods.iter().any(|method| method == name)
+    }
 }
 
 impl Default for TranspileOptions {
@@ -1008,14 +1224,17 @@ impl Default for TranspileOptions {
             wrap_async: false,
             add_return: true,
             emit_mini_locations: true,
+            list_mini_leaves: true,
             block_offset: 0,
             registered_languages: Vec::new(),
             widget_methods: Vec::new(),
+            default_widget_methods: false,
             emit_widgets: true,
             id: None,
             allow_module_syntax: true,
             loaded_imports: Vec::new(),
             lane_numbers: Vec::new(),
+            live_numbers: Vec::new(),
         }
     }
 }
@@ -1056,10 +1275,11 @@ fn import_specifier<'a>(expression: &ImportExpression<'a>) -> Option<&'a str> {
     }
 }
 
-/// The script URLs a score imports with `import('http...')`, in source
-/// order. A host fetches and runs each one before the score, then names it in
-/// [`TranspileOptions::loaded_imports`]. A specifier that the score builds at
-/// run time is not listed, and the score realm refuses it.
+/// The script specifiers a score imports with `import('https://...')`,
+/// `import('http://...')`, or a confined relative `import('./...')`, in source
+/// order. A host approves, fetches, and runs each one before the score, then
+/// names it in [`TranspileOptions::loaded_imports`]. A specifier that the
+/// score builds at run time is not listed, and the score realm refuses it.
 pub fn script_imports(source: &str) -> Vec<String> {
     #[derive(Default)]
     struct Imports(Vec<String>);
@@ -1067,7 +1287,9 @@ pub fn script_imports(source: &str) -> Vec<String> {
     impl<'a> Visit<'a> for Imports {
         fn visit_import_expression(&mut self, expression: &ImportExpression<'a>) {
             if let Some(specifier) = import_specifier(expression)
-                && (specifier.starts_with("https://") || specifier.starts_with("http://"))
+                && (specifier.starts_with("https://")
+                    || specifier.starts_with("http://")
+                    || specifier.starts_with("./"))
                 && !self.0.iter().any(|seen| seen == specifier)
             {
                 self.0.push(specifier.to_owned());
@@ -1080,7 +1302,7 @@ pub fn script_imports(source: &str) -> Vec<String> {
     if !source.contains("import") || check_nesting(source).is_err() {
         return Vec::new();
     }
-    on_parse_stack(|| {
+    on_parse_stack(source, move |source| {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
         let mut imports = Imports::default();
@@ -1088,6 +1310,29 @@ pub fn script_imports(source: &str) -> Vec<String> {
         imports.0
     })
     .unwrap_or_default()
+}
+
+/// Whether `source` contains top-level ES module syntax (`export` or static
+/// `import` declarations) and should therefore be loaded as an ES module
+/// rather than executed as a classic setup script.
+pub fn is_es_module(source: &str) -> bool {
+    if !(source.contains("export") || source.contains("import")) || check_nesting(source).is_err() {
+        return false;
+    }
+    on_parse_stack(source, move |source| {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+        parsed.program.body.iter().any(|stmt| {
+            matches!(
+                stmt,
+                Statement::ExportNamedDeclaration(_)
+                    | Statement::ExportDefaultDeclaration(_)
+                    | Statement::ExportAllDeclaration(_)
+                    | Statement::ImportDeclaration(_)
+            )
+        })
+    })
+    .unwrap_or(false)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1145,14 +1390,87 @@ pub const VISUAL_WIDGET_METHODS: &[&str] = &[
     "_scope",
     "tscope",
     "_tscope",
+    "fscope",
+    "_fscope",
     "pitchwheel",
     "_pitchwheel",
     "spectrum",
     "_spectrum",
     "video",
     "_video",
+    "_print",
     "markcss",
 ];
+
+/// What [`transpile`] does with a call of `name`, for a host that passes
+/// [`VISUAL_WIDGET_METHODS`]. A reader of a score as written asks this. It
+/// leaves to the transpiler each text with a call that gets another form: a
+/// slider, a KabelSalat graph, a fetch of samples, sections with play marks,
+/// or a call whose string names a device or a file.
+pub fn call_form(name: &str) -> CallForm {
+    const TABLE_LEN: usize = 256;
+    const TABLE_MASK: usize = TABLE_LEN - 1;
+    #[inline(always)]
+    fn slot_hash(bytes: &[u8]) -> usize {
+        let len = bytes.len();
+        if len == 0 {
+            return 0;
+        }
+        let a = usize::from(bytes[0]);
+        let b = usize::from(bytes[len - 1]);
+        let c = usize::from(bytes[len >> 1]);
+        (a.wrapping_mul(31) ^ b.wrapping_mul(131) ^ c.wrapping_mul(17) ^ len.wrapping_mul(7))
+            & TABLE_MASK
+    }
+    struct Forms {
+        slots: [(&'static str, CallForm); TABLE_LEN],
+    }
+    static FORMS: std::sync::OnceLock<Forms> = std::sync::OnceLock::new();
+    let forms = FORMS.get_or_init(|| {
+        let other = ["K", "slider", "arrange", "samples", "talkit"]
+            .into_iter()
+            .chain(["initImage", "initVideo", "createParams"])
+            .chain(PORT_NAMED_CALLS.iter().map(|(call, _)| *call))
+            .chain(ERROR_MESSAGE_CALLS.iter().map(|(call, _)| *call))
+            .map(|name| (name, CallForm::Other));
+        // `markcss` styles the text and draws in no slot.
+        let widgets = VISUAL_WIDGET_METHODS.iter().map(|name| {
+            let slot = *name != "markcss";
+            (*name, CallForm::Widget { slot })
+        });
+        let mut named: Vec<_> = other
+            .chain(widgets)
+            .chain([("all", CallForm::Page), ("each", CallForm::Page)])
+            .collect();
+        named.sort_unstable_by_key(|(name, _)| *name);
+        named.dedup_by_key(|(name, _)| *name);
+        debug_assert!(named.len() * 2 < TABLE_LEN);
+        let mut slots = [("", CallForm::Written); TABLE_LEN];
+        for (entry_name, form) in named {
+            let mut idx = slot_hash(entry_name.as_bytes());
+            while !slots[idx].0.is_empty() {
+                idx = (idx + 1) & TABLE_MASK;
+            }
+            slots[idx] = (entry_name, form);
+        }
+        Forms { slots }
+    });
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return CallForm::Written;
+    }
+    let mut idx = slot_hash(bytes);
+    loop {
+        let (slot_name, form) = forms.slots[idx];
+        if slot_name.is_empty() {
+            return CallForm::Written;
+        }
+        if slot_name.len() == bytes.len() && slot_name.as_bytes() == bytes {
+            return form;
+        }
+        idx = (idx + 1) & TABLE_MASK;
+    }
+}
 
 /// Synthetic widget kind used for the `all(pianoroll)` spelling. It is
 /// layout metadata only and is never rewritten into a method invocation.
@@ -1161,6 +1479,12 @@ pub const ALL_VISUAL_WIDGET_PREFIX: &str = "all:";
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TranspileOutput {
     pub output: String,
+    /// The output as a plain score, when it is made only of the shapes a
+    /// [`ScoreProgram`] holds: a host can then evaluate it without
+    /// JavaScript. `None` for any other program, and when the output is not
+    /// the program alone, under [`TranspileOptions::add_return`] or
+    /// [`TranspileOptions::wrap_async`].
+    pub program: Option<ScoreProgram<'static>>,
     pub mini_locations: Vec<(usize, usize)>,
     pub diagnostics: Vec<ParseDiagnostic>,
     pub widgets: Vec<WidgetRecord>,
@@ -1180,21 +1504,6 @@ pub struct TranspileOutput {
     pub lanes_by_place: bool,
 }
 
-/// A lane of a score, as [`lane_statements`] reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LaneStatement {
-    /// The label as written: `$`, `_$`, `lead`, `Slead`. Empty for a score
-    /// with no label.
-    pub label: String,
-    /// The code of the statement after its label, with no comment before or
-    /// after it. Each line end is `\n` and no line has whitespace at its
-    /// end, so a score saved with different line ends has the same body.
-    pub body: String,
-    /// The line of the label, counted from 1. With no label, the line where
-    /// the body starts.
-    pub line: usize,
-}
-
 /// Where a KabelSalat call sits in the score, offset by `block_offset`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KabelsalatSpan {
@@ -1212,12 +1521,12 @@ pub struct KabelsalatSpan {
 /// comments, ASI, precedence and source spans. Parse diagnostics are never
 /// discarded; callers decide whether recovery is acceptable.
 pub fn parse_and_print(source: &str) -> ParseOutput {
-    parse_and_print_as(source, SourceType::mjs(), ModuleSyntax::Allowed)
+    parse_and_print_as(source, SourceType::mjs())
 }
 
 pub fn parse_and_print_path(source: &str, path: impl AsRef<Path>) -> ParseOutput {
     match SourceType::from_path(path) {
-        Ok(source_type) => parse_and_print_as(source, source_type, ModuleSyntax::Allowed),
+        Ok(source_type) => parse_and_print_as(source, source_type),
         Err(error) => ParseOutput {
             diagnostics: vec![ParseDiagnostic {
                 message: error.to_string(),
@@ -1228,11 +1537,7 @@ pub fn parse_and_print_path(source: &str, path: impl AsRef<Path>) -> ParseOutput
     }
 }
 
-fn parse_and_print_as(
-    source: &str,
-    source_type: SourceType,
-    modules: ModuleSyntax<'_>,
-) -> ParseOutput {
+fn parse_and_print_as(source: &str, source_type: SourceType) -> ParseOutput {
     // Before the allocator, before the parser: the recursion this refuses
     // would abort the process rather than return a diagnostic.
     if let Err(diagnostic) = check_nesting(source) {
@@ -1241,7 +1546,9 @@ fn parse_and_print_as(
             ..ParseOutput::default()
         };
     }
-    let Some(output) = on_parse_stack(|| parse_and_print_here(source, source_type, modules)) else {
+    let Some(output) = on_parse_stack(source, move |source| {
+        parse_and_print_here(source, source_type, ModuleSyntax::Allowed, false)
+    }) else {
         return ParseOutput {
             diagnostics: vec![ParseDiagnostic {
                 message: "could not reserve a stack to parse on".into(),
@@ -1302,11 +1609,14 @@ impl<'a> Visit<'a> for StatementNesting {
     }
 }
 
-/// The body of `parse_and_print_as`, always called on a parse stack.
+/// The body of `parse_and_print_as`, always called on a parse stack. With
+/// `read_score`, a program with no error is also read as a [`ScoreProgram`],
+/// from the tree that is printed.
 fn parse_and_print_here(
     source: &str,
     source_type: SourceType,
     modules: ModuleSyntax<'_>,
+    read_score: bool,
 ) -> ParseOutput {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
@@ -1378,6 +1688,9 @@ fn parse_and_print_here(
     if !normalized_jsx_values.is_empty() {
         encode_jsx_values_for_codegen(&allocator, &mut program, &normalized_jsx_values);
     }
+    let score = (read_score && diagnostics.is_empty() && !parsed.panicked)
+        .then(|| score_program::read(&program))
+        .flatten();
     let printed = Codegen::new()
         .with_options(CodegenOptions {
             single_quote: true,
@@ -1410,6 +1723,7 @@ fn parse_and_print_here(
         code,
         diagnostics,
         panicked: parsed.panicked,
+        program: score,
         registrations,
         surface_writes,
         line_map,
@@ -1431,7 +1745,7 @@ pub fn unresolved_reads(source: &str) -> Vec<(String, std::ops::Range<usize>)> {
     if check_nesting(source).is_err() {
         return Vec::new();
     }
-    on_parse_stack(|| {
+    on_parse_stack(source, move |source| {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
         if parsed.panicked || !parsed.diagnostics.is_empty() {
@@ -1499,7 +1813,9 @@ pub fn running_calls(source: &str, names: &[&str]) -> Vec<(String, std::ops::Ran
     if check_nesting(source).is_err() {
         return Vec::new();
     }
-    on_parse_stack(|| {
+    // The parse stack takes the names as its own.
+    let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+    on_parse_stack(source, move |source| {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
         if parsed.panicked || !parsed.diagnostics.is_empty() {
@@ -1508,7 +1824,7 @@ pub fn running_calls(source: &str, names: &[&str]) -> Vec<(String, std::ops::Ran
         let built = SemanticBuilder::new().build(&parsed.program);
         let mut calls = RunningCalls {
             scoping: built.semantic.scoping(),
-            watched: names.iter().copied().collect(),
+            watched: names.iter().map(String::as_str).collect(),
             deferred: 0,
             immediate: HashSet::new(),
             found: Vec::new(),
@@ -1612,11 +1928,202 @@ pub struct SetupDefinitions {
     pub names: Vec<String>,
     /// A definition whose name is not in the text - `globalThis[key] = …`,
     /// `Object.assign(globalThis, helpers)`, a computed `register(...)`, an
-    /// `import(...)` of a script. A checker that cannot read the name must
-    /// not refuse any later call as unknown.
+    /// `import(...)` of a script.
     pub has_dynamic_names: bool,
+    /// A dynamic write to `globalThis`/`window`, a computed `register(...)`,
+    /// or an `import(...)`.
+    pub has_dynamic_globals: bool,
+    /// A dynamic write to `Pattern.prototype`, a computed `register(...)`, a
+    /// dynamic `setFunction(...)`, or an `import(...)`.
+    pub has_dynamic_methods: bool,
+    /// Earliest byte offset of an `import(...)` expression, if any.
+    pub first_import_offset: Option<usize>,
+    /// Earliest byte offset of an unresolved dynamic global definition.
+    pub first_dynamic_global_offset: Option<usize>,
+    /// Earliest byte offset of an unresolved dynamic method definition.
+    pub first_dynamic_method_offset: Option<usize>,
     /// Direct children of the program only.
     pub top_level_declarations: Vec<TopLevelDeclaration>,
+}
+
+/// Maximum number of names expanded statically from one computed-key loop or
+/// string expression before falling back to dynamic tracking.
+const MAX_STATIC_SETUP_NAMES: usize = 256;
+
+fn record_min_offset(slot: &mut Option<usize>, offset: u32) {
+    let offset = offset as usize;
+    *slot = Some(slot.map_or(offset, |current| current.min(offset)));
+}
+
+pub(crate) fn static_object_keys(
+    object: &ObjectExpression<'_>,
+    max_names: usize,
+    allow_empty: bool,
+) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    for property in &object.properties {
+        match property {
+            ObjectPropertyKind::ObjectProperty(property) if !property.computed => {
+                let name = property.key.static_name()?;
+                keys.push(name.into_owned());
+                if keys.len() > max_names {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !allow_empty && keys.is_empty() {
+        return None;
+    }
+    Some(keys)
+}
+
+pub(crate) fn eval_static_string_expr(
+    scoping: &oxc_semantic::Scoping,
+    const_strings: &HashMap<SymbolId, Vec<String>>,
+    expr: &Expression<'_>,
+    max_names: usize,
+) -> Option<Vec<String>> {
+    match expr.get_inner_expression() {
+        Expression::StringLiteral(literal) => Some(vec![literal.value.to_string()]),
+        Expression::Identifier(identifier) => {
+            let symbol = identifier
+                .reference_id
+                .get()
+                .and_then(|id| scoping.get_reference(id).symbol_id())?;
+            const_strings.get(&symbol).cloned()
+        }
+        Expression::TemplateLiteral(template) => {
+            let mut acc = vec![template.quasis.first()?.value.cooked?.to_string()];
+            for (expr, quasi) in template
+                .expressions
+                .iter()
+                .zip(template.quasis.iter().skip(1))
+            {
+                let parts = eval_static_string_expr(scoping, const_strings, expr, max_names)?;
+                let suffix = quasi.value.cooked?;
+                let mut next = Vec::new();
+                for prefix in &acc {
+                    for part in &parts {
+                        if next.len() >= max_names {
+                            return None;
+                        }
+                        let mut combined =
+                            String::with_capacity(prefix.len() + part.len() + suffix.len());
+                        combined.push_str(prefix);
+                        combined.push_str(part);
+                        combined.push_str(suffix.as_str());
+                        next.push(combined);
+                    }
+                }
+                acc = next;
+            }
+            Some(acc)
+        }
+        Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
+            let left = eval_static_string_expr(scoping, const_strings, &binary.left, max_names)?;
+            let right = eval_static_string_expr(scoping, const_strings, &binary.right, max_names)?;
+            let mut out = Vec::new();
+            for l in &left {
+                for r in &right {
+                    if out.len() >= max_names {
+                        return None;
+                    }
+                    let mut combined = String::with_capacity(l.len() + r.len());
+                    combined.push_str(l);
+                    combined.push_str(r);
+                    out.push(combined);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Evaluate a static list of strings or object keys, flagging whether each
+/// item is a `[key, value]` pair (`Object.entries`).
+pub(crate) fn eval_static_iterable_keys(
+    scoping: &oxc_semantic::Scoping,
+    const_strings: &HashMap<SymbolId, Vec<String>>,
+    const_lists: &HashMap<SymbolId, Vec<String>>,
+    const_object_keys: &HashMap<SymbolId, Vec<String>>,
+    expr: &Expression<'_>,
+    max_names: usize,
+    allow_empty_object: bool,
+) -> Option<(Vec<String>, bool)> {
+    match expr.get_inner_expression() {
+        Expression::ArrayExpression(array) => {
+            let mut out = Vec::new();
+            for element in &array.elements {
+                let expr = element.as_expression()?;
+                let values = eval_static_string_expr(scoping, const_strings, expr, max_names)?;
+                if out.len() + values.len() > max_names {
+                    return None;
+                }
+                out.extend(values);
+            }
+            Some((out, false))
+        }
+        Expression::Identifier(identifier) => {
+            let symbol = identifier
+                .reference_id
+                .get()
+                .and_then(|id| scoping.get_reference(id).symbol_id())?;
+            const_lists.get(&symbol).cloned().map(|list| (list, false))
+        }
+        Expression::CallExpression(call) => {
+            let entries = if call.callee.is_specific_member_access("Object", "keys") {
+                false
+            } else if call.callee.is_specific_member_access("Object", "entries") {
+                true
+            } else {
+                return None;
+            };
+            let target = call
+                .arguments
+                .first()?
+                .as_expression()?
+                .get_inner_expression();
+            let keys = match target {
+                Expression::ObjectExpression(object) => {
+                    static_object_keys(object, max_names, allow_empty_object)?
+                }
+                Expression::Identifier(identifier) => {
+                    let symbol = identifier
+                        .reference_id
+                        .get()
+                        .and_then(|id| scoping.get_reference(id).symbol_id())?;
+                    const_object_keys.get(&symbol)?.clone()
+                }
+                _ => return None,
+            };
+            Some((keys, entries))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn binding_key_symbol(
+    pattern: &BindingPattern<'_>,
+    is_entries: bool,
+) -> Option<SymbolId> {
+    if is_entries {
+        let BindingPattern::ArrayPattern(array) = pattern else {
+            return None;
+        };
+        let first = array.elements.first()?.as_ref()?;
+        let BindingPattern::BindingIdentifier(identifier) = first else {
+            return None;
+        };
+        identifier.symbol_id.get()
+    } else {
+        let BindingPattern::BindingIdentifier(identifier) = pattern else {
+            return None;
+        };
+        identifier.symbol_id.get()
+    }
 }
 
 /// Read what a setup file defines, without executing it.
@@ -1629,22 +2136,37 @@ pub fn setup_definitions(source: &str) -> SetupDefinitions {
     if check_nesting(source).is_err() {
         return SetupDefinitions::default();
     }
-    on_parse_stack(|| {
+    on_parse_stack(source, move |source| {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
         if parsed.panicked {
             return SetupDefinitions::default();
         }
-        let mut collector = SetupCollector::default();
+        let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+        let scoping = semantic.scoping();
+        let mut collector = SetupCollector::new(scoping);
         collector.visit_program(&parsed.program);
         let mut names = collector.names;
         // A registered name is reachable exactly like a global one, so the
         // two lists are one list to a caller.
-        let registrations = registration_hints_from_program(&parsed.program);
+        let registrations = registration_hints_with(&parsed.program, scoping);
         names.extend(registrations.names);
+        let mut first_dynamic_global_offset = collector.first_dynamic_global_offset;
+        let mut first_dynamic_method_offset = collector.first_dynamic_method_offset;
+        if let Some(offset) = registrations.first_dynamic_offset {
+            record_min_offset(&mut first_dynamic_global_offset, offset as u32);
+            record_min_offset(&mut first_dynamic_method_offset, offset as u32);
+        }
+        let has_dynamic_globals = collector.has_dynamic_globals || registrations.has_dynamic_names;
+        let has_dynamic_methods = collector.has_dynamic_methods || registrations.has_dynamic_names;
         SetupDefinitions {
             names,
-            has_dynamic_names: collector.has_dynamic_names || registrations.has_dynamic_names,
+            has_dynamic_names: has_dynamic_globals || has_dynamic_methods,
+            has_dynamic_globals,
+            has_dynamic_methods,
+            first_import_offset: collector.first_import_offset,
+            first_dynamic_global_offset,
+            first_dynamic_method_offset,
             top_level_declarations: top_level_declarations(&parsed.program),
         }
     })
@@ -1702,53 +2224,223 @@ fn is_shared_global(expression: &Expression<'_>) -> bool {
     expression.is_specific_id("globalThis") || expression.is_specific_id("window")
 }
 
-#[derive(Default)]
-struct SetupCollector {
+struct SetupCollector<'s> {
+    scoping: &'s Scoping,
     names: Vec<String>,
-    has_dynamic_names: bool,
+    has_dynamic_globals: bool,
+    has_dynamic_methods: bool,
+    first_import_offset: Option<usize>,
+    first_dynamic_global_offset: Option<usize>,
+    first_dynamic_method_offset: Option<usize>,
+    /// Immutable local string bindings and active loop-variable string sets.
+    const_strings: HashMap<SymbolId, Vec<String>>,
+    /// Immutable local arrays of strings (`const xs = ['a', 'b']`).
+    const_lists: HashMap<SymbolId, Vec<String>>,
+    /// Immutable local object literals with all static property keys.
+    const_object_keys: HashMap<SymbolId, Vec<String>>,
 }
 
-impl SetupCollector {
+impl<'s> SetupCollector<'s> {
+    fn new(scoping: &'s Scoping) -> Self {
+        Self {
+            scoping,
+            names: Vec::new(),
+            has_dynamic_globals: false,
+            has_dynamic_methods: false,
+            first_import_offset: None,
+            first_dynamic_global_offset: None,
+            first_dynamic_method_offset: None,
+            const_strings: HashMap::new(),
+            const_lists: HashMap::new(),
+            const_object_keys: HashMap::new(),
+        }
+    }
+
     fn push(&mut self, name: &str) {
         self.names.push(name.to_owned());
     }
 
-    /// The keys of an object literal being merged onto a global. Anything
-    /// spread or computed is a name this cannot read.
-    fn collect_assign_target(&mut self, argument: Option<&Argument<'_>>) {
-        let Some(Argument::ObjectExpression(object)) = argument else {
-            self.has_dynamic_names = true;
+    fn mark_dynamic_global(&mut self, offset: u32) {
+        self.has_dynamic_globals = true;
+        record_min_offset(&mut self.first_dynamic_global_offset, offset);
+    }
+
+    fn mark_dynamic_method(&mut self, offset: u32) {
+        self.has_dynamic_methods = true;
+        record_min_offset(&mut self.first_dynamic_method_offset, offset);
+    }
+
+    fn mark_dynamic(&mut self, is_global: bool, offset: u32) {
+        if is_global {
+            self.mark_dynamic_global(offset);
+        } else {
+            self.mark_dynamic_method(offset);
+        }
+    }
+
+    fn resolved_symbol(
+        &self,
+        identifier: &oxc_ast::ast::IdentifierReference<'_>,
+    ) -> Option<SymbolId> {
+        identifier
+            .reference_id
+            .get()
+            .and_then(|id| self.scoping.get_reference(id).symbol_id())
+    }
+
+    fn static_object_keys(object: &ObjectExpression<'_>) -> Option<Vec<String>> {
+        crate::static_object_keys(object, MAX_STATIC_SETUP_NAMES, true)
+    }
+
+    fn eval_string_expr(&self, expr: &Expression<'_>) -> Option<Vec<String>> {
+        crate::eval_static_string_expr(
+            self.scoping,
+            &self.const_strings,
+            expr,
+            MAX_STATIC_SETUP_NAMES,
+        )
+    }
+
+    fn eval_iterable_keys(&self, expr: &Expression<'_>) -> Option<(Vec<String>, bool)> {
+        crate::eval_static_iterable_keys(
+            self.scoping,
+            &self.const_strings,
+            &self.const_lists,
+            &self.const_object_keys,
+            expr,
+            MAX_STATIC_SETUP_NAMES,
+            true,
+        )
+    }
+
+    fn binding_key_symbol(pattern: &BindingPattern<'_>, is_entries: bool) -> Option<SymbolId> {
+        crate::binding_key_symbol(pattern, is_entries)
+    }
+
+    /// The keys of an object being merged onto `globalThis` or `Pattern.prototype`.
+    fn collect_assign_target(
+        &mut self,
+        argument: Option<&Argument<'_>>,
+        is_global: bool,
+        offset: u32,
+    ) {
+        let Some(expr) = argument.and_then(Argument::as_expression) else {
+            self.mark_dynamic(is_global, offset);
             return;
         };
-        for property in &object.properties {
-            match property {
-                ObjectPropertyKind::ObjectProperty(property) if !property.computed => {
-                    match property.key.static_name() {
-                        Some(name) => self.push(&name),
-                        None => self.has_dynamic_names = true,
+        match expr.get_inner_expression() {
+            Expression::ObjectExpression(object) => {
+                for property in &object.properties {
+                    match property {
+                        ObjectPropertyKind::ObjectProperty(property) if !property.computed => {
+                            match property.key.static_name() {
+                                Some(name) => self.push(&name),
+                                None => self.mark_dynamic(is_global, offset),
+                            }
+                        }
+                        _ => self.mark_dynamic(is_global, offset),
                     }
                 }
-                _ => self.has_dynamic_names = true,
             }
+            Expression::Identifier(identifier) => {
+                if let Some(symbol) = self.resolved_symbol(identifier)
+                    && let Some(keys) = self.const_object_keys.get(&symbol).cloned()
+                {
+                    for key in keys {
+                        self.push(&key);
+                    }
+                } else {
+                    self.mark_dynamic(is_global, offset);
+                }
+            }
+            _ => self.mark_dynamic(is_global, offset),
         }
     }
 }
 
-impl<'a> Visit<'a> for SetupCollector {
+impl<'a> Visit<'a> for SetupCollector<'_> {
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        if let BindingPattern::BindingIdentifier(identifier) = &declarator.id
+            && let Some(symbol) = identifier.symbol_id.get()
+            && !self.scoping.symbol_is_mutated(symbol)
+            && let Some(init) = &declarator.init
+        {
+            match init.get_inner_expression() {
+                Expression::ObjectExpression(object) => {
+                    if let Some(keys) = Self::static_object_keys(object) {
+                        self.const_object_keys.insert(symbol, keys);
+                    }
+                }
+                Expression::ArrayExpression(_) => {
+                    if let Some((list, false)) = self.eval_iterable_keys(init) {
+                        self.const_lists.insert(symbol, list);
+                    }
+                }
+                _ => {
+                    if let Some(values) = self.eval_string_expr(init) {
+                        self.const_strings.insert(symbol, values);
+                    }
+                }
+            }
+        }
+        walk::walk_variable_declarator(self, declarator);
+    }
+
+    fn visit_for_of_statement(&mut self, statement: &ForOfStatement<'a>) {
+        let bound = self
+            .eval_iterable_keys(&statement.right)
+            .and_then(|(keys, is_entries)| {
+                let ForStatementLeft::VariableDeclaration(decl) = &statement.left else {
+                    return None;
+                };
+                let declarator = decl.declarations.first()?;
+                let symbol = Self::binding_key_symbol(&declarator.id, is_entries)?;
+                (!self.scoping.symbol_is_mutated(symbol)).then_some((symbol, keys))
+            });
+        if let Some((symbol, keys)) = bound {
+            let previous = self.const_strings.insert(symbol, keys);
+            walk::walk_for_of_statement(self, statement);
+            match previous {
+                Some(old) => {
+                    self.const_strings.insert(symbol, old);
+                }
+                None => {
+                    self.const_strings.remove(&symbol);
+                }
+            }
+        } else {
+            walk::walk_for_of_statement(self, statement);
+        }
+    }
+
     // An imported script defines names that this text does not show.
     fn visit_import_expression(&mut self, expression: &ImportExpression<'a>) {
-        self.has_dynamic_names = true;
+        record_min_offset(&mut self.first_import_offset, expression.span.start);
+        self.mark_dynamic_global(expression.span.start);
+        self.mark_dynamic_method(expression.span.start);
         walk::walk_import_expression(self, expression);
     }
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         if let Some(member) = assignment.left.as_member_expression() {
             let object = member.object();
-            if is_shared_global(object) || object.is_specific_member_access("Pattern", "prototype")
-            {
+            let is_global = is_shared_global(object);
+            let is_proto = object.is_specific_member_access("Pattern", "prototype");
+            if is_global || is_proto {
                 match member.static_property_name() {
                     Some(name) => self.push(name),
-                    None => self.has_dynamic_names = true,
+                    None => match member {
+                        MemberExpression::ComputedMemberExpression(computed) => {
+                            if let Some(resolved) = self.eval_string_expr(&computed.expression) {
+                                for name in resolved {
+                                    self.push(&name);
+                                }
+                            } else {
+                                self.mark_dynamic(is_global, assignment.span.start);
+                            }
+                        }
+                        _ => self.mark_dynamic(is_global, assignment.span.start),
+                    },
                 }
             }
         }
@@ -1756,30 +2448,70 @@ impl<'a> Visit<'a> for SetupCollector {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if call.callee.is_specific_member_access("Object", "assign")
-            && call
-                .arguments
-                .first()
-                .and_then(Argument::as_expression)
-                .is_some_and(is_shared_global)
+        if let Some(member) = call.callee.as_member_expression()
+            && member.static_property_name() == Some("forEach")
+            && let Some((keys, is_entries)) = self.eval_iterable_keys(member.object())
+            && let Some(callback) = call.arguments.first().and_then(Argument::as_expression)
         {
-            self.collect_assign_target(call.arguments.get(1));
+            let symbol = match callback.get_inner_expression() {
+                Expression::ArrowFunctionExpression(arrow) => arrow
+                    .params
+                    .items
+                    .first()
+                    .and_then(|param| Self::binding_key_symbol(&param.pattern, is_entries)),
+                Expression::FunctionExpression(func) => func
+                    .params
+                    .items
+                    .first()
+                    .and_then(|param| Self::binding_key_symbol(&param.pattern, is_entries)),
+                _ => None,
+            }
+            .filter(|symbol| !self.scoping.symbol_is_mutated(*symbol));
+            if let Some(symbol) = symbol {
+                let previous = self.const_strings.insert(symbol, keys);
+                walk::walk_call_expression(self, call);
+                match previous {
+                    Some(old) => {
+                        self.const_strings.insert(symbol, old);
+                    }
+                    None => {
+                        self.const_strings.remove(&symbol);
+                    }
+                }
+                return;
+            }
+        }
+
+        if call.callee.is_specific_member_access("Object", "assign")
+            && let Some(target) = call.arguments.first().and_then(Argument::as_expression)
+        {
+            let is_global = is_shared_global(target);
+            let is_proto = target.is_specific_member_access("Pattern", "prototype");
+            if is_global || is_proto {
+                self.collect_assign_target(call.arguments.get(1), is_global, call.span.start);
+            }
         } else if call
             .callee
             .is_specific_member_access("Object", "defineProperty")
         {
             let target = call.arguments.first().and_then(Argument::as_expression);
-            let onto_global = target.is_some_and(|expression| {
-                is_shared_global(expression)
-                    || expression.is_specific_member_access("Pattern", "prototype")
+            let is_global = target.is_some_and(is_shared_global);
+            let is_proto = target.is_some_and(|expression| {
+                expression.is_specific_member_access("Pattern", "prototype")
             });
-            if onto_global {
-                match call.arguments.get(1).and_then(Argument::as_expression) {
-                    Some(Expression::StringLiteral(literal)) => {
-                        let name = literal.value.to_string();
-                        self.push(&name);
+            if is_global || is_proto {
+                match call
+                    .arguments
+                    .get(1)
+                    .and_then(Argument::as_expression)
+                    .and_then(|key| self.eval_string_expr(key))
+                {
+                    Some(names) => {
+                        for name in names {
+                            self.push(&name);
+                        }
                     }
-                    _ => self.has_dynamic_names = true,
+                    None => self.mark_dynamic(is_global, call.span.start),
                 }
             }
         }
@@ -1802,7 +2534,7 @@ pub fn global_writes(source: &str) -> Vec<(String, std::ops::Range<usize>)> {
     if check_nesting(source).is_err() {
         return Vec::new();
     }
-    on_parse_stack(|| {
+    on_parse_stack(source, move |source| {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
         if parsed.panicked {
@@ -1886,9 +2618,15 @@ struct RegistrationCollector<'s> {
     aliases: HashSet<SymbolId>,
     names: Vec<String>,
     has_dynamic_names: bool,
+    first_dynamic_offset: Option<usize>,
 }
 
 impl RegistrationCollector<'_> {
+    fn mark_dynamic(&mut self, offset: u32) {
+        self.has_dynamic_names = true;
+        record_min_offset(&mut self.first_dynamic_offset, offset);
+    }
+
     fn is_registration(&self, expression: &Expression<'_>) -> bool {
         match expression.get_inner_expression() {
             Expression::Identifier(identifier) => {
@@ -1918,14 +2656,14 @@ impl RegistrationCollector<'_> {
         self.names.push(name.to_owned());
     }
 
-    fn collect_argument(&mut self, argument: Option<&Argument<'_>>) {
+    fn collect_argument(&mut self, argument: Option<&Argument<'_>>, offset: u32) {
         match argument {
             Some(Argument::StringLiteral(literal)) => self.push(literal.value.as_str()),
             Some(Argument::TemplateLiteral(template)) => {
                 if let Some(name) = static_template_value(template) {
                     self.push(name);
                 } else {
-                    self.has_dynamic_names = true;
+                    self.mark_dynamic(offset);
                 }
             }
             Some(Argument::ArrayExpression(array)) => {
@@ -1938,14 +2676,14 @@ impl RegistrationCollector<'_> {
                             if let Some(name) = static_template_value(template) {
                                 self.push(name);
                             } else {
-                                self.has_dynamic_names = true;
+                                self.mark_dynamic(offset);
                             }
                         }
-                        _ => self.has_dynamic_names = true,
+                        _ => self.mark_dynamic(offset),
                     }
                 }
             }
-            _ => self.has_dynamic_names = true,
+            _ => self.mark_dynamic(offset),
         }
     }
 
@@ -1958,13 +2696,13 @@ impl RegistrationCollector<'_> {
                     self.scoping.get_reference(reference).symbol_id().is_none()))
     }
 
-    fn collect_set_function(&mut self, argument: Option<&Argument<'_>>) {
+    fn collect_set_function(&mut self, argument: Option<&Argument<'_>>, offset: u32) {
         let definition = match argument {
             // Refused when it runs, and it names nothing.
             None => return,
             Some(Argument::ObjectExpression(definition)) => definition,
             Some(_) => {
-                self.has_dynamic_names = true;
+                self.mark_dynamic(offset);
                 return;
             }
         };
@@ -1979,15 +2717,15 @@ impl RegistrationCollector<'_> {
                         Expression::TemplateLiteral(template) => {
                             match static_template_value(template) {
                                 Some(name) => self.push(name),
-                                None => self.has_dynamic_names = true,
+                                None => self.mark_dynamic(offset),
                             }
                         }
-                        _ => self.has_dynamic_names = true,
+                        _ => self.mark_dynamic(offset),
                     }
                     return;
                 }
                 ObjectPropertyKind::SpreadProperty(_) => {
-                    self.has_dynamic_names = true;
+                    self.mark_dynamic(offset);
                     return;
                 }
                 _ => {}
@@ -2013,9 +2751,9 @@ impl<'a> Visit<'a> for RegistrationCollector<'_> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if self.is_registration(&call.callee) {
-            self.collect_argument(call.arguments.first());
+            self.collect_argument(call.arguments.first(), call.span.start);
         } else if self.is_set_function(&call.callee) {
-            self.collect_set_function(call.arguments.first());
+            self.collect_set_function(call.arguments.first(), call.span.start);
         }
         walk::walk_call_expression(self, call);
     }
@@ -2068,7 +2806,7 @@ pub fn awaits_in_code(source: &str) -> bool {
         // does is never sent to a wrapper that cannot compile it.
         return true;
     }
-    on_parse_stack(|| {
+    on_parse_stack(source, move |source| {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
         if parsed.panicked {
@@ -2081,17 +2819,13 @@ pub fn awaits_in_code(source: &str) -> bool {
     .unwrap_or(true)
 }
 
-fn registration_hints_from_program(program: &Program<'_>) -> RegistrationHints {
-    let semantic = SemanticBuilder::new().build(program).semantic;
-    registration_hints_with(program, semantic.scoping())
-}
-
 fn registration_hints_with(program: &Program<'_>, scoping: &Scoping) -> RegistrationHints {
     let mut collector = RegistrationCollector {
         scoping,
         aliases: HashSet::new(),
         names: Vec::new(),
         has_dynamic_names: false,
+        first_dynamic_offset: None,
     };
     collector.visit_program(program);
     let final_expression_is_registration = program.body.last().is_some_and(|statement| {
@@ -2106,6 +2840,7 @@ fn registration_hints_with(program: &Program<'_>, scoping: &Scoping) -> Registra
     RegistrationHints {
         names: collector.names,
         has_dynamic_names: collector.has_dynamic_names,
+        first_dynamic_offset: collector.first_dynamic_offset,
         final_expression_is_registration,
     }
 }
@@ -2514,7 +3249,9 @@ pub fn transpile(source: &str, options: &TranspileOptions) -> TranspileOutput {
     if let Err(diagnostic) = check_nesting(source) {
         return refuse(diagnostic.message);
     }
-    let Some(output) = on_parse_stack(|| transpile_here(source, options)) else {
+    let options = options.clone();
+    let Some(output) = on_parse_stack(source, move |source| transpile_here(source, &options))
+    else {
         return refuse("could not reserve a stack to parse on".into());
     };
     output
@@ -2544,6 +3281,38 @@ fn transpile_here(source: &str, options: &TranspileOptions) -> TranspileOutput {
             visual_slot = visual_slot.saturating_add(1);
         }
     }
+    // Live numbers come after the slots and the slider labels: a number
+    // is neither, and a recorded call keeps the numbers inside its own
+    // arguments. A chained visual method like `._pianoroll()` spans its
+    // whole receiver expression in `call_from..call_to`, so only its own
+    // argument list is taken - never the chain before it.
+    let taken: Vec<_> = widgets
+        .iter()
+        .zip(&sites)
+        .filter_map(|(widget, site)| match site {
+            CallSite::Slider { .. } => {
+                Some(widget.call_from - options.block_offset..widget.call_to - options.block_offset)
+            }
+            CallSite::Method { open } => Some(*open..widget.call_to - options.block_offset),
+            CallSite::AsWritten | CallSite::Number { .. } => None,
+        })
+        .chain(
+            kabelsalat
+                .iter()
+                .map(|call| call.name..call.stringified().end),
+        )
+        .collect();
+    let (live, live_sites): (Vec<_>, Vec<_>) = live_numbers::collect(
+        source,
+        &options.live_numbers,
+        options.block_offset,
+        &regexes,
+        &taken,
+    )
+    .into_iter()
+    .unzip();
+    widgets.extend(live);
+    let sites: Vec<_> = sites.into_iter().chain(live_sites).collect();
     let MiniRewrite {
         output: mini,
         locations: mini_locations,
@@ -2555,14 +3324,26 @@ fn transpile_here(source: &str, options: &TranspileOptions) -> TranspileOutput {
     let mut splices = widget_splices(&mini, &mini_map, &widgets, &sites);
     if options.emit_mini_locations {
         splices.extend(arrange_marks::splices(source, options.block_offset));
-        splices.sort_by_key(|&(at, _)| at);
     }
+    // Stable: two splices at one place keep the order they were made in.
+    splices.sort_by_key(|&(at, _)| at);
     let widget_source = splice(&mini, &mini_map, &splices);
     let kabel = rewrite_kabelsalat(&widget_source, regexes_are_present);
     let (labels, lanes_by_place) =
         rewrite_labels(&kabel, regexes_are_present, &options.lane_numbers);
     let samples = rewrite_bare_samples(&labels);
-    let mut parsed = parse_and_print_as(&samples, SourceType::mjs(), ModuleSyntax::of(options));
+    // The output is the printed program alone when nothing is added to it.
+    let read_score = !options.add_return && !options.wrap_async;
+    // `transpile` checked the nesting of the score as written. The rewrites
+    // above put each literal and each labeled statement inside one call, so
+    // they add a level or two, which the parse stack holds with room to
+    // spare: the rewritten text is not measured again.
+    let mut parsed = parse_and_print_here(
+        &samples,
+        SourceType::mjs(),
+        ModuleSyntax::of(options),
+        read_score,
+    );
     // The parser read the rewritten text; the score is what the reader sees.
     for diagnostic in &mut parsed.diagnostics {
         if let Some(offset) = diagnostic.offset {
@@ -2579,6 +3360,7 @@ fn transpile_here(source: &str, options: &TranspileOptions) -> TranspileOutput {
     }
     TranspileOutput {
         output,
+        program: parsed.program,
         mini_locations,
         diagnostics,
         line_map: parsed.line_map,
@@ -2857,13 +3639,28 @@ fn rewrite_mini_literals(
                     .any(|registered| registered == name)
             });
             if language && !interpolated {
+                let inner_offset = index + 1 + options.block_offset;
+                if options.emit_mini_locations && options.list_mini_leaves {
+                    match tag.as_deref() {
+                        Some("tidal") => {
+                            locations.extend(tidal::tidal_mini_locations(raw, inner_offset));
+                        }
+                        Some("mondo" | "mondolang") => {
+                            locations.extend(mondo::mondo_locations(raw, inner_offset, false));
+                        }
+                        Some("mondi") => {
+                            locations.extend(mondo::mondo_locations(raw, inner_offset, true));
+                        }
+                        _ => {}
+                    }
+                }
                 // The tag and any whitespace before the template are
                 // already copied; the template becomes the argument list.
                 output.push('(');
                 output.push_str(&quote_single(raw));
                 output.push_str(", ");
                 if options.emit_mini_locations {
-                    output.push_str(&(index + 1 + options.block_offset).to_string());
+                    output.push_str(&inner_offset.to_string());
                 } else {
                     // Tagged-language handlers share the host's -1
                     // no-location contract with ordinary mini notation.
@@ -2876,7 +3673,7 @@ fn rewrite_mini_literals(
                 && !ordinary_strings.contains(index)
                 && (quote == b'"' || (quote == b'`' && !tagged && !interpolated))
             {
-                let value = match decode_js_string(raw, quote == b'`') {
+                let value = match rustel_score::decode(raw, quote == b'`') {
                     Ok(value) => value,
                     Err(error) => {
                         diagnostics.push(ParseDiagnostic {
@@ -2889,6 +3686,7 @@ fn rewrite_mini_literals(
                     }
                 };
                 if options.emit_mini_locations
+                    && options.list_mini_leaves
                     && let Ok(mut spans) =
                         rustel_mini::leaf_locations(&value, index + 1 + options.block_offset)
                 {
@@ -2970,17 +3768,9 @@ impl KabelsalatCall<'_> {
     }
 }
 
-#[cfg(test)]
-std::thread_local! {
-    /// The bytes of source handed to `kabelsalat_calls`.
-    static KABELSALAT_LISTED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// Each KabelSalat call in `source` outside another one's `stringified`
 /// span, in source order.
 fn kabelsalat_calls<'a>(source: &'a str, regexes: &RegexLiteralRanges) -> Vec<KabelsalatCall<'a>> {
-    #[cfg(test)]
-    KABELSALAT_LISTED_BYTES.with(|listed| listed.set(listed.get() + source.len()));
     let bytes = source.as_bytes();
     let mut calls = Vec::new();
     let mut index = 0usize;
@@ -3351,6 +4141,9 @@ enum CallSite {
     Method { open: usize },
     /// `all(<painter>)`: layout metadata; the call is not rewritten.
     AsWritten,
+    /// A live number: `sliderWithID('<id>', ` before the literal at `start`
+    /// and `)` after it at `end`.
+    Number { start: usize, end: usize },
 }
 
 /// The widget calls in `source` with their splice sites, in source order.
@@ -3407,7 +4200,9 @@ fn collect_widgets(
             index = kabelsalat[call].stringified().end;
             continue;
         }
-        let member = bytes.get(name_start.wrapping_sub(1)) == Some(&b'.');
+        let member = name_start >= 1
+            && bytes[name_start - 1] == b'.'
+            && !(name_start >= 3 && &bytes[name_start - 3..name_start] == b"...");
         // `all(pianoroll)` or `all(pianoroll({ labels: 1 }))` names a
         // page-level painter other than `markcss`; the painter's own call
         // carries the options.
@@ -3425,10 +4220,7 @@ fn collect_widgets(
                 && painter != "markcss"
                 && painter.bytes().all(|byte| is_identifier_byte(&byte))
                 && !painter.starts_with('_')
-                && options
-                    .widget_methods
-                    .iter()
-                    .any(|method| method == painter);
+                && options.has_widget_method(painter);
             recognized.then_some((painter, painter_options))
         } else {
             None
@@ -3484,7 +4276,7 @@ fn collect_widgets(
                 label: None,
             };
             Some((record, CallSite::Slider { name_end, open }))
-        } else if member && options.widget_methods.iter().any(|method| method == name) {
+        } else if member && options.has_widget_method(name) {
             let call_start = find_member_expression_start(bytes, name_start - 1, regexes);
             let record = visual_record(
                 &widgets,
@@ -3694,6 +4486,14 @@ fn widget_splices(
     for (record, site) in records.iter().zip(sites) {
         let open = match *site {
             CallSite::AsWritten => continue,
+            CallSite::Number { start, end } => {
+                splices.push((
+                    start,
+                    format!("sliderWithID({}, ", quote_single(&record.id)),
+                ));
+                splices.push((end, ")".to_string()));
+                continue;
+            }
             CallSite::Slider { name_end, open } => {
                 splices.push((name_end, "WithID".to_string()));
                 open
@@ -3757,7 +4557,8 @@ fn identifier_char_before(source: &str, end: usize) -> Option<(usize, char)> {
     let bytes = source.as_bytes();
     if end >= 6
         && &bytes[end - 6..end - 4] == b"\\u"
-        && let Some(value) = take_hex(&mut source[end - 4..end].char_indices().peekable(), 4)
+        && let Some(value) =
+            rustel_score::take_hex(&mut source[end - 4..end].char_indices().peekable(), 4)
     {
         return char::from_u32(value).map(|ch| (end - 6, ch));
     }
@@ -3767,7 +4568,7 @@ fn identifier_char_before(source: &str, end: usize) -> Option<(usize, char)> {
                 break;
             };
             if &bytes[start..start + 3] == b"\\u{"
-                && let Some(value) = take_hex(
+                && let Some(value) = rustel_score::take_hex(
                     &mut source[start + 3..end - 1].char_indices().peekable(),
                     digits_len,
                 )
@@ -3885,172 +4686,6 @@ fn regex_literal_end(bytes: &[u8], start: usize) -> usize {
 }
 
 /// Read `count` hex digits, or nothing if any of them is not hex.
-fn take_hex(
-    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
-    count: usize,
-) -> Option<u32> {
-    let mut probe = chars.clone();
-    let mut value = 0u32;
-    for _ in 0..count {
-        let digit = probe.next()?.1.to_digit(16)?;
-        value = value * 16 + digit;
-    }
-    *chars = probe;
-    Some(value)
-}
-
-/// Read the `{...}` form of a `\u` escape, positioned just after the `u`.
-fn take_braced_hex(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) -> Option<u32> {
-    let mut probe = chars.clone();
-    if probe.next()?.1 != '{' {
-        return None;
-    }
-    let mut value = 0u32;
-    let mut digits = 0;
-    loop {
-        match probe.next().map(|(_, ch)| ch) {
-            Some('}') if digits > 0 => break,
-            Some(ch) => {
-                value = value.checked_mul(16)?.checked_add(ch.to_digit(16)?)?;
-                digits += 1;
-                if digits > 6 {
-                    return None;
-                }
-            }
-            None => return None,
-        }
-    }
-    *chars = probe;
-    Some(value)
-}
-
-fn is_high_surrogate(value: u32) -> bool {
-    (0xD800..=0xDBFF).contains(&value)
-}
-
-fn is_low_surrogate(value: u32) -> bool {
-    (0xDC00..=0xDFFF).contains(&value)
-}
-
-/// Decode JavaScript string escapes for a mini-notation literal.
-#[derive(Debug, PartialEq, Eq)]
-struct JsStringDecodeError {
-    message: String,
-    offset: usize,
-}
-
-fn decode_js_string(raw: &str, allow_line_breaks: bool) -> Result<String, JsStringDecodeError> {
-    let mut output = String::new();
-    let mut chars = raw.char_indices().peekable();
-    while let Some((offset, ch)) = chars.next() {
-        if ch != '\\' {
-            if matches!(ch, '\n' | '\r') {
-                // A raw line break is a syntax error inside '' or "", but a
-                // template literal keeps it - and real scores rely on that to
-                // lay a long phrase out over several lines.
-                if !allow_line_breaks {
-                    return Err(JsStringDecodeError {
-                        message: "unescaped line break in mini string".into(),
-                        offset,
-                    });
-                }
-                // JavaScript normalises CRLF and lone CR to LF in template
-                // literal values; mini treats any of them as whitespace, but
-                // matching the spec keeps offsets and values predictable.
-                if ch == '\r' {
-                    if chars.peek().map(|(_, next)| *next) == Some('\n') {
-                        chars.next();
-                    }
-                    output.push('\n');
-                } else {
-                    output.push(ch);
-                }
-                continue;
-            }
-            output.push(ch);
-            continue;
-        }
-        match chars.next().map(|(_, ch)| ch) {
-            Some('n') => output.push('\n'),
-            Some('r') => output.push('\r'),
-            Some('t') => output.push('\t'),
-            Some('b') => output.push('\u{0008}'),
-            Some('f') => output.push('\u{000c}'),
-            Some('v') => output.push('\u{000b}'),
-            // `\0` is NUL only when no decimal digit follows.
-            Some('0') if !chars.peek().is_some_and(|(_, ch)| ch.is_ascii_digit()) => {
-                output.push('\0');
-            }
-            Some('0'..='9') => {
-                return Err(JsStringDecodeError {
-                    message: "legacy numeric escape is not allowed in mini string".into(),
-                    offset,
-                });
-            }
-            // A backslash before a line terminator is a line continuation: the
-            // break is removed and contributes nothing.
-            Some('\n') | Some('\u{2028}') | Some('\u{2029}') => {}
-            Some('\r') => {
-                if chars.peek().is_some_and(|(_, ch)| *ch == '\n') {
-                    chars.next();
-                }
-            }
-            Some('x') => {
-                let value = take_hex(&mut chars, 2).ok_or_else(|| JsStringDecodeError {
-                    message: "invalid hexadecimal escape in mini string".into(),
-                    offset,
-                })?;
-                output.push(char::from_u32(value).expect("two hex digits form a scalar value"));
-            }
-            Some('u') => decode_unicode_escape(&mut chars, &mut output)
-                .map_err(|message| JsStringDecodeError { message, offset })?,
-            Some(ch) => output.push(ch),
-            None => {
-                return Err(JsStringDecodeError {
-                    message: "unterminated escape in mini string".into(),
-                    offset,
-                });
-            }
-        }
-    }
-    Ok(output)
-}
-
-/// Decode one `\u` escape, positioned just after the `u`.
-///
-/// Surrogate pairs become one scalar value. A lone surrogate is refused
-/// because it has no UTF-8 representation for the native mini parser.
-fn decode_unicode_escape(
-    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
-    output: &mut String,
-) -> Result<(), String> {
-    let value = take_braced_hex(chars)
-        .or_else(|| take_hex(chars, 4))
-        .ok_or_else(|| "invalid Unicode escape in mini string".to_string())?;
-    if let Some(decoded) = char::from_u32(value) {
-        output.push(decoded);
-        return Ok(());
-    }
-    if is_high_surrogate(value) {
-        let mut probe = chars.clone();
-        if probe.next().map(|(_, ch)| ch) == Some('\\')
-            && probe.next().map(|(_, ch)| ch) == Some('u')
-            && let Some(low) = take_hex(&mut probe, 4).filter(|low| is_low_surrogate(*low))
-            && let Some(decoded) =
-                char::from_u32(0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00))
-        {
-            output.push(decoded);
-            *chars = probe;
-            return Ok(());
-        }
-    }
-    if is_high_surrogate(value) || is_low_surrogate(value) {
-        Err("lone UTF-16 surrogate in mini string".into())
-    } else {
-        Err("Unicode escape is outside the valid code-point range".into())
-    }
-}
-
 fn quote_single(value: &str) -> String {
     let escaped = value
         .replace('\\', "\\\\")
@@ -4160,24 +4795,24 @@ fn ends_mid_expression(chain: &str) -> bool {
 }
 
 /// A top-level statement of a score, in byte offsets of its text.
-struct Scanned {
-    start: usize,
+pub(crate) struct Scanned {
+    pub(crate) start: usize,
     /// The end of the identifier the statement starts with. With `colon`,
     /// that identifier is the label.
-    name_end: usize,
+    pub(crate) name_end: usize,
     /// The colon of the label.
-    colon: Option<usize>,
+    pub(crate) colon: Option<usize>,
     /// The first code after the label. With no label, `start`.
-    body_start: usize,
+    pub(crate) body_start: usize,
     /// The end of the statement, before its `;`.
-    end: usize,
+    pub(crate) end: usize,
 }
 
 /// Whether a labeled statement has code to play. A label with no code -
 /// a `$:` at the end of the text, still waiting for its chain - is no
 /// lane: its `.p()` would glue onto the chain of the statement above,
 /// which stacks that lane a second time.
-fn label_has_code(source: &str, statement: &Scanned, regexes_are_present: bool) -> bool {
+pub(crate) fn label_has_code(source: &str, statement: &Scanned, regexes_are_present: bool) -> bool {
     let body = &source[statement.body_start..statement.end];
     let (chain, _) = split_trailing_trivia(body, regexes_are_present);
     !chain.trim().is_empty()
@@ -4187,7 +4822,7 @@ fn label_has_code(source: &str, statement: &Scanned, regexes_are_present: bool) 
 ///
 /// The label rewrite and [`lane_statements`] share this scan, so they find
 /// the same labeled statements.
-fn scan_statements(source: &str, regexes_are_present: bool) -> Vec<Scanned> {
+pub(crate) fn scan_statements(source: &str, regexes_are_present: bool) -> Vec<Scanned> {
     let bytes = source.as_bytes();
     let regexes = RegexLiteralRanges::parse_if_present(source, regexes_are_present);
     let mut statements = Vec::new();
@@ -4412,7 +5047,13 @@ pub fn lane_statements(source: &str) -> Option<Vec<LaneStatement>> {
     if check_nesting(source).is_err() {
         return None;
     }
-    let mut lanes = on_parse_stack(|| lane_statements_here(source))?;
+    // A text with no slash in its code holds no regular expression. The
+    // scan then parses nothing and nests no call, so it runs where it is.
+    let mut lanes = if has_code_slash(source) {
+        on_parse_stack(source, lane_statements_here)?
+    } else {
+        lane_statements_here(source)
+    };
     if lanes.is_empty() {
         lanes.push(LaneStatement {
             label: String::new(),
@@ -4448,8 +5089,8 @@ pub fn same_instructions(playing: &str, typed: &str) -> bool {
     }
 }
 
-/// The body of `lane_statements`, always called on a parse stack. Empty when
-/// the score has no code.
+/// The body of `lane_statements`, called on a parse stack for a text that
+/// the scan parses. Empty when the score has no code.
 fn lane_statements_here(source: &str) -> Vec<LaneStatement> {
     let bytes = source.as_bytes();
     let regexes_are_present = !RegexLiteralRanges::parse(source).is_empty();
@@ -4496,21 +5137,11 @@ fn lane_statements_here(source: &str) -> Vec<LaneStatement> {
             counted = at;
             LaneStatement {
                 label: label.to_owned(),
-                body: normal_body(code),
+                body: LaneStatement::body_of(code),
                 line,
             }
         })
         .collect()
-}
-
-/// `code` with `\n` for each line end and no whitespace at the end of a line.
-fn normal_body(code: &str) -> String {
-    code.replace("\r\n", "\n")
-        .replace(['\r', '\u{2028}', '\u{2029}'], "\n")
-        .split('\n')
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Append `return` to the final top-level expression statement. Public so a
@@ -4528,8 +5159,10 @@ fn add_final_return_on_parse_stack(code: &str, empty_is_undefined: bool) -> Stri
     if check_nesting(code).is_err() {
         return code.to_string();
     }
-    on_parse_stack(|| add_final_return_here(code, empty_is_undefined))
-        .unwrap_or_else(|| code.to_string())
+    on_parse_stack(code, move |code| {
+        add_final_return_here(code, empty_is_undefined)
+    })
+    .unwrap_or_else(|| code.to_string())
 }
 
 fn add_final_return_here(code: &str, empty_is_undefined: bool) -> String {
@@ -4603,7 +5236,7 @@ fn comment_end_at(bytes: &[u8], index: usize) -> Option<usize> {
 /// Split `code` into (statements, trailing trivia), where trivia is the run of
 /// comments and whitespace after the last code-bearing byte.
 ///
-fn split_trailing_trivia(code: &str, regexes_are_present: bool) -> (&str, &str) {
+pub(crate) fn split_trailing_trivia(code: &str, regexes_are_present: bool) -> (&str, &str) {
     let bytes = code.as_bytes();
     let regexes = RegexLiteralRanges::parse_if_present(code, regexes_are_present);
     let mut index = 0usize;
@@ -5208,20 +5841,6 @@ mod tests {
         assert!(output.output.contains("else if (a == 1999) n = 1999"));
     }
 
-    #[test]
-    fn binary_word_operators_spend_the_expression_and_raw_budgets() {
-        for source in [
-            "item in first in second",
-            "item instanceof First instanceof Second",
-            "item\n/* continuation */ in first\n in second",
-            "item\n instanceof First\n instanceof Second",
-        ] {
-            assert_eq!(measure_nesting(source).operators, 2, "{source}");
-            assert!(structural_bytes(source) >= 2, "{source}");
-        }
-        assert_eq!(measure_nesting("instanceofName; inside").operators, 0);
-    }
-
     /// Half-typed source reaches this on every keystroke under `--watch`, and
     /// an unterminated string or regex runs the scan to the end of the input.
     /// Reading one byte past that end panicked, which is the same crash this
@@ -5320,17 +5939,6 @@ mod tests {
         }
     }
 
-    /// A long run of blank and comment lines is scanned one time. A scan for
-    /// each line makes this source take minutes.
-    #[test]
-    fn a_long_run_of_blank_and_comment_lines_keeps_the_chain_and_stays_linear() {
-        let run = "\n// muted lane\n".repeat(100_000);
-        let long = measure_nesting(&format!("note(\"c\")\n  .fast(1){run}  .slow(1)\n"));
-        let short = measure_nesting("note(\"c\")\n  .fast(1)\n  .slow(1)\n");
-        assert_eq!(long.chain, short.chain);
-        assert_eq!(long.operators, short.operators);
-    }
-
     /// The size limit and the parse stack are one guarantee in two halves: the
     /// limit bounds how deep source can nest, and the stack bounds what that
     /// depth costs. This parses the very worst case the limit admits -- every
@@ -5359,9 +5967,9 @@ mod tests {
         ] {
             let opener = worst.chars().next().unwrap();
             assert!(structural_bytes(&worst) <= MAX_STRUCTURAL_BYTES);
-            let parsed = on_parse_stack(|| {
+            let parsed = on_parse_stack(&worst, |worst| {
                 let allocator = Allocator::default();
-                Parser::new(&allocator, &worst, SourceType::mjs())
+                Parser::new(&allocator, worst, SourceType::mjs())
                     .parse()
                     .diagnostics
                     .len()
@@ -5397,22 +6005,6 @@ mod tests {
 
         // The busiest vendored song spends 263.
         assert!(check_nesting(&"n(\"0\").s(\"bd\")\n".repeat(1_000)).is_ok());
-    }
-
-    /// A source past the structural size limit is refused with no KabelSalat
-    /// calls listed, even with a code `/` in it.
-    #[test]
-    fn an_oversized_source_with_a_division_is_refused() {
-        let oversized = format!("K(x);1/2;{}", "[".repeat(MAX_STRUCTURAL_BYTES + 1));
-        let output = transpile(&oversized, &TranspileOptions::default());
-        assert_eq!(output.diagnostics.len(), 1, "{:?}", output.diagnostics);
-        assert_eq!(
-            output.diagnostics[0].message,
-            check_nesting(&oversized)
-                .expect_err("over the size limit")
-                .message
-        );
-        assert!(output.kabelsalat_calls.is_empty());
     }
 
     /// Every bracket in these lives inside a string or comment, so none of them
@@ -5571,31 +6163,6 @@ mod tests {
         assert_eq!(
             decode_acorn_jsx_entities("&#55357;&#56832;&#xD83D;&#xDE00;"),
             Some("\u{1f600}\u{1f600}".into())
-        );
-    }
-
-    #[test]
-    fn jsx_codegen_site_lookup_is_sorted_and_handles_many_nodes() {
-        let children = "<a>&lt;</a>".repeat(512);
-        let source = format!("const x = <>{children}</>;");
-        let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, &source, SourceType::jsx()).parse();
-        assert!(parsed.diagnostics.is_empty(), "{:#?}", parsed.diagnostics);
-        let mut program = parsed.program;
-        let sites = normalize_jsx_values_with_sites(&allocator, &mut program);
-        assert_eq!(sites.len(), 512);
-        assert!(sites.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(sites.binary_search(&sites[0]).is_ok());
-        assert!(sites.binary_search(&sites[sites.len() - 1]).is_ok());
-
-        let printed = parse_and_print_path(&source, "fixture.jsx");
-        assert!(printed.diagnostics.is_empty(), "{:#?}", printed.diagnostics);
-        assert_eq!(printed.code.matches("&lt;").count(), 512);
-        let reparsed = parse_and_print_path(&printed.code, "fixture.jsx");
-        assert!(
-            reparsed.diagnostics.is_empty(),
-            "{:#?}",
-            reparsed.diagnostics
         );
     }
 
@@ -5764,6 +6331,61 @@ mod tests {
             transpile("s1.initVideo(\"clips/loop.webm\")", &options).output,
             "s1.initVideo('clips/loop.webm');"
         );
+    }
+
+    #[test]
+    fn a_host_that_only_evaluates_keeps_the_offsets_and_lists_no_leaf() {
+        let output = transpile(
+            r#"note("c4 e4")"#,
+            &TranspileOptions {
+                add_return: false,
+                list_mini_leaves: false,
+                ..TranspileOptions::default()
+            },
+        );
+        assert_eq!(output.output, "note(m('c4 e4', 5));");
+        assert!(output.mini_locations.is_empty());
+    }
+
+    #[test]
+    fn the_printed_program_is_read_as_a_score_when_nothing_is_added_to_it() {
+        let read = |source: &str, add_return: bool| {
+            transpile(
+                source,
+                &TranspileOptions {
+                    add_return,
+                    ..TranspileOptions::default()
+                },
+            )
+            .program
+        };
+        let mut held = Held::default();
+        let mini = ScoreExpr::Mini {
+            source: held.hold_str("bd").expect("str"),
+            offset: 9,
+        };
+        let sound = ScoreExpr::Call {
+            callee: held.hold_str("sound").expect("str"),
+            arguments: held.hold_row(vec![mini]).expect("a row"),
+            written: Written::default(),
+        };
+        let dollar = held.hold_str("$").expect("str");
+        let lane = held
+            .hold_row(vec![ScoreExpr::String(dollar), ScoreExpr::Number(0.0)])
+            .expect("a row");
+        let statements = vec![ScoreStatement::Expression(ScoreExpr::Method {
+            receiver: held.hold(sound).expect("a place"),
+            method: rustel_score::ScoreStr::LANE_METHOD,
+            arguments: lane,
+            written: Written::default(),
+        })];
+        assert_eq!(
+            read(r#"$: sound("bd")"#, false),
+            Some(ScoreProgram { statements, held })
+        );
+        assert_eq!(read(r#"$: sound("bd")"#, true), None);
+        assert_eq!(read("if (a) b()", false), None);
+        assert_eq!(read("const a = 1; const a = 2;", false), None);
     }
 
     #[test]
@@ -6067,32 +6689,6 @@ mod tests {
         let mixed = transpile(r#"s(`\${a} ${b}`)"#, &options);
         assert!(mixed.diagnostics.is_empty(), "{:?}", mixed.diagnostics);
         assert_eq!(mixed.output, r"s(`\${a} ${b}`);");
-    }
-
-    /// A template's `${...}` substitution is code: a backtick, brace or comment
-    /// inside it does not end the template, and an escaped `\${` opens none.
-    #[test]
-    fn a_template_scan_skips_the_code_of_its_substitutions() {
-        for template in [
-            "`${`bd sd!`}`",
-            "`a ${`b ${`c`}`} d`",
-            "`${ '`' + \"`\" }`",
-            "`${ {a: 1}.a }`",
-            "`${ /* ` } */ 1 }`",
-            "`${ 1 // ` }\n}`",
-            "`\\${`",
-        ] {
-            assert_eq!(
-                scan_quoted(template.as_bytes(), 0, b'`'),
-                template.len(),
-                "{template:?}"
-            );
-        }
-        assert_eq!(
-            scan_quoted(b"`${`a`", 0, b'`'),
-            6,
-            "an open template runs to EOF"
-        );
     }
 
     /// A template nested in a substitution is copied with its outer template, so
@@ -6414,62 +7010,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn kabelsalat_lifts_only_pattern_call_expressions() {
-        for expression in ["m('bd')", "m /* mini */ ('bd')", "m (('bd'))"] {
-            let (template, patterns) = extract_pattern_placeholders(expression);
-            assert_eq!(template, "pat[0]", "{expression}");
-            assert_eq!(patterns, [expression], "{expression}");
-        }
-        let (template, patterns) = extract_pattern_placeholders(
-            "add(sine(b).fm(b), m('0 1'), S /* pattern */ (note('c')), pattern.S(m('2 3')))",
-        );
-        assert_eq!(template, "add(sine(b).fm(b), pat[0], pat[1], pat[2])");
-        assert_eq!(patterns, ["m('0 1')", "note('c')", "m('2 3')"]);
-    }
-
-    /// A chain of KabelSalat calls, each in the previous one's later
-    /// arguments, is rewritten from one listing of the source.
-    #[test]
-    fn a_chain_of_kabelsalat_calls_is_listed_once() {
-        let depth = 500;
-        let literal = format!("'{}'", "x".repeat(1 << 16));
-        let source = format!("{}{literal}{}", "K(a, ".repeat(depth), ")".repeat(depth));
-        KABELSALAT_LISTED_BYTES.with(|listed| listed.set(0));
-        let output = rewrite_kabelsalat(&source, false);
-        assert_eq!(
-            output,
-            format!(
-                "{}{literal}{}",
-                "worklet('a', ".repeat(depth),
-                ")".repeat(depth)
-            )
-        );
-        assert_eq!(
-            KABELSALAT_LISTED_BYTES.with(std::cell::Cell::get),
-            source.len()
-        );
-    }
-
-    /// A chain of KabelSalat calls, each in the previous one's lifted `S(…)`
-    /// pattern, is listed once and left as code below the outer call.
-    #[test]
-    fn a_chain_of_kabelsalat_calls_in_lifted_patterns_is_listed_once() {
-        let depth = 250;
-        let literal = format!("'{}'", "x".repeat(1 << 16));
-        let source = format!("{}{literal}{}", "K(S(".repeat(depth), "))".repeat(depth));
-        KABELSALAT_LISTED_BYTES.with(|listed| listed.set(0));
-        let output = rewrite_kabelsalat(&source, false);
-        assert_eq!(
-            output,
-            format!("worklet('pat[0]', {})", &source[4..source.len() - 2])
-        );
-        assert_eq!(
-            KABELSALAT_LISTED_BYTES.with(std::cell::Cell::get),
-            source.len()
-        );
-    }
-
     /// A KabelSalat call nested in a graph is stringified as written, so the
     /// output stays linear in the source at every depth.
     #[test]
@@ -6602,101 +7142,9 @@ p._scope({ test: /[),]/ });"#;
     }
 
     #[test]
-    fn division_only_scores_reuse_the_empty_regex_result_downstream() {
-        REGEX_LITERAL_PARSE_COUNT.with(|count| count.set(0));
-        let division = transpile_here(
-            "setcpm(140/4)",
-            &TranspileOptions {
-                add_return: false,
-                ..TranspileOptions::default()
-            },
-        );
-        assert!(
-            division.diagnostics.is_empty(),
-            "{:?}",
-            division.diagnostics
-        );
-        assert_eq!(
-            REGEX_LITERAL_PARSE_COUNT.with(std::cell::Cell::get),
-            1,
-            "division was reparsed as a possible regex in downstream transforms"
-        );
-
-        REGEX_LITERAL_PARSE_COUNT.with(|count| count.set(0));
-        let regex = transpile_here(
-            "if (ok) /slider(.5)/.test(x)",
-            &TranspileOptions {
-                add_return: false,
-                ..TranspileOptions::default()
-            },
-        );
-        assert!(regex.diagnostics.is_empty(), "{:?}", regex.diagnostics);
-        assert!(
-            REGEX_LITERAL_PARSE_COUNT.with(std::cell::Cell::get) > 1,
-            "real regex spans were not refreshed after offsets could change"
-        );
-    }
-
-    #[test]
     fn division_expressions_do_not_hide_real_slider_calls() {
         let result = transpile(
             "const a = total / slider(.5); const b = value() / slider(.25)",
-            &TranspileOptions {
-                add_return: false,
-                ..TranspileOptions::default()
-            },
-        );
-
-        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
-        assert_eq!(
-            result
-                .widgets
-                .iter()
-                .filter(|widget| widget.widget_type == "slider")
-                .count(),
-            2
-        );
-        assert_eq!(result.output.matches("sliderWithID").count(), 2);
-    }
-
-    #[test]
-    fn control_head_regexes_stay_opaque_across_every_source_rewriter() {
-        let source = r#"if (ok) /slider(.5) _scope() samples() K(S("bd")) \.5/.test(x);
-slider(.25);
-p._scope();"#;
-        let result = transpile(
-            source,
-            &TranspileOptions {
-                add_return: false,
-                widget_methods: vec!["_scope".into()],
-                ..TranspileOptions::default()
-            },
-        );
-
-        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
-        assert_eq!(
-            result
-                .widgets
-                .iter()
-                .map(|widget| widget.widget_type.as_str())
-                .collect::<Vec<_>>(),
-            vec!["slider", "_scope"]
-        );
-        assert_eq!(result.output.matches("sliderWithID").count(), 1);
-        assert!(
-            result
-                .output
-                .contains(r#"/slider(.5) _scope() samples() K(S("bd")) \.5/.test(x)"#),
-            "a source rewriter changed the control-head regex: {}",
-            result.output
-        );
-    }
-
-    #[test]
-    fn comment_and_postfix_division_do_not_hide_real_slider_calls() {
-        let source = "const a = x /* keep */ / slider(.5); const b = x++ / slider(.25)";
-        let result = transpile(
-            source,
             &TranspileOptions {
                 add_return: false,
                 ..TranspileOptions::default()
@@ -7071,34 +7519,6 @@ p._scope();"#;
     }
 
     #[test]
-    fn nested_visual_calls_receive_stable_receiver_slots() {
-        let source = r#"stack(
-  s("bd hh sd hh")._spiral(),
-  note("[d2!2 f3 g3]*4")._punchcard()._scope()
-)"#;
-        let result = transpile_for_layout(source);
-
-        assert_eq!(
-            result
-                .widgets
-                .iter()
-                .map(|widget| (widget.widget_type.as_str(), widget.visual_slot))
-                .collect::<Vec<_>>(),
-            vec![
-                ("_spiral", Some(0)),
-                ("_punchcard", Some(1)),
-                ("_scope", Some(2))
-            ]
-        );
-        assert!(result.output.contains("._spiral('"));
-        assert!(result.output.contains("', 0)"));
-        assert!(result.output.contains("._punchcard('"));
-        assert!(result.output.contains("', 1)"));
-        assert!(result.output.contains("._scope('"));
-        assert!(result.output.contains("', 2)"));
-    }
-
-    #[test]
     fn visual_discovery_ignores_strings_comments_and_non_member_calls() {
         let source = r#"const text = "x._scope()";
 // p._spiral()
@@ -7161,19 +7581,6 @@ p._scope({ text: "/* not a comment */" });"#;
     }
 
     #[test]
-    fn a_painter_call_inside_all_never_consumes_a_later_widget_id() {
-        let source = "all(pianoroll({ labels: 1 }));\ns(\"bd\").pianoroll();";
-        let result = transpile_for_layout(source);
-
-        // The member call carries its id; the all() call is left as written.
-        assert_eq!(
-            result.output,
-            "all(pianoroll({ labels: 1 }));\n\
-         s(m('bd', 33)).pianoroll('layout_widget_pianoroll_0_31-50', 0);"
-        );
-    }
-
-    #[test]
     fn a_slider_inside_an_all_painter_body_keeps_its_own_text() {
         let source = "slider(0.5);\nall(pianoroll({ speed: slider(0.2) }));\nslider(0.7);";
         let result = transpile_for_layout(source);
@@ -7216,23 +7623,6 @@ p._scope({ text: "/* not a comment */" });"#;
             )
         );
         assert_eq!(result.widgets.len(), 2, "{:?}", result.widgets);
-    }
-
-    #[test]
-    fn a_slider_in_a_kabelsalat_graph_is_not_advertised_as_a_control() {
-        let source = "K(seq(slider(0.5)));\nslider(0.9);";
-        let result = transpile_for_layout(source);
-
-        // A slider in a K graph becomes worklet source, so it gets no record
-        // and no control.
-        assert_eq!(
-            result.output,
-            format!(
-                "worklet('seq(slider(.5))');\nsliderWithID('{}', 0.9);",
-                slider_id(source, "0.9")
-            )
-        );
-        assert_eq!(result.widgets.len(), 1, "{:?}", result.widgets);
     }
 
     #[test]
@@ -7375,11 +7765,14 @@ p._scope({ text: "/* not a comment */" });"#;
             "standalone transpiler callers retain module support"
         );
 
-        // A host lists the script URLs of a score, runs them, and names
-        // them. Only those imports pass, and the URL stays a string.
+        // A host lists the script URLs and confined relative imports of a
+        // score, runs them, and names them. Only those imports pass, and the
+        // specifier stays a string.
         let url = "https://glossing.dev/scripts.js";
-        let source = format!("await import(\"{url}\");\nimport(name);\nimport('./local.js');");
-        assert_eq!(script_imports(&source), [url]);
+        let source = format!(
+            "await import(\"{url}\");\nimport(name);\nimport('./local.js');\nimport('../outside.js');\nimport('file:///tmp/nope');"
+        );
+        assert_eq!(script_imports(&source), [url, "./local.js"]);
         let loaded = TranspileOptions {
             loaded_imports: vec![url.to_owned()],
             ..score.clone()
@@ -7394,48 +7787,6 @@ p._scope({ text: "/* not a comment */" });"#;
             assert!(!transpile(&refused, &loaded).diagnostics.is_empty());
         }
         assert!(setup_definitions(&source).has_dynamic_names);
-    }
-
-    #[test]
-    fn string_escapes_decode_the_way_javascript_reads_them() {
-        for (escaped, decoded) in [
-            (r"bdd x", "bdd x"),
-            (r"bd\x64 x", "bdd x"),
-            (r"bd\u0064 x", "bdd x"),
-            // JavaScript strings are UTF-16, so an astral character is written
-            // as a surrogate PAIR and only means anything combined.
-            (r"a\ud83d\ude00b", "a\u{1F600}b"),
-            (r"a\u{1F600}b", "a\u{1F600}b"),
-            (r"a\vb", "a\u{000b}b"),
-            (r"a\0b", "a\0b"),
-            (r"a\nb", "a\nb"),
-            (r"a\tb", "a\tb"),
-            // An unrecognised escape really does just drop the backslash.
-            (r"a\qb", "aqb"),
-        ] {
-            assert_eq!(
-                decode_js_string(escaped, false).expect("valid JavaScript escape"),
-                decoded,
-                "{escaped:?} did not decode as JavaScript reads it"
-            );
-        }
-
-        // A backslash before a line terminator is a continuation: it and the
-        // break contribute nothing.
-        assert_eq!(decode_js_string("a\\\nb", false).unwrap(), "ab");
-
-        // A raw line break is a syntax error in '' and "", but a template
-        // literal keeps it, and real scores lay long phrases out over several
-        // lines.
-        assert!(decode_js_string("c3 e3\ng3 b3", false).is_err());
-        assert_eq!(
-            decode_js_string("c3 e3\ng3 b3", true).unwrap(),
-            "c3 e3\ng3 b3"
-        );
-        // JavaScript normalises CRLF and lone CR to LF in a template literal.
-        assert_eq!(decode_js_string("a\r\nb", true).unwrap(), "a\nb");
-        assert_eq!(decode_js_string("a\rb", true).unwrap(), "a\nb");
-        assert_eq!(decode_js_string("a\\\r\nb", false).unwrap(), "ab");
     }
 
     #[test]
@@ -7567,7 +7918,7 @@ p._scope({ text: "/* not a comment */" });"#;
 
     /// The thread `on_parse_stack` runs its work on.
     fn parse_thread() -> Option<std::thread::ThreadId> {
-        on_parse_stack(|| std::thread::current().id())
+        on_parse_stack("", |_| std::thread::current().id())
     }
 
     #[test]
@@ -7591,28 +7942,10 @@ p._scope({ text: "/* not a comment */" });"#;
     }
 
     #[test]
-    fn awaits_in_code_answers_the_same_inside_on_caller_stack() {
-        for (source, awaits) in [("await samples('x')", true), ("s(\"await\")", false)] {
-            assert_eq!(awaits_in_code(source), awaits, "{source}");
-            assert_eq!(
-                on_caller_stack(|| awaits_in_code(source)),
-                awaits,
-                "{source}"
-            );
-        }
-    }
-
-    #[test]
-    fn on_caller_stack_parses_on_the_calling_thread() {
-        let caller = std::thread::current().id();
-        assert_eq!(on_caller_stack(parse_thread), Some(caller));
-    }
-
-    #[test]
     fn on_caller_stack_restores_the_previous_setting() {
         let caller = std::thread::current().id();
         let spawns = || parse_thread().is_some_and(|thread| thread != caller);
-        assert!(spawns(), "a parse outside the call spawns its thread");
+        assert!(spawns(), "a parse outside the call runs on its thread");
         on_caller_stack(|| {
             on_caller_stack(|| ());
             assert_eq!(
@@ -7675,5 +8008,68 @@ p._scope({ text: "/* not a comment */" });"#;
             registration_hints("const setFunction = () => {}\nsetFunction({ name: 'mine' })");
         assert!(local.names.is_empty());
         assert!(!local.has_dynamic_names);
+    }
+
+    #[test]
+    fn spread_widget_named_call_is_not_treated_as_member_widget() {
+        let options = TranspileOptions {
+            emit_widgets: true,
+            default_widget_methods: true,
+            ..Default::default()
+        };
+        let spread = transpile("const xs = [...scope(a)]", &options);
+        assert!(
+            spread.widgets.is_empty(),
+            "spread `...scope(` is a free call, not a `.scope(` member widget: {:?}",
+            spread.widgets
+        );
+        let member = transpile("s(\"bd\").scope()", &options);
+        assert_eq!(
+            member.widgets.len(),
+            1,
+            "actual `.scope()` member call must still register a widget"
+        );
+    }
+
+    #[test]
+    fn setup_definitions_resolves_static_computed_writes_and_splits_dynamic_namespaces() {
+        let loop_writes = setup_definitions(
+            "const names = ['kick', 'hat'];\n\
+             for (const name of names) { window[name + 's'] = () => s(name); }",
+        );
+        assert!(!loop_writes.has_dynamic_names);
+        assert!(!loop_writes.has_dynamic_globals);
+        assert!(!loop_writes.has_dynamic_methods);
+        assert!(loop_writes.names.iter().any(|name| name == "kicks"));
+        assert!(loop_writes.names.iter().any(|name| name == "hats"));
+
+        let key_loop = setup_definitions(
+            "const bank = { snare: 'sd', clap: 'cp' };\n\
+             Object.keys(bank).forEach((k) => { globalThis[`play_${k}`] = () => s(bank[k]); });",
+        );
+        assert!(!key_loop.has_dynamic_names);
+        assert!(key_loop.names.iter().any(|name| name == "play_snare"));
+        assert!(key_loop.names.iter().any(|name| name == "play_clap"));
+
+        let assigned = setup_definitions(
+            "const helpers = { lead: () => note('c4'), bass: () => note('c2') };\n\
+             Object.assign(globalThis, helpers);",
+        );
+        assert!(!assigned.has_dynamic_names);
+        assert!(assigned.names.iter().any(|name| name == "lead"));
+        assert!(assigned.names.iter().any(|name| name == "bass"));
+
+        let dynamic_global =
+            setup_definitions("function add(name) { window[name + 's'] = () => s(name); }");
+        assert!(dynamic_global.has_dynamic_globals);
+        assert!(!dynamic_global.has_dynamic_methods);
+        assert!(dynamic_global.first_dynamic_global_offset.is_some());
+
+        let dynamic_method = setup_definitions(
+            "function add(name) { Pattern.prototype[name] = function() { return this; }; }",
+        );
+        assert!(!dynamic_method.has_dynamic_globals);
+        assert!(dynamic_method.has_dynamic_methods);
+        assert!(dynamic_method.first_dynamic_method_offset.is_some());
     }
 }

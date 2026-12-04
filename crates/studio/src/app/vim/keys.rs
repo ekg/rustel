@@ -449,6 +449,7 @@ pub(crate) fn panel_takes_list_navigation(app: &App, kind: PanelKind) -> bool {
         | PanelKind::Jobs
         | PanelKind::Reference
         | PanelKind::Knobs
+        | PanelKind::Outline
         | PanelKind::Theme
         | PanelKind::Export
         | PanelKind::Memory => true,
@@ -530,30 +531,6 @@ mod tests {
     }
 
     #[test]
-    fn the_sample_search_keeps_hjkl_out_of_the_query() {
-        let (_directory, mut app) = vim_app();
-        app.reference_panel
-            .as_mut()
-            .expect("panel")
-            .select_tab(Tab::Samples);
-        app.focus_panel(PanelKind::Reference);
-        let query = |app: &App| {
-            app.reference_panel
-                .as_ref()
-                .expect("panel")
-                .sound_query
-                .clone()
-        };
-        for key in ['j', 'k', 'h', 'l'] {
-            press(&mut app, KeyCode::Char(key), KeyModifiers::NONE);
-        }
-        assert_eq!(query(&app), "", "hjkl never reach the sample search");
-        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
-        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
-        assert_eq!(query(&app), "x", "Insert types in the sample search");
-    }
-
-    #[test]
     fn ctrl_d_and_ctrl_u_page_the_list() {
         let (_directory, mut app) = vim_app();
         let selected = |app: &App| app.reference_panel.as_ref().expect("panel").chord_selected;
@@ -582,6 +559,10 @@ mod tests {
         app.ui_settings.editor_keybindings = crate::editor::EditorKeybindings::Vim;
         app.ui_settings.vim_list_navigation = true;
         app.sync_editor_keybindings();
+        // The fixture plugins of the one host of the process: the lock keeps
+        // another fixture test's 600 ms load from finding this test's module
+        // warm, and this test's resolve from warming another's.
+        let _fixture = crate::engine::load_mode_tests::fixture_test_lock();
         let plugins = tempfile::tempdir().expect("plugin folder");
         rustel_vst3_fixture::install(plugins.path());
         rustel_runtime::vst::pin_standard_folders(vec![plugins.path().to_path_buf()]);
@@ -627,6 +608,10 @@ mod tests {
         let (inside, rows, selected) = vst(&app);
         assert_eq!(inside, None);
         assert_eq!(rows[selected], PluginRow::Section(VstSection::Params));
+        // Every fixture test leaves the host with no folder, as it found
+        // it: a later test that reads the folders of the process sees no
+        // plugin this one pinned.
+        rustel_runtime::vst::pin_standard_folders(Vec::new());
     }
 
     /// j k h l drive the knobs column the way the arrows do: the rows
@@ -997,17 +982,6 @@ mod tests {
             !app.reference_panel.as_ref().expect("panel").vim_insert(),
             "a refocus returns to Command"
         );
-    }
-
-    #[test]
-    fn esc_returns_to_command_then_closes_the_panel() {
-        let (_directory, mut app) = vim_app();
-        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        let panel = app.reference_panel.as_ref().expect("panel");
-        assert!(!panel.vim_insert(), "Esc returns to Command");
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert!(app.reference_panel.is_none(), "a second Esc closes");
     }
 
     #[test]

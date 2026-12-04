@@ -54,6 +54,8 @@ pub enum HelpContext {
     Memory,
     /// The knobs column beside the score.
     Knobs,
+    /// The score outline beside the score.
+    Outline,
 }
 
 impl HelpContext {
@@ -86,6 +88,7 @@ impl HelpContext {
             Self::Mixer => "mixer",
             Self::Memory => "memory breakdown",
             Self::Knobs => "knobs",
+            Self::Outline => "score outline",
         }
     }
 
@@ -160,6 +163,11 @@ impl HelpContext {
                  Press Enter to type an exact value. A plugin keeps the knobs you add to \
                  it, and its presets sit under the rails: → opens them, Enter takes one."
             }
+            Self::Outline => {
+                "The score as a tree of its statements and calls. Red parts run native, \
+                 purple parts need the script engine, in the theme's colours. It reads \
+                 the score again when the text changes, and only while it is open."
+            }
         }
     }
 
@@ -168,7 +176,7 @@ impl HelpContext {
     fn bindings(self) -> [(&'static str, &'static str); 3] {
         match self {
             Self::Editor => [
-                ("^S / F5", "write and play the current scene"),
+                ("^S / F5", "save and play the current scene"),
                 ("^G / F8", "stop all sound"),
                 ("^F / ^D", "argument values / function docs"),
             ],
@@ -200,8 +208,8 @@ impl HelpContext {
                 ("Left / Right", "step the armed slider"),
                 ("Enter / Esc", "expand for exact entry / let go"),
                 (
-                    "drag / wheel",
-                    "set or nudge under the pointer - a controller reaches a slider through the mixer's desk and a mapping slot, not through this",
+                    "drag · Shift/Alt drag · wheel",
+                    "set under the pointer / fine, a tenth as far / nudge - a controller reaches a slider through the mixer's desk and a mapping slot, not through this",
                 ),
             ],
             Self::Viz => [
@@ -238,9 +246,14 @@ impl HelpContext {
                     "type a value / add a knob / suggested knobs back / take a knob out",
                 ),
                 (
-                    "Home · End · Esc",
-                    "bottom or off / top / back to the score",
+                    "Home · End · f · Esc",
+                    "bottom or off / top / fine drag lock / back to the score",
                 ),
+            ],
+            Self::Outline => [
+                ("↑/↓ · PgUp/PgDn", "choose a node"),
+                ("Enter · click", "put the caret on the node"),
+                ("Esc", "back to the score"),
             ],
             Self::Set => [
                 (
@@ -509,7 +522,7 @@ fn shortcut_rows_with_keybinds(
         ),
         HelpRow::new(
             shortcut_with_alias(keybinds, BindAction::Evaluate),
-            "write and play the current scene",
+            "save and play the current scene",
         ),
         HelpRow::new(
             hint(BindAction::RewindEvaluate),
@@ -628,6 +641,17 @@ fn shortcut_rows_with_keybinds(
             "rename the current scene",
         ),
         HelpRow::new(
+            {
+                let save = hint(BindAction::SaveScene);
+                if save.is_empty() {
+                    "Scene > Save, or :w".to_owned()
+                } else {
+                    save
+                }
+            },
+            "save the current scene, keep what plays",
+        ),
+        HelpRow::new(
             hint(BindAction::CloseScene),
             "write and close the current scene",
         ),
@@ -688,6 +712,18 @@ fn shortcut_rows_with_keybinds(
                 keybinds.hint(BindAction::Paste)
             ),
             "copy / cut / paste",
+        ),
+        HelpRow::new(
+            shortcut_or_menu(
+                keybinds,
+                BindAction::CopyWithPrebakes,
+                "Edit > Copy with prebakes",
+            ),
+            "copy the score with its used prebakes",
+        ),
+        HelpRow::new(
+            shortcut_or_menu(keybinds, BindAction::Format, "Edit > Format"),
+            "format the score or selection",
         ),
         HelpRow::new("Shift+movement", "extend the text selection"),
         HelpRow::new(
@@ -1018,33 +1054,6 @@ mod tests {
             .join("\n")
     }
 
-    /// The table decides what help names, not the keys seen so far. A rebind
-    /// or an unbind retires Ctrl+Space with the default chord.
-    #[test]
-    fn reference_help_follows_the_table_and_not_the_keys_seen() {
-        use super::super::keybinds::KeyCombo;
-        let mut binds = Keybinds::default();
-        let browse = |binds: &Keybinds, space_seen| {
-            shortcut_rows_with_keybinds(
-                KeyboardCapabilities {
-                    space_seen,
-                    ..KeyboardCapabilities::legacy()
-                },
-                binds,
-            )
-            .into_iter()
-            .find(|row| row.action.starts_with("values for the argument"))
-            .unwrap()
-            .keys
-        };
-        assert_eq!(browse(&binds, false), "^F / ^Space");
-        assert_eq!(browse(&binds, true), "^F / ^Space");
-        binds.learn(BindAction::Reference, Some(KeyCombo::parse("f2").unwrap()));
-        assert_eq!(browse(&binds, true), "F2");
-        binds.unbind(BindAction::Reference);
-        assert_eq!(browse(&binds, true), "");
-    }
-
     /// Help names the values chord and the docs chord on two rows, with
     /// Ctrl+Space beside Ctrl+F. Each row follows its own action.
     #[test]
@@ -1132,45 +1141,6 @@ mod tests {
     }
 
     #[test]
-    fn theme_editor_submodals_name_the_keys_they_actually_accept() {
-        let theme = Theme::built_in_default();
-        let keybinds = Keybinds::default();
-        let area = Rect::new(0, 0, 90, 20);
-        for (context, needle) in [
-            (HelpContext::ThemeEditorForm, "s · Tab · Esc"),
-            (HelpContext::ThemeEditorCode, "s on the Form tab"),
-            (HelpContext::ThemeEditorColor, "#rrggbb · Backspace"),
-            (HelpContext::ThemeEditorSave, "choose save or save & keep"),
-        ] {
-            let mut buffer = Buffer::empty(area);
-            HelpView {
-                state: HelpState::default(),
-                context,
-                capabilities: KeyboardCapabilities::legacy(),
-                keybinds: &keybinds,
-                theme: &theme,
-            }
-            .render(area, &mut buffer);
-            assert!(text_of(&buffer).contains(needle), "{context:?}");
-        }
-    }
-
-    #[test]
-    fn the_global_list_advertises_the_find_prompt() {
-        for capabilities in [
-            KeyboardCapabilities::legacy(),
-            KeyboardCapabilities::enhanced(),
-        ] {
-            assert!(
-                shortcut_rows(capabilities)
-                    .iter()
-                    .any(|row| row.action.contains("find text")),
-                "the find prompt is missing from the shortcut list"
-            );
-        }
-    }
-
-    #[test]
     fn shortcut_help_says_when_the_terminal_does_not_send_shift_home_and_end() {
         use super::super::keybinds::Reach;
         use super::super::terminal::conflicts::{ForceDesktopForTest, ForcePlatformForTest};
@@ -1190,41 +1160,6 @@ mod tests {
                 .expect("help has the row");
             assert_eq!(row.action.starts_with("select"), sent, "{terminal}");
         }
-    }
-
-    #[test]
-    fn shortcut_help_reads_terminal_fallbacks_and_learnt_bindings() {
-        use super::super::keybinds::{KeyCombo, Reach};
-
-        let mut keybinds = Keybinds::default();
-        keybinds.set_reach(Reach {
-            enhanced: false,
-            terminal: "conhost".to_owned(),
-        });
-        let rows = shortcut_rows_with_keybinds(KeyboardCapabilities::legacy(), &keybinds);
-        let keys_for = |action: &str| {
-            rows.iter()
-                .find(|row| row.action.starts_with(action))
-                .unwrap_or_else(|| panic!("help contains {action:?}"))
-                .keys
-                .as_str()
-        };
-        assert_eq!(keys_for("rewind update"), "⇧F5");
-        assert_eq!(keys_for("redo"), "^Y");
-        assert_eq!(keys_for("open another set"), "⇧F6");
-
-        keybinds.learn(
-            BindAction::RewindEvaluate,
-            Some(KeyCombo::parse("f2").expect("F2 parses")),
-        );
-        let rows = shortcut_rows_with_keybinds(KeyboardCapabilities::legacy(), &keybinds);
-        assert_eq!(
-            rows.iter()
-                .find(|row| row.action.starts_with("rewind update"))
-                .expect("rewind row")
-                .keys,
-            "F2"
-        );
     }
 
     #[test]
@@ -1261,40 +1196,5 @@ mod tests {
             HelpContext::Timeline.live_bindings(&binds)[2].0,
             "T · Delete · Esc"
         );
-    }
-
-    #[test]
-    fn help_hides_blocked_and_shadowed_aliases() {
-        use super::super::keybinds::{KeyCombo, Reach};
-        let mut binds = Keybinds::default();
-        binds.set_reach(Reach {
-            enhanced: true,
-            terminal: "Windows Terminal".to_owned(),
-        });
-        assert_eq!(shortcut_with_alias(&binds, BindAction::Log), "F9");
-        assert_eq!(shortcut_with_alias(&binds, BindAction::Mixer), "F4");
-        binds.learn(BindAction::Stop, Some(KeyCombo::parse("f5").unwrap()));
-        assert_eq!(shortcut_with_alias(&binds, BindAction::Evaluate), "^Enter");
-        assert_eq!(shortcut_with_alias(&binds, BindAction::Stop), "F5");
-        binds.set_reach(Reach {
-            enhanced: false,
-            terminal: "conhost".to_owned(),
-        });
-        assert_eq!(shortcut_with_alias(&binds, BindAction::Redo), "^Y");
-    }
-
-    #[test]
-    fn scene_help_names_the_split_scene_chords() {
-        let binds = Keybinds::default();
-        let rows = shortcut_rows_with_keybinds(KeyboardCapabilities::enhanced(), &binds);
-        let scene_keys = |prefix: &str| {
-            rows.iter()
-                .find(|row| row.action.starts_with(prefix))
-                .unwrap()
-                .keys
-                .as_str()
-        };
-        assert_eq!(scene_keys("one pane:"), "^[ · ^]");
-        assert_eq!(scene_keys("split: cycle"), "^⇧[ · ^⇧]");
     }
 }

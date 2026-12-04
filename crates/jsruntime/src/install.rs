@@ -20,11 +20,14 @@ pub(crate) mod kabelsalat;
 pub(crate) mod worklet;
 #[cfg(feature = "hydra")]
 pub use hydra::HYDRA_SCOPE_POLICY;
-mod native_surface;
+mod mondo;
+pub(crate) mod native_surface;
 mod repl;
 mod slider;
 mod surface;
+mod tidal;
 mod unsupported;
+mod websocket;
 
 mod foundation;
 mod generators;
@@ -35,7 +38,53 @@ use foundation::SemanticSurface;
 #[cfg(feature = "hydra")]
 pub use hydra::HydraCandidate;
 #[cfg(feature = "hydra")]
+pub(crate) use hydra::run_hooks as run_hydra_hooks;
+#[cfg(feature = "hydra")]
 pub(crate) use hydra::{HydraChains, restore_surface as restore_hydra_surface};
+
+pub(crate) use repl::{lane_tagged, visual_slot};
+
+/// Extract a notation source string and optional byte offset from either a
+/// tagged template call (`tag\`...\``) or a direct function call (`tag(str, off)`).
+fn extract_tagged_source_and_offset<'js>(
+    ctx: &Ctx<'js>,
+    args: &[rquickjs::Value<'js>],
+    label: &str,
+    max_bytes: usize,
+) -> rquickjs::Result<(String, Option<usize>)> {
+    let Some(first) = args.first() else {
+        return Ok((String::new(), None));
+    };
+    if let Some(array) = first.as_array()
+        && array.as_object().contains_key("raw")?
+    {
+        let mut source = String::new();
+        for idx in 0..array.len() {
+            let part: rquickjs::Value = array.get(idx)?;
+            if !part.is_null() && !part.is_undefined() {
+                source.push_str(&rquickjs::Coerced::<String>::from_js(ctx, part)?.0);
+            }
+            if let Some(expr) = args.get(idx + 1) {
+                source.push_str(&rquickjs::Coerced::<String>::from_js(ctx, expr.clone())?.0);
+            }
+            if source.len() > max_bytes {
+                return Err(rquickjs::Exception::throw_range(
+                    ctx,
+                    &format!("{label}: source exceeds {max_bytes} bytes"),
+                ));
+            }
+        }
+        return Ok((source, None));
+    }
+
+    let source = rquickjs::Coerced::<String>::from_js(ctx, first.clone())?.0;
+    let offset = args
+        .get(1)
+        .and_then(rquickjs::Value::as_number)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n.floor() as usize);
+    Ok((source, offset))
+}
 
 pub fn reference_entries() -> impl Iterator<Item = &'static rustel_core::reference::ReferenceEntry>
 {
@@ -48,7 +97,11 @@ pub fn reference_entries() -> impl Iterator<Item = &'static rustel_core::referen
         .chain(native_surface::bindings::REFERENCE_ENTRIES.iter())
         .chain(pattern_bindings::REFERENCE_ENTRIES.iter())
         .chain(surface::REFERENCE_ENTRIES.iter())
+        .chain(tidal::REFERENCE_ENTRIES.iter())
+        .chain(mondo::REFERENCE_ENTRIES.iter())
+        .chain(websocket::REFERENCE_ENTRIES.iter())
         .chain(compat::REFERENCE_ENTRIES.iter())
+        .chain(compat::PATTERN_REFERENCE_ENTRIES.iter())
         .chain(crate::surface::JOIN_REFERENCE_ENTRIES.iter())
 }
 
@@ -74,7 +127,7 @@ fn install_logger<'js>(
     if !current.is_undefined() {
         return Ok(());
     }
-    let sink = runtime.logs.clone();
+    let sink = Rc::clone(runtime.logs());
     let logger = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, args: rquickjs::function::Rest<rquickjs::Value<'js>>| {
@@ -132,6 +185,9 @@ impl JsRuntime {
             )?;
             native_surface::install(&ctx, &surface.proto, &surface.globals)?;
             csound::install(self, &ctx, &surface.globals)?;
+            tidal::install(&ctx, &surface.globals)?;
+            mondo::install(&ctx, &surface.globals)?;
+            websocket::install(self, &ctx, &surface.globals)?;
             core_utils::install(&ctx, &surface.globals)?;
             unsupported::install(self, &ctx, &surface.globals)?;
             compat::install(self, &ctx, &surface.proto, &surface.globals)?;
@@ -139,11 +195,14 @@ impl JsRuntime {
             #[cfg(feature = "hydra")]
             hydra::install(self, &ctx, &surface.globals)?;
             install_midimap_surface(&ctx)?;
+            compat::install_aliases(&ctx, &surface.proto, &surface.globals)?;
             registration_seal.finish(&surface.proto)?;
+            compat::install_standins(self, &ctx, &surface.proto, &surface.globals)?;
             repl::install_clear_scope(&ctx)?;
             // Last: every layer that can replace a built-in method has run.
             seal_builtin_methods(&ctx, &surface.proto, &surface.globals)
                 .map_err(|error| error.to_string())?;
+            self.bindings_installed.set(true);
             Ok(())
         })
     }

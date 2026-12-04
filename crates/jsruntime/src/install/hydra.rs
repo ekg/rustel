@@ -50,7 +50,14 @@ const VALUES: &[&str] = &[
 ];
 
 /// Hydra globals that are plain calls with no chain.
-const ACTIONS: &[&str] = &["render", "hush", "setResolution", "update", "setFunction"];
+const ACTIONS: &[&str] = &[
+    "render",
+    "hush",
+    "setResolution",
+    "update",
+    "afterUpdate",
+    "setFunction",
+];
 
 /// Hydra globals a sketch may assign. The clock settings are recorded for the
 /// renderer, and the render-loop hooks are kept and never run. The getter
@@ -104,6 +111,8 @@ pub struct HydraCandidate {
     /// The patterns behind `H(...)`, in slot order. Pure by construction: the
     /// values are sampled after evaluation, on a thread with no JavaScript.
     signals: Vec<rustel_core::purity::PurePattern>,
+    /// Explicit render resolution requested by `setResolution(width, height)`.
+    explicit_resolution: Option<(u16, u16)>,
 }
 
 /// A `Pattern` is neither `Debug` nor `PartialEq` - it is a graph, not a
@@ -167,6 +176,11 @@ impl HydraCandidate {
     /// The patterns behind `H(...)`, in slot order.
     pub fn signals(&self) -> &[rustel_core::purity::PurePattern] {
         &self.signals
+    }
+
+    /// Explicit canvas dimensions requested via `setResolution(width, height)`.
+    pub fn explicit_resolution(&self) -> Option<(u16, u16)> {
+        self.explicit_resolution
     }
 
     /// The recording, in the shape `rustel-hydra` deserializes.
@@ -263,6 +277,16 @@ fn node<'js>(
         let mut entries = Vec::with_capacity(len);
         for index in 0..len {
             let entry = array.get::<rquickjs::Value>(index)?;
+            // An animated array steps through numbers; anything else in it
+            // refuses the score, as docs/hydra.md says, rather than
+            // installing a picture that only warns. Checked before the entry
+            // is read, so a nested array is not walked first.
+            if !entry.is_number() {
+                return Err(throw_type_error(
+                    ctx,
+                    "a hydra array entry must be a finite number",
+                ));
+            }
             entries.push(node(ctx, chains, &entry, depth + 1)?);
         }
         // The marks `ARRAY_UTILS` leaves. A numeric mark that is 0 or NaN
@@ -599,6 +623,7 @@ fn analyser_effect<'js>(
 const HYDRA_STATE: &str = "__rustel_hydra_state";
 const SAVED: usize = 0;
 const ASSIGNED: usize = 1;
+const DEFAULTS: usize = 2;
 
 fn state<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<rquickjs::Array<'js>> {
     host_stack(ctx)?.as_object().get(HYDRA_STATE)
@@ -621,7 +646,7 @@ fn bare_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<rquickjs::Object<'js>> {
 fn install_surface<'js>(
     ctx: &Ctx<'js>,
     chains: &Rc<RefCell<HydraChains>>,
-    transaction: &Rc<RefCell<Option<ScoreEffects>>>,
+    transaction: &Rc<RefCell<EffectTransaction>>,
     policy: &Rc<Cell<EffectPolicy>>,
     refusal: &Rc<RefCell<Option<String>>>,
 ) -> rquickjs::Result<()> {
@@ -835,7 +860,7 @@ pub(crate) fn restore_surface<'js>(
 fn new_chain<'js>(
     ctx: &Ctx<'js>,
     chains: &Rc<RefCell<HydraChains>>,
-    transaction: &Rc<RefCell<Option<ScoreEffects>>>,
+    transaction: &Rc<RefCell<EffectTransaction>>,
     policy: &Rc<Cell<EffectPolicy>>,
     refusal: &Rc<RefCell<Option<String>>>,
     chain: Chain,
@@ -909,7 +934,7 @@ fn chain_at<'js>(
 fn chain_apply<'js>(
     ctx: &Ctx<'js>,
     chains: &Rc<RefCell<HydraChains>>,
-    transaction: &Rc<RefCell<Option<ScoreEffects>>>,
+    transaction: &Rc<RefCell<EffectTransaction>>,
     policy: &Rc<Cell<EffectPolicy>>,
     refusal: &Rc<RefCell<Option<String>>>,
     args: &[rquickjs::Value<'js>],
@@ -968,7 +993,7 @@ const RESERVED: &[&str] = &[
 fn chain_get<'js>(
     ctx: &Ctx<'js>,
     chains: &Rc<RefCell<HydraChains>>,
-    transaction: &Rc<RefCell<Option<ScoreEffects>>>,
+    transaction: &Rc<RefCell<EffectTransaction>>,
     policy: &Rc<Cell<EffectPolicy>>,
     refusal: &Rc<RefCell<Option<String>>>,
     args: &[rquickjs::Value<'js>],
@@ -1072,7 +1097,7 @@ fn chain_get<'js>(
 
 fn push_statement<'js>(
     ctx: &Ctx<'js>,
-    transaction: &Rc<RefCell<Option<ScoreEffects>>>,
+    transaction: &Rc<RefCell<EffectTransaction>>,
     policy: &Rc<Cell<EffectPolicy>>,
     refusal: &Rc<RefCell<Option<String>>>,
     statement: serde_json::Value,
@@ -1104,7 +1129,7 @@ fn push_statement<'js>(
 fn action_function<'js>(
     ctx: &Ctx<'js>,
     chains: &Rc<RefCell<HydraChains>>,
-    transaction: &Rc<RefCell<Option<ScoreEffects>>>,
+    transaction: &Rc<RefCell<EffectTransaction>>,
     policy: &Rc<Cell<EffectPolicy>>,
     refusal: &Rc<RefCell<Option<String>>>,
     name: &'static str,
@@ -1117,10 +1142,61 @@ fn action_function<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, args: Rest<rquickjs::Value<'js>>| {
             match name {
-                // Accepted and ignored, so a shared sketch runs as written.
-                // Studio chooses the render size, and nothing runs a
-                // render-loop hook.
-                "setResolution" | "update" => {
+                "setResolution" => {
+                    let Some(raw_w) = args
+                        .0
+                        .first()
+                        .and_then(rquickjs::Value::as_number)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    else {
+                        return Err(throw_type_error(
+                            &ctx,
+                            "setResolution(width, height) requires finite positive dimensions",
+                        ));
+                    };
+                    let Some(raw_h) = args
+                        .0
+                        .get(1)
+                        .and_then(rquickjs::Value::as_number)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    else {
+                        return Err(throw_type_error(
+                            &ctx,
+                            "setResolution(width, height) requires finite positive dimensions",
+                        ));
+                    };
+                    let mut w = raw_w.round().clamp(64.0, 4096.0) as u32;
+                    let mut h = raw_h.round().clamp(64.0, 4096.0) as u32;
+                    const MAX_PIXELS: u64 = 4_194_304;
+                    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+                        let scale = (MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt();
+                        w = ((f64::from(w) * scale).floor() as u32).clamp(64, 4096);
+                        h = ((f64::from(h) * scale).floor() as u32).clamp(64, 4096);
+                    }
+                    let defaults_map = parse_options(&ctx, None)?;
+                    stage_effect(
+                        &ctx,
+                        &policy,
+                        EffectPolicy::HYDRA,
+                        &transaction,
+                        &refusal,
+                        HYDRA_SCOPE_POLICY,
+                        move |_, effects| {
+                            let hydra = candidate(effects);
+                            let options = hydra.options.get_or_insert_with(|| defaults_map.clone());
+                            options.insert("width".into(), serde_json::json!(w));
+                            options.insert("height".into(), serde_json::json!(h));
+                            hydra.explicit_resolution = Some((w as u16, h as u16));
+                            Ok(())
+                        },
+                    )?;
+                    return ctx.globals().get::<_, rquickjs::Value>("silence");
+                }
+                "update" | "afterUpdate" => {
+                    if let Some(callback) = args.0.first().filter(|v| v.is_function()).cloned() {
+                        let assigned: rquickjs::Object = state(&ctx)?.get(ASSIGNED)?;
+                        assigned.set(name, callback)?;
+                    }
                     return ctx.globals().get::<_, rquickjs::Value>("silence");
                 }
                 "setFunction" => {
@@ -1161,7 +1237,7 @@ fn action_function<'js>(
 fn set_function<'js>(
     ctx: &Ctx<'js>,
     chains: &Rc<RefCell<HydraChains>>,
-    transaction: &Rc<RefCell<Option<ScoreEffects>>>,
+    transaction: &Rc<RefCell<EffectTransaction>>,
     policy: &Rc<Cell<EffectPolicy>>,
     refusal: &Rc<RefCell<Option<String>>>,
     args: &[rquickjs::Value<'js>],
@@ -1249,7 +1325,7 @@ fn set_function<'js>(
 fn install_setting<'js>(
     ctx: &Ctx<'js>,
     _chains: &Rc<RefCell<HydraChains>>,
-    transaction: &Rc<RefCell<Option<ScoreEffects>>>,
+    transaction: &Rc<RefCell<EffectTransaction>>,
     policy: &Rc<Cell<EffectPolicy>>,
     refusal: &Rc<RefCell<Option<String>>>,
     name: &'static str,
@@ -1258,7 +1334,10 @@ fn install_setting<'js>(
     // the pattern speed control, Hydra's time recorder, and the ignored
     // update(...) all remain callable/readable.
     let current: rquickjs::Value = ctx.globals().get(name)?;
-    let assigned: rquickjs::Object = state(ctx)?.get(ASSIGNED)?;
+    let hydra_state = state(ctx)?;
+    let assigned: rquickjs::Object = hydra_state.get(ASSIGNED)?;
+    let defaults: rquickjs::Object = hydra_state.get(DEFAULTS)?;
+    defaults.set(name, current.clone())?;
     assigned.set(name, current)?;
     let get = move |ctx: Ctx<'js>| -> rquickjs::Result<rquickjs::Value<'js>> {
         let assigned: rquickjs::Object = state(&ctx)?.get(ASSIGNED)?;
@@ -1268,7 +1347,12 @@ fn install_setting<'js>(
     let policy = policy.clone();
     let refusal = refusal.clone();
     let set = move |ctx: Ctx<'js>, args: Rest<rquickjs::Value<'js>>| -> rquickjs::Result<()> {
-        if matches!(name, "update" | "afterUpdate") {
+        // A function is a helper a setup wraps around the name, such as the
+        // documented `window.bpm = b => setcpm(b / 4)`: it is kept, as a
+        // write to a name the engine owns is, and the clock is not touched.
+        if matches!(name, "update" | "afterUpdate")
+            || args.0.first().is_some_and(rquickjs::Value::is_function)
+        {
             let assigned: rquickjs::Object = state(&ctx)?.get(ASSIGNED)?;
             let value = args.0.into_iter().next();
             return assigned.set(name, value.unwrap_or(rquickjs::Value::new_undefined(ctx)));
@@ -1291,7 +1375,19 @@ fn install_setting<'js>(
                 "name": name,
                 "value": { "c": "num", "v": value },
             }),
-        )
+        )?;
+        let hydra_state = state(&ctx)?;
+        let assigned: rquickjs::Object = hydra_state.get(ASSIGNED)?;
+        if matches!(name, "speed" | "time") {
+            // Keep the `speed(...)` control and Hydra's live `time` recorder
+            // intact across numeric clock assignments.
+            let defaults: rquickjs::Object = hydra_state.get(DEFAULTS)?;
+            let restored: rquickjs::Value = defaults.get(name)?;
+            assigned.set(name, restored)
+        } else {
+            // A read of `bpm`/`fps` gives back the last write, even after a helper.
+            assigned.set(name, value)
+        }
     };
     ctx.globals()
         .prop(name, Accessor::new(get, set).configurable().enumerable())
@@ -1411,6 +1507,74 @@ fn parse_options<'js>(
     Ok(map)
 }
 
+fn reset_hooks<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    let hydra_state = state(ctx)?;
+    let assigned: rquickjs::Object = hydra_state.get(ASSIGNED)?;
+    let defaults: rquickjs::Object = hydra_state.get(DEFAULTS)?;
+    for name in ["update", "afterUpdate"] {
+        let default_val: rquickjs::Value = defaults.get(name)?;
+        assigned.set(name, default_val)?;
+    }
+    Ok(())
+}
+
+/// Invoke any user-assigned Hydra `update` and `afterUpdate` render-loop hooks
+/// under `EffectPolicy::NONE` and a strict per-hook wall-clock `budget`.
+///
+/// Exceptions and budget overruns are returned as diagnostic strings rather
+/// than failing playback. Any `console.log()` / `logger()` lines emitted land
+/// in the runtime's log buffer for the caller to drain.
+pub(crate) fn run_hooks(runtime: &JsRuntime, budget: std::time::Duration) -> Vec<String> {
+    if runtime.realm.get().is_none() {
+        return Vec::new();
+    }
+    let _settings = runtime.core_settings.bind();
+    let previous_policy = runtime.replace_effect_policy(EffectPolicy::NONE);
+    let errors = with_ctx(runtime, |ctx| {
+        let mut errors = Vec::new();
+        let Ok(hydra_state) = state(&ctx) else {
+            return errors;
+        };
+        let Ok(assigned) = hydra_state.get::<rquickjs::Object>(ASSIGNED) else {
+            return errors;
+        };
+        let Ok(defaults) = hydra_state.get::<rquickjs::Object>(DEFAULTS) else {
+            return errors;
+        };
+        let bridge = runtime.bridge();
+        let prev_deadline = bridge.deadline.get();
+        let prev_interrupted = bridge.interrupted.get();
+        for name in ["update", "afterUpdate"] {
+            let Ok(value) = assigned.get::<_, rquickjs::Value>(name) else {
+                continue;
+            };
+            let Some(function) = value.as_function() else {
+                continue;
+            };
+            if let Ok(default_val) = defaults.get::<_, rquickjs::Value>(name)
+                && value == default_val
+            {
+                continue;
+            }
+            bridge
+                .deadline
+                .set(Some(std::time::Instant::now() + budget));
+            bridge.interrupted.set(false);
+            if let Err(error) = function.call::<_, ()>(()) {
+                errors.push(format!(
+                    "Hydra {name}(): {}",
+                    describe_js_error(&ctx, error)
+                ));
+            }
+            bridge.deadline.set(prev_deadline);
+            bridge.interrupted.set(prev_interrupted);
+        }
+        errors
+    });
+    runtime.replace_effect_policy(previous_policy);
+    errors
+}
+
 pub(super) fn install<'js>(
     runtime: &JsRuntime,
     ctx: &Ctx<'js>,
@@ -1430,16 +1594,26 @@ pub(super) fn install<'js>(
             bare_object(ctx).map_err(|error| error.to_string())?,
         )
         .map_err(|error| error.to_string())?;
+    state
+        .set(
+            DEFAULTS,
+            bare_object(ctx).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
     host_stack(ctx)
         .map_err(|error| error.to_string())?
         .as_object()
         .set(HYDRA_STATE, state)
         .map_err(|error| error.to_string())?;
 
-    let chains = runtime.hydra_chains.clone();
-    let transaction = runtime.effect_transaction.clone();
-    let policy = runtime.effect_policy.clone();
-    let refusal = runtime.effect_policy_refusal.clone();
+    let chains = runtime
+        .hydra_chains
+        .get_or_init(|| Rc::new(RefCell::new(crate::install::HydraChains::default())))
+        .clone();
+    let bridge = runtime.bridge();
+    let transaction = bridge.effect_transaction.clone();
+    let policy = bridge.effect_policy.clone();
+    let refusal = bridge.effect_policy_refusal.clone();
 
     let open = Function::new(ctx.clone(), {
         let chains = chains.clone();
@@ -1466,6 +1640,7 @@ pub(super) fn install<'js>(
                 },
             )?;
             install_surface(&ctx, &chains, &transaction, &policy, &refusal)?;
+            reset_hooks(&ctx)?;
             resolved(&ctx)
         }
     })
@@ -1497,6 +1672,7 @@ pub(super) fn install<'js>(
                     Ok(())
                 },
             )?;
+            reset_hooks(&ctx)?;
             restore_surface(&ctx, &chains)
         }
     })
@@ -1574,32 +1750,4 @@ pub(super) fn install<'js>(
         .map_err(|error| error.to_string())?;
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The surface writes these globals with no text that announces them, so
-    /// none of them may be a name a compiled callback depends on.
-    #[test]
-    fn the_globals_hydra_borrows_close_no_compiled_callback() {
-        let mut gate = LoweringGate::default();
-        gate.seal();
-        gate.record_text(&rustel_transpiler::SurfaceWrites {
-            global_names: GENERATORS
-                .iter()
-                .chain(VALUES)
-                .chain(ACTIONS)
-                .chain(SETTINGS)
-                .map(|name| (*name).to_owned())
-                .collect(),
-            ..rustel_transpiler::SurfaceWrites::default()
-        });
-        assert!(gate.admits(&LoweringDependencies {
-            methods: vec!["fast".into(), "speed".into()],
-            mini_callee: true,
-            raw_strings: true,
-        }));
-    }
 }

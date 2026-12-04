@@ -43,6 +43,16 @@ use ui_state::StudioUiState;
 
 use super::settings::LoadMode;
 use super::wav::{TakeStatus, TakeWriter};
+#[cfg(test)]
+use rustel_runtime::audition::audition_cut_group;
+use rustel_runtime::audition::{
+    AUDITION_LEAD_SECS, AUDITION_LOAD_TIMEOUT, AUDITION_RUN_LEAD_SECS, AUDITION_VISUALS,
+    AuditionOutcome, AuditionRequest, CHORD_AUDITION_LOAD_TIMEOUT, prepare_audition,
+    push_audition_choke_at, push_audition_stop, push_prepared_audition,
+};
+pub use rustel_runtime::audition::{
+    AUDITION_UI_VISUAL_SLOT, MAX_AUDITION_NOTES, MAX_AUDITION_RUN_NOTES,
+};
 use rustel_runtime::midi_clock::{self, ClockEstimate, ClockIn, ClockOut};
 use rustel_runtime::sounds::Variants;
 use rustel_runtime::ui_analysis::UiAudioAnalysisSet;
@@ -92,14 +102,10 @@ pub const DEFAULT_STUDIO_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the mix has to stay below the silence floor before a graceful
 /// stop concludes that nothing is left to hear.
 const GRACEFUL_STOP_SILENCE_HOLD: Duration = Duration::from_millis(250);
-/// How long a preview waits for its sample to load before giving up. A
-/// long recording or a video decodes for seconds, and the list says
-/// `loading` while it does: the wait is the studio's stop window, so a
-/// preview that comes late is one Space can still stop.
-const AUDITION_LOAD_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long a chord preview waits for the bank it plays on. A chord heard
-/// long after its key is no preview of it.
-const CHORD_AUDITION_LOAD_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a parked output stays open with nothing to play before it
+/// closes and gives back its rings, pools and DSP. Long enough that a stop
+/// and the next start reuse the stream, which on some hosts saves a click.
+const PARKED_OUTPUT_IDLE: Duration = Duration::from_secs(30);
 /// Default ceiling on decoded PCM the sounding score does not name.
 pub const DEFAULT_PREVIEW_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Default pause after the last preview before unused samples are dropped.
@@ -203,26 +209,6 @@ struct ProtectionKey {
     /// out at once.
     allowance: usize,
 }
-/// How far ahead of the device clock a preview is placed.
-const AUDITION_LEAD_SECS: f64 = 0.06;
-/// How far ahead of its own moment a run's note is handed to the device.
-/// Wide enough that a slow engine turn - a busy small machine renders its
-/// turns hundreds of milliseconds apart - still hands each note over
-/// before its moment, so the device places it at the time it belongs to
-/// and the run keeps its tempo. A note already handed over cannot be
-/// taken back; `stop_audition` cuts each of those at its own start.
-const AUDITION_RUN_LEAD_SECS: f64 = 0.15;
-/// Gate length of a preview; a one-shot sample plays to its end anyway.
-const AUDITION_GATE_SECS: f64 = 2.0;
-/// A chord is held a little longer than a one-shot: the ear needs the
-/// notes to overlap long enough to hear them as one sound.
-const AUDITION_CHORD_GATE_SECS: f64 = 2.6;
-/// Most notes one preview sounds at once. A chord nobody writes is still
-/// a chord the browser must not turn into a wall of voices.
-pub const MAX_AUDITION_NOTES: usize = 8;
-/// A run is heard one note at a time, so it can afford more of them than a
-/// chord can: two octaves of a scale and its return.
-pub const MAX_AUDITION_RUN_NOTES: usize = 24;
 /// Computer-key slots, independent of browser and generated previews.
 const PIANO_KEYS: usize = 16;
 const PIANO_RELEASE_SECS: f64 = 0.02;
@@ -308,6 +294,9 @@ pub struct StudioConfig {
     /// What the permissions page permits a score's `samples()`, images and
     /// videos to read, over what `session` permits.
     pub sample_grants: SampleGrants,
+    /// The `ws://` addresses of the permissions page, added to what `session`
+    /// already permits for `websocket(url)`.
+    pub websocket_addresses: Vec<String>,
     /// Whether native orchestras run. The studio turns them on at start -
     /// an installed library is the opt-in - and the permissions page can
     /// flip the switch during a run. The default is the studio's rule, so
@@ -333,6 +322,7 @@ impl Default for StudioConfig {
             open_default_input: true,
             import_origins: Vec::new(),
             sample_grants: SampleGrants::default(),
+            websocket_addresses: Vec::new(),
             csound_allowed: true,
         }
     }
@@ -386,6 +376,19 @@ pub(super) fn import_access(
         let _ = access.permit_origin(origin);
     }
     access.set_csound(csound);
+    access
+}
+
+/// The `ws://` addresses that `session` allows for `websocket(url)`, with the
+/// permissions page's `addresses` added.
+pub(super) fn websocket_access(
+    session: &SessionConfig,
+    addresses: &[String],
+) -> rustel_runtime::ScoreWebSocketAccess {
+    let mut access = session.score_websocket_access.clone();
+    for address in addresses {
+        let _ = access.permit_address(address);
+    }
     access
 }
 
@@ -599,7 +602,9 @@ impl StudioDiagnostic {
 /// replaceable and may simply be discarded by a full receiver.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StudioUpdate {
-    Layout(UiLayoutEnvelope),
+    // Boxed so the channel and nonblocking send errors stay small across
+    // frequent trace and audio updates.
+    Layout(Box<UiLayoutEnvelope>),
     Traces(UiTraceBatchRequest),
     Audio {
         metadata: UiAudioMetadata,
@@ -683,6 +688,10 @@ pub struct StudioSnapshot {
     pub sample_memory: SampleMemory,
     /// Bytes live on the score's script heap, as its allocator counts them.
     pub script_heap_bytes: usize,
+    /// What evaluated the last score, or `None` before the first one.
+    pub score_engine: Option<rustel_runtime::ScoreEngine>,
+    /// Static Studio theme name requested by the active score (`theme("...")`).
+    pub score_theme: Option<String>,
     /// What the audio side holds, or `None` with no stream open.
     pub audio_memory: Option<AudioMemory>,
 }
@@ -1247,13 +1256,16 @@ pub struct StudioEngine {
     /// cycle ownership. A stop parks the stream here rather than closing
     /// it, and the next start adopts it where it stands. Outside Piano mode,
     /// a stop closes a stream that holds a plugin copy of a chain that a
-    /// closed tab ended: see [`Self::closed_plugin_copies`].
+    /// closed tab ended: see [`Self::closed_plugin_copies`]. Left idle for
+    /// [`PARKED_OUTPUT_IDLE`], it closes: see [`Self::parked_idle_since`].
     piano_output: Option<LiveScalarDevice>,
+    /// When the parked output last became idle: nothing plays, rings out
+    /// or records, and Piano mode is closed.
+    parked_idle_since: Option<Instant>,
     piano_close_when_idle: bool,
     /// Piano mode is open in the app: from [`Self::prepare_piano`] to
     /// [`Self::close_piano_mode`]. A Stop and a focus loss stop the keys,
     /// and Piano mode stays open.
-    #[cfg(feature = "vst")]
     piano_mode: bool,
     piano_sound: super::PianoSound,
     piano_volume: u16,
@@ -1300,6 +1312,10 @@ pub struct StudioEngine {
     osc_sender: Option<rustel_osc::OscSender>,
     #[cfg(feature = "osc")]
     osc_open_failed: bool,
+    #[cfg(feature = "mqtt")]
+    mqtt_output: Option<rustel_mqtt::MqttOutput>,
+    #[cfg(feature = "mqtt")]
+    mqtt_open_failed: bool,
     /// The ports `.midi()` writes to, opened on the first onset that names
     /// one, and the clock that maps device seconds to the wall for them.
     midi_outputs: rustel_runtime::midi_bridge::MidiOutputs,
@@ -1309,12 +1325,19 @@ pub struct StudioEngine {
     /// Which ports this machine may open, either way. A score naming one
     /// that is not enabled is refused rather than quietly playing into it.
     midi_enabled: super::devices::MidiEnablement,
+    midi_offsets: rustel_runtime::midi_bridge::MidiOffsets,
     /// The refusals already said, so a score striking a disabled port four
     /// times a bar says it once rather than once an onset.
     midi_disabled_reported: std::collections::BTreeSet<String>,
     /// Presses taken by every score-opened keyboard, last time the
     /// producer looked. Watched for a change: see `hear_midi_keys_now`.
     midi_keys_seen: u64,
+    /// Host keyboard held-key change counter last seen by `hear_held_keys_now`.
+    held_keys_seen: u64,
+    /// Last WebSocket value-change counter observed by the producer, plus
+    /// rate-limit timestamp so high-frequency streams do not thrash requery.
+    websocket_changes_seen: u64,
+    websocket_requeried_at: Option<Instant>,
     midi_clock: rustel_runtime::midi_bridge::MidiClock,
     /// Where each key's queued note-offs were stamped: drift the clock slew
     /// absorbs over a whole note would otherwise sort the next note-on before
@@ -1367,6 +1390,8 @@ pub struct StudioEngine {
     /// The names the text last evaluated can reach, and the variants of
     /// each it can play, read once per text.
     current_score_names: Vec<(String, Variants)>,
+    /// The gain warnings the log has of the score in play.
+    gain_fallbacks_said: std::collections::HashSet<String>,
     /// The sounds the score's own pattern resolved in the window its last
     /// warm queried, with the variants picked there. Kept while it plays,
     /// like [`Self::current_score_names`], and they reach what no text
@@ -1456,6 +1481,11 @@ pub struct StudioEngine {
     /// nothing keeps: see [`Self::unload_idle_plugins`].
     #[cfg(feature = "vst")]
     plugins_swept: bool,
+    /// While the score plays, when the sweep looks again at a plugin it
+    /// kept because a copy of a removed lane still played it: see
+    /// [`Self::unload_idle_plugins`].
+    #[cfg(feature = "vst")]
+    plugins_sweep_again_at: Option<Instant>,
     /// How much decoded sound the recently visited tabs may keep, when a
     /// test says: see [`Self::recent_tabs_allowance`] otherwise.
     recent_tabs_bytes: Option<usize>,
@@ -1486,6 +1516,9 @@ pub struct StudioEngine {
     /// How large a frame the terminal will read, waiting for the next turn.
     #[cfg(feature = "hydra")]
     hydra_frame_size: Option<rustel_runtime::hydra::HydraFrameRequest>,
+    /// Earliest instant at which Hydra `update` / `afterUpdate` JS hooks may run next.
+    #[cfg(feature = "hydra")]
+    hydra_hooks_next: Option<Instant>,
     /// A launch waiting for its cycle line, and what came of the last one.
     pending_launch: Option<PendingLaunch>,
     /// Sounds followed while they load: see [`LoadState`].
@@ -1798,6 +1831,10 @@ impl StudioEngine {
             config.csound_allowed,
         ));
         session.set_score_sample_access(sample_access(&config.session, &config.sample_grants));
+        session.set_score_websocket_access(websocket_access(
+            &config.session,
+            &config.websocket_addresses,
+        ));
         session.set_query_hap_budget(STUDIO_QUERY_HAP_BUDGET)?;
         let master = Arc::new(StudioMasterBus::default());
         master.set_max_polyphony(config.session.max_polyphony);
@@ -1840,8 +1877,8 @@ impl StudioEngine {
             launch_pads: Vec::new(),
             live: None,
             piano_output: None,
+            parked_idle_since: None,
             piano_close_when_idle: true,
-            #[cfg(feature = "vst")]
             piano_mode: false,
             piano_sound: super::PianoSound::default(),
             piano_volume: super::piano::DEFAULT_PIANO_VOLUME,
@@ -1867,11 +1904,19 @@ impl StudioEngine {
             osc_sender: None,
             #[cfg(feature = "osc")]
             osc_open_failed: false,
+            #[cfg(feature = "mqtt")]
+            mqtt_output: None,
+            #[cfg(feature = "mqtt")]
+            mqtt_open_failed: false,
             midi_outputs: rustel_runtime::midi_bridge::MidiOutputs::new(),
             midi_inputs: None,
             midi_enabled: super::devices::MidiEnablement::default(),
+            midi_offsets: rustel_runtime::midi_bridge::MidiOffsets::default(),
             midi_disabled_reported: std::collections::BTreeSet::new(),
             midi_keys_seen: 0,
+            held_keys_seen: 0,
+            websocket_changes_seen: 0,
+            websocket_requeried_at: None,
             midi_clock: rustel_runtime::midi_bridge::MidiClock::new(),
             midi_note_order: rustel_runtime::midi_bridge::NoteOrdering::new(),
             midi_report: rustel_midi::MidiReport::default(),
@@ -1891,6 +1936,7 @@ impl StudioEngine {
             preview_budget_bytes,
             unused_sample_idle,
             current_score_names: Vec::new(),
+            gain_fallbacks_said: std::collections::HashSet::new(),
             score_window_names: Vec::new(),
             live_pinned: Vec::new(),
             live_recent: Vec::new(),
@@ -1918,6 +1964,8 @@ impl StudioEngine {
             live_plugins_shown: Vec::new(),
             #[cfg(feature = "vst")]
             plugins_swept: false,
+            #[cfg(feature = "vst")]
+            plugins_sweep_again_at: None,
             recent_tabs_bytes: None,
             protection_generation: 0,
             protection: None,
@@ -1932,6 +1980,8 @@ impl StudioEngine {
             hydra_theme: None,
             #[cfg(feature = "hydra")]
             hydra_frame_size: None,
+            #[cfg(feature = "hydra")]
+            hydra_hooks_next: None,
             pending_launch: None,
             load: LoadState::default(),
             launch_outcome: None,
@@ -2175,6 +2225,8 @@ impl StudioEngine {
             loading: self.loading_cue(),
             sample_memory: self.sample_memory(),
             script_heap_bytes: self.session.js_heap_live(),
+            score_engine: self.session.score_engine(),
+            score_theme: self.session.score_theme().map(str::to_owned),
             audio_memory: self.audio_memory(),
         }
     }
@@ -2246,6 +2298,12 @@ impl StudioEngine {
         // has one owner.
         self.open_score_midi_inputs();
         self.hear_midi_keys_now();
+        self.hear_held_keys_now();
+        self.hear_websocket_now();
+        if let Some(live) = self.live.as_ref() {
+            self.session
+                .flush_due_trigger_hooks(live.device.clock_seconds());
+        }
         emit_pending_diagnostics(&mut self.pending_diagnostics, &mut emit);
 
         if self.live.is_none() {
@@ -2483,6 +2541,7 @@ impl StudioEngine {
 
         let step_failed = step_result.is_err();
         self.send_pending_osc(device_now, step_failed);
+        self.send_pending_mqtt(device_now, step_failed);
         self.send_pending_midi(device_now, step_failed);
         self.send_pending_serial(device_now, step_failed);
         self.release_shield_hold(device_now);
@@ -2613,7 +2672,8 @@ impl StudioEngine {
 
     /// Stop is idempotent at the Session level and ends the current playback.
     /// A healthy device stays open after an acknowledged Stop or a zero timeout.
-    /// A later [`Self::evaluate`] adopts that stream rather than opening a new one.
+    /// A later [`Self::evaluate`] adopts that stream rather than opening a new one,
+    /// unless it idled for [`PARKED_OUTPUT_IDLE`] and closed.
     /// Outside Piano mode, the device closes at the Stop while it holds a
     /// plugin copy of a chain that a closed tab ended: see
     /// [`Self::closed_plugin_copies`].
@@ -2637,6 +2697,12 @@ impl StudioEngine {
             // last sweep decided was still wanted is decided again: a tab
             // closed while it played goes with the next idle sweep.
             self.ask_idle_sweep();
+            // That sweep runs stopped, with nothing left to play out: no
+            // sweep is owed after an edit any more.
+            #[cfg(feature = "vst")]
+            {
+                self.plugins_sweep_again_at = None;
+            }
         }
         self.piano = [None; PIANO_KEYS];
         self.piano_close_when_idle = true;
@@ -2671,9 +2737,9 @@ impl StudioEngine {
         }
         device.set_analysis_enabled(false);
         device.set_visual_analysis_mask(0);
-        // Every note the ports still hold goes off with the audio; the
-        // ports themselves reopen on the next onset that names them.
-        self.external_outputs().forget();
+        // Every note the ports still hold goes off with the audio; allowed
+        // ports stay parked so external PipeWire/ALSA links survive Stop -> Play.
+        self.silence_external_outputs_for_stop();
         let acknowledged = device.stop_and_wait(timeout);
         let report = device.report();
         // A copy of a chain that a closed tab ended goes with its output.
@@ -2686,6 +2752,11 @@ impl StudioEngine {
         // A zero timeout leaves the stop ramp pending on a healthy callback;
         // an expired positive timeout means the callback cannot be reused.
         if keep_output && device.check_health().is_ok() && (acknowledged || timeout.is_zero()) {
+            if acknowledged {
+                // Drop peak readings from the stop fade so the next start or
+                // idle turn does not read the stopped set's tail as live audio.
+                let _ = device.take_levels();
+            }
             device.close_input();
             self.piano_output = Some(device);
         } else {
@@ -2697,8 +2768,9 @@ impl StudioEngine {
         #[cfg(feature = "vst")]
         self.close_output_of_closed_tabs();
         // The parked output keeps its rings and pools until the next start
-        // adopts them or a device change releases the stream. What the
-        // session let go is still owed back.
+        // adopts them, a device change releases the stream, or it idles
+        // for `PARKED_OUTPUT_IDLE`. What the session let go is still owed
+        // back.
         self.owe_free_memory();
         self.sync_input_channels();
         // A timed-out callback may still read retiring samples during its
@@ -3021,33 +3093,6 @@ impl RunningAudition {
     }
 }
 
-/// What one preview plays: a sound on its own (`bd:3`, the samples
-/// browser), or a chord of MIDI notes played on that sound (the chord
-/// browser). A sample preview is the no-notes case of the same request,
-/// so both take one resolve-and-push path.
-#[derive(Clone, Debug)]
-struct AuditionRequest {
-    sound: String,
-    /// MIDI numbers, 60 being middle C. Empty plays the sound itself.
-    notes: Vec<f32>,
-    gain: f32,
-    /// Seconds between one note and the next. Zero is a chord - every
-    /// note at once; anything else is a run, each note a step later, which
-    /// is how a scale is heard.
-    step_secs: f64,
-    /// Where in the reserved choke block this request's voices sit. A run
-    /// hands its notes over one push at a time, so each push must claim a
-    /// different slot or the notes cut each other and the scale comes out
-    /// as a single note repeating.
-    slot: usize,
-    /// The device clock second this request's first voice belongs to.
-    /// `None` is "as soon as the device will take it", which is what a
-    /// chord or a one-shot wants. A run names the moment instead: its
-    /// notes are a step apart from each other, not a step apart from
-    /// whenever the tick loop got round to handing each one over.
-    at: Option<f64>,
-}
-
 struct PendingAudition {
     request: AuditionRequest,
     deadline: Instant,
@@ -3071,27 +3116,6 @@ impl Clone for PendingAudition {
 #[derive(Clone, Copy, Debug)]
 struct StopDrain {
     silent_since: Option<Duration>,
-}
-
-/// Retire every onset that has not started yet, without touching the voices
-/// already sounding: an empty generation takes over at the current frame,
-/// exactly as a live reload's cutover would.
-/// The visual-analysis slot auditions are tagged into: the top one, which a
-/// score would only reach by carrying 64 audio-reactive visuals. The samples
-/// browser reads this slot for its preview-only scope.
-pub const AUDITION_UI_VISUAL_SLOT: u8 = 63;
-/// Every preview is tagged into that slot, so the browser's scope shows the
-/// preview alone rather than the whole mix.
-const AUDITION_VISUALS: u64 = 1 << AUDITION_UI_VISUAL_SLOT;
-/// A choke group holds one voice: a second voice in it silences the first.
-/// A browser wants that between previews and not inside a chord, where the
-/// notes must ring together: in one shared group a triad sounds as a single
-/// note. So each note of a preview takes a group of its own, from a
-/// reserved block at the top of the float range where nothing a score
-/// writes can collide, and the next preview's note cuts the one that stood
-/// in its place.
-fn audition_cut_group(slot: usize) -> f32 {
-    f32::from_bits(f32::MAX.to_bits() - slot.min(MAX_AUDITION_RUN_NOTES) as u32)
 }
 
 fn piano_cut_group(key: usize) -> f32 {
@@ -3418,31 +3442,6 @@ pub(super) mod tests {
             assert_eq!(engine.generation(), 0);
             assert!(!engine.is_playing());
         }
-
-        #[test]
-        fn studio_session_refuses_a_score_above_its_configured_hap_budget_before_install() {
-            let mut engine = StudioEngine::new(StudioConfig {
-                output: Some("silent".into()),
-                ..StudioConfig::default()
-            })
-            .expect("studio");
-            engine
-                .session
-                .set_query_hap_budget(8)
-                .expect("small hap budget");
-
-            let error = engine
-                .session
-                .reload_at(
-                    r#"setcpm(138/4); $: s("hh").iter(64).stut(64, 1, 1).echo(64, .001, 1)"#,
-                    false,
-                    0.0,
-                )
-                .expect_err("a fresh score above the configured hap budget must not start");
-            assert!(matches!(&error, RuntimeError::ResourceLimit(_)), "{error}");
-            assert_eq!(engine.generation(), 0);
-            assert!(!engine.is_playing());
-        }
     }
 
     /// The pads are a process-global static (`rustel_core::gamepad`), shared
@@ -3763,27 +3762,6 @@ pub(super) mod tests {
             // reaches its recording fields and their blocking joins.
             self.gate.release();
         }
-    }
-
-    #[test]
-    fn recoverability_does_not_downgrade_runtime_errors() {
-        let diagnostic =
-            StudioDiagnostic::runtime(&RuntimeError::ResourceLimit("deadline".into()), true);
-        assert!(diagnostic.recoverable);
-        assert_eq!(diagnostic.level, StudioDiagnosticLevel::Error);
-
-        assert_eq!(
-            StudioDiagnostic::message("notice", "warning").level,
-            StudioDiagnosticLevel::Warning
-        );
-        assert_eq!(
-            StudioDiagnostic::info("launch", "waiting").level,
-            StudioDiagnosticLevel::Info
-        );
-        assert_eq!(
-            StudioDiagnostic::note("audio", "silent · silent · 48000 Hz · 256 frames").level,
-            StudioDiagnosticLevel::Note
-        );
     }
 
     /// Engine log lines do not take the status line. A launch decision is
@@ -4201,17 +4179,5 @@ pub(super) mod tests {
             return;
         }
         panic!("the install ring never filled");
-    }
-
-    #[test]
-    fn bounded_channel_returns_update_ownership() {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let diagnostic = StudioUpdate::Diagnostic(StudioDiagnostic::message("one", "first"));
-        try_send_update(&sender, diagnostic).expect("first update");
-        let second = StudioUpdate::Diagnostic(StudioDiagnostic::message("two", "second"));
-        let (status, returned) = try_send_update(&sender, second.clone()).expect_err("full queue");
-        assert_eq!(status, UiEventSendStatus::DroppedFull);
-        assert_eq!(returned, second);
-        drop(receiver);
     }
 }

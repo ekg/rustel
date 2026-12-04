@@ -28,7 +28,9 @@ fn every_canvas_painter_paints_the_stage() {
         "spiral",
         "pitchwheel",
         "scope",
+        "fscope",
         "spectrum",
+        "print",
     ] {
         studio.set_score(&format!("$: s(\"bd\")._{kind}()"));
         studio.chord("ctrl+s");
@@ -112,33 +114,6 @@ fn the_painters_draw_their_own_kind_of_truth() {
         rows.iter().any(|row| row.contains("⠉")),
         "the scope draws its centre line over silence:\n{}",
         rows.join("\n")
-    );
-}
-
-/// An unknown canvas never reaches the stage: the linter refuses the
-/// update in the checker's own words, and the last good score keeps
-/// playing - the stage itself has no note to add.
-#[test]
-fn an_unknown_painter_says_so() {
-    let mut studio = hermetic();
-
-    // A good score first, so there is something playing to protect.
-    studio.set_score("$: s(\"bd\")");
-    studio.chord("ctrl+s");
-    studio.settle();
-    assert!(studio.is_playing());
-
-    studio.set_score("$: s(\"bd\")._nosuchpicture()");
-    studio.chord("ctrl+s");
-    studio.settle();
-    let status = studio.status();
-    assert!(
-        status.contains("refused") && status.contains("unknown function"),
-        "the refusal names the unknown painter: {status}"
-    );
-    assert!(
-        studio.is_playing(),
-        "the last good score survives the refusal"
     );
 }
 

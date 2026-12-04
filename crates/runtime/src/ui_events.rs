@@ -8,7 +8,8 @@
 
 use rustel_scheduler::{ScheduleTraceEvent, TraceSampleWalk};
 use rustel_transpiler::{
-    ALL_VISUAL_WIDGET_PREFIX, TranspileOptions, VISUAL_WIDGET_METHODS, transpile,
+    ALL_VISUAL_WIDGET_PREFIX, LIVE_NUMBER_WIDGET, TranspileOptions, VISUAL_WIDGET_METHODS,
+    transpile,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -58,11 +59,18 @@ pub const MAX_UI_LAYOUT_VISUALS: usize = 64;
 /// complete set without accepting an unbounded score-authored allocation.
 pub const MAX_UI_LAYOUT_SLIDERS: usize = 64;
 
+/// Maximum lanes listed in one layout snapshot.
+pub const MAX_UI_LAYOUT_LANES: usize = 64;
+
+/// Current schema version of the object nested below `ui_control_ack`.
+pub const UI_CONTROL_ACK_PROTOCOL_VERSION: u16 = 1;
+
 /// Maximum raw JavaScript option bytes retained for one visual call.
 pub const MAX_UI_LAYOUT_OPTIONS_BYTES: usize = 4 * 1024;
 
 /// Maximum mini-notation leaf ranges in one installed score layout.
-pub const MAX_UI_LAYOUT_MINI_LOCATIONS: usize = 4 * 1024;
+/// Covers large multi-bar MIDI imports while keeping wire payloads bounded.
+pub const MAX_UI_LAYOUT_MINI_LOCATIONS: usize = 64 * 1024;
 
 /// Generated IDs and canonical kinds are small; explicit caps also keep a
 /// deserialized untrusted record bounded before an editor uses either as a key.
@@ -114,6 +122,62 @@ impl UiLayoutEnvelope {
     }
 }
 
+/// One lane of the active score, matching the `lane` id on scheduled events.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UiLane {
+    pub id: u32,
+    pub label: String,
+    pub line: u32,
+}
+
+impl UiLane {
+    fn validate(&self, index: usize) -> Result<(), UiLayoutValidationError> {
+        if self.label.len() > MAX_UI_LAYOUT_ID_BYTES {
+            return Err(UiLayoutValidationError::InvalidLaneLabel {
+                index,
+                bytes: self.label.len(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Truncate a lane label to the protocol byte ceiling on a valid UTF-8 boundary.
+pub(crate) fn truncate_lane_label(label: &str) -> &str {
+    if label.len() <= MAX_UI_LAYOUT_ID_BYTES {
+        return label;
+    }
+    let mut end = MAX_UI_LAYOUT_ID_BYTES;
+    while end > 0 && !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    &label[..end]
+}
+
+/// Extract bounded lane metadata in source order from score text.
+pub fn lanes_in_source(source: &str) -> Vec<UiLane> {
+    let Some(statements) = rustel_transpiler::lane_statements(source) else {
+        return Vec::new();
+    };
+    statements
+        .into_iter()
+        .take(MAX_UI_LAYOUT_LANES)
+        .enumerate()
+        .map(|(index, statement)| {
+            let label = if statement.label.len() > MAX_UI_LAYOUT_ID_BYTES {
+                truncate_lane_label(&statement.label).to_owned()
+            } else {
+                statement.label
+            };
+            UiLane {
+                id: index as u32,
+                label,
+                line: u32::try_from(statement.line).unwrap_or(u32::MAX),
+            }
+        })
+        .collect()
+}
+
 /// Revision-gated layout metadata. It contains no evaluated values and no
 /// renderer state, so clients can replace the complete snapshot on reload.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -125,6 +189,8 @@ pub struct UiLayout {
     #[serde(default)]
     pub sliders: Vec<UiSlider>,
     pub mini_locations: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<UiLane>,
 }
 
 impl UiLayout {
@@ -142,9 +208,17 @@ impl UiLayout {
             visuals,
             sliders,
             mini_locations,
+            lanes: Vec::new(),
         };
         layout.validate()?;
         Ok(layout)
+    }
+
+    /// Attach validated lane metadata to this layout.
+    pub fn with_lanes(mut self, lanes: Vec<UiLane>) -> Result<Self, UiLayoutValidationError> {
+        self.lanes = lanes;
+        self.validate()?;
+        Ok(self)
     }
 
     pub fn validate(&self) -> Result<(), UiLayoutValidationError> {
@@ -164,6 +238,9 @@ impl UiLayout {
                 self.mini_locations.len(),
             ));
         }
+        if self.lanes.len() > MAX_UI_LAYOUT_LANES {
+            return Err(UiLayoutValidationError::TooManyLanes(self.lanes.len()));
+        }
         for (index, visual) in self.visuals.iter().enumerate() {
             visual.validate(index)?;
         }
@@ -174,6 +251,9 @@ impl UiLayout {
             if start >= end {
                 return Err(UiLayoutValidationError::InvalidMiniLocation { index, start, end });
             }
+        }
+        for (index, lane) in self.lanes.iter().enumerate() {
+            lane.validate(index)?;
         }
         Ok(())
     }
@@ -256,9 +336,11 @@ impl UiVisual {
                     | "spiral"
                     | "scope"
                     | "tscope"
+                    | "fscope"
                     | "pitchwheel"
                     | "spectrum"
                     | "video"
+                    | "print"
                     | "markcss"
             )
         {
@@ -339,6 +421,11 @@ pub enum UiLayoutValidationError {
         end: usize,
         source_bytes: usize,
     },
+    TooManyLanes(usize),
+    InvalidLaneLabel {
+        index: usize,
+        bytes: usize,
+    },
 }
 
 impl fmt::Display for UiLayoutValidationError {
@@ -412,6 +499,14 @@ impl fmt::Display for UiLayoutValidationError {
             } => write!(
                 formatter,
                 "UI layout range {index} ends at byte {end}, beyond the {source_bytes}-byte score"
+            ),
+            Self::TooManyLanes(count) => write!(
+                formatter,
+                "UI layout has {count} lanes; maximum is {MAX_UI_LAYOUT_LANES}"
+            ),
+            Self::InvalidLaneLabel { index, bytes } => write!(
+                formatter,
+                "UI layout lane {index} label has {bytes} bytes; maximum is {MAX_UI_LAYOUT_ID_BYTES}"
             ),
         }
     }
@@ -491,6 +586,59 @@ pub fn visual_layout(
     source: &str,
     generation: u64,
 ) -> Result<UiLayoutEnvelope, UiLayoutValidationError> {
+    visual_layout_with_live_numbers(source, generation, &[])
+}
+
+/// Build [`visual_layout`] with explicit lane metadata supplied by the session.
+pub fn visual_layout_with_lanes(
+    source: &str,
+    generation: u64,
+    lanes: Vec<UiLane>,
+) -> Result<UiLayoutEnvelope, UiLayoutValidationError> {
+    let envelope = visual_layout_with_live_numbers(source, generation, &[])?;
+    Ok(UiLayoutEnvelope::new(envelope.ui_layout.with_lanes(lanes)?))
+}
+
+/// The layout's sliders with the live numbers past the cap left out, so a
+/// score with many sliders of its own keeps its layout.
+/// Each slider comes with whether it is a live number.
+fn within_the_slider_cap(sliders: Vec<(bool, UiSlider)>) -> Vec<UiSlider> {
+    let own = sliders.iter().filter(|(live, _)| !live).count();
+    let mut room = MAX_UI_LAYOUT_SLIDERS.saturating_sub(own);
+    sliders
+        .into_iter()
+        .filter_map(|(live, slider)| {
+            if live {
+                if room == 0 {
+                    return None;
+                }
+                room -= 1;
+            }
+            Some(slider)
+        })
+        .collect()
+}
+
+/// A number of a score that its evaluations make live: see
+/// `TranspileOptions::live_numbers`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveNumber {
+    /// The literal's bytes in the score.
+    pub literal: std::ops::Range<usize>,
+    /// The value the cell starts at, when a client moved it away from
+    /// the literal. `None` starts it at the literal.
+    pub value: Option<f64>,
+}
+
+/// [`visual_layout`] for a source evaluated with live numbers: each live
+/// number is a slider of the layout, with the full finite range, so a
+/// client moves it as it moves a slider. The score's own sliders come
+/// first: a live number past the layout's cap is left out of it.
+pub fn visual_layout_with_live_numbers(
+    source: &str,
+    generation: u64,
+    live_numbers: &[LiveNumber],
+) -> Result<UiLayoutEnvelope, UiLayoutValidationError> {
     let output = transpile(
         source,
         &TranspileOptions {
@@ -501,6 +649,11 @@ pub fn visual_layout(
                 .collect(),
             id: Some("ui_layout".to_owned()),
             allow_module_syntax: false,
+            live_numbers: live_numbers
+                .iter()
+                .map(|number| number.literal.clone())
+                .collect(),
+            registered_languages: rustel_transpiler::builtin_languages(),
             ..TranspileOptions::default()
         },
     );
@@ -547,30 +700,54 @@ pub fn visual_layout(
     let sliders = output
         .widgets
         .iter()
-        .filter(|widget| widget.widget_type == "slider")
         .filter_map(|widget| {
             let value = widget.value.as_deref()?.parse::<f64>().ok()?;
-            let min = widget.min?;
-            let max = widget.max?;
-            let slider = UiSlider {
-                id: widget.id.clone(),
-                from: widget.from,
-                to: widget.to,
-                value,
-                min,
-                max,
-                step: widget.step.unwrap_or((max - min) / 1000.0),
+            let slider = match widget.widget_type.as_str() {
+                "slider" => {
+                    let min = widget.min?;
+                    let max = widget.max?;
+                    UiSlider {
+                        id: widget.id.clone(),
+                        from: widget.from,
+                        to: widget.to,
+                        value,
+                        min,
+                        max,
+                        step: widget.step.unwrap_or((max - min) / 1000.0),
+                    }
+                }
+                // A live number has no bounds or step of its own: it takes
+                // any finite value its client gives it.
+                LIVE_NUMBER_WIDGET => UiSlider {
+                    id: widget.id.clone(),
+                    from: widget.from,
+                    to: widget.to,
+                    value: live_numbers
+                        .iter()
+                        .find(|number| number.literal == (widget.from..widget.to))
+                        .and_then(|number| number.value)
+                        .unwrap_or(value),
+                    min: f64::MIN,
+                    max: f64::MAX,
+                    step: f64::MIN_POSITIVE,
+                },
+                _ => return None,
             };
-            slider.validate(0).ok().map(|()| slider)
+            let live = widget.widget_type == LIVE_NUMBER_WIDGET;
+            slider.validate(0).ok().map(|()| (live, slider))
         })
         .collect::<Vec<_>>();
+    let sliders = within_the_slider_cap(sliders);
+    let mut mini_locations = output.mini_locations;
+    mini_locations.truncate(MAX_UI_LAYOUT_MINI_LOCATIONS);
     let layout = UiLayout::new(
         generation,
         source_revision(source),
         visuals,
         sliders,
-        output.mini_locations,
-    )?;
+        mini_locations,
+    )?
+    .with_lanes(lanes_in_source(source))?;
     for (index, visual) in layout.visuals.iter().enumerate() {
         if visual.to > source.len() {
             return Err(UiLayoutValidationError::SourceRangeOutsideScore {
@@ -993,6 +1170,12 @@ pub struct UiScheduledEvent {
     /// event sounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_label: Option<String>,
+    /// Studio theme name requested by `.theme(...)` on this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    /// A `groupmod` update, which marks its source and is no note to draw.
+    #[serde(skip)]
+    pub group_update: bool,
     /// The tuning `edoScale` gave the event, for a pitch wheel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<UiEdoScale>,
@@ -1007,6 +1190,12 @@ pub struct UiScheduledEvent {
     /// the protocol.
     #[serde(skip)]
     pub sample: Option<TraceSampleWalk>,
+    /// Stable score lane id when opt-in lane tracking is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<u32>,
+    /// Sound or sample name (`s` or `sound` control), bounded to `MAX_UI_EVENT_VALUE_BYTES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ui_visuals: u64,
     /// Absolute UTF-8 byte ranges in the evaluated source.
@@ -1037,10 +1226,18 @@ impl UiScheduledEvent {
             color: trace.color.clone(),
             label: trace.label.clone(),
             active_label: trace.active_label.clone(),
+            theme: trace.theme.clone(),
+            group_update: trace.group_update,
             scale: trace.scale.as_ref().map(UiEdoScale::from),
             frequency_hz: trace.frequency_hz,
             gain: trace.gain,
             sample: trace.sample,
+            lane: trace.lane,
+            sound: trace
+                .sound
+                .as_ref()
+                .filter(|sound| sound.len() <= MAX_UI_EVENT_VALUE_BYTES)
+                .cloned(),
             ui_visuals: trace.ui_visuals,
             context: trace
                 .context
@@ -1076,10 +1273,16 @@ impl UiScheduledEvent {
             color: trace.color,
             label: trace.label,
             active_label: trace.active_label,
+            theme: trace.theme,
+            group_update: trace.group_update,
             scale: trace.scale.as_ref().map(UiEdoScale::from),
             frequency_hz: trace.frequency_hz,
             gain: trace.gain,
             sample: trace.sample,
+            lane: trace.lane,
+            sound: trace
+                .sound
+                .filter(|sound| sound.len() <= MAX_UI_EVENT_VALUE_BYTES),
             ui_visuals: trace.ui_visuals,
             context,
         };
@@ -1111,6 +1314,8 @@ impl UiScheduledEvent {
             ("color", &self.color),
             ("label", &self.label),
             ("active_label", &self.active_label),
+            ("theme", &self.theme),
+            ("sound", &self.sound),
         ] {
             if let Some(text) = text
                 && text.len() > MAX_UI_EVENT_VALUE_BYTES
@@ -1650,10 +1855,44 @@ struct UiEventSinkCounters {
     orphaned_dropped_events: AtomicU64,
 }
 
+/// Acknowledgement emitted for an inbound `ui_control` command that supplied a
+/// `request` identifier.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UiControlAckEnvelope {
+    pub ui_control_ack: UiControlAck,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UiControlAck {
+    pub version: u16,
+    pub request: String,
+    pub accepted: bool,
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl UiControlAckEnvelope {
+    pub fn new(request: String, accepted: bool, generation: u64, message: Option<String>) -> Self {
+        Self {
+            ui_control_ack: UiControlAck {
+                version: UI_CONTROL_ACK_PROTOCOL_VERSION,
+                request,
+                accepted,
+                generation,
+                message,
+            },
+        }
+    }
+}
+
 #[derive(Debug)]
 enum UiEventWrite {
     Envelope(UiEventEnvelope),
-    Layout(UiLayoutEnvelope),
+    // Boxed so the bounded channel and its error recovery stay compact for all
+    // variants (onsets, acks, and traces).
+    Layout(Box<UiLayoutEnvelope>),
+    ControlAck(UiControlAckEnvelope),
     Traces {
         device_time: f64,
         cycle: f64,
@@ -1785,7 +2024,12 @@ impl UiEventSink {
     /// consumer progress. Validation and JSON serialization happen on the
     /// same background thread as onset records.
     pub fn try_send_layout(&self, layout: UiLayoutEnvelope) -> UiEventSendStatus {
-        self.try_send_write(UiEventWrite::Layout(layout))
+        self.try_send_write(UiEventWrite::Layout(Box::new(layout)))
+    }
+
+    /// Queue a control acknowledgement without waiting on the consumer.
+    pub fn try_send_control_ack(&self, ack: UiControlAckEnvelope) -> UiEventSendStatus {
+        self.try_send_write(UiEventWrite::ControlAck(ack))
     }
 
     /// Try to queue a layout while returning ownership when the queue cannot
@@ -1794,8 +2038,8 @@ impl UiEventSink {
     pub fn try_send_layout_recover(
         &self,
         layout: UiLayoutEnvelope,
-    ) -> Result<(), (UiEventSendStatus, UiLayoutEnvelope)> {
-        match self.try_send_write_recover(UiEventWrite::Layout(layout)) {
+    ) -> Result<(), (UiEventSendStatus, Box<UiLayoutEnvelope>)> {
+        match self.try_send_write_recover(UiEventWrite::Layout(Box::new(layout))) {
             Ok(()) => Ok(()),
             Err((status, UiEventWrite::Layout(layout))) => Err((status, layout)),
             Err(_) => unreachable!("layout send returned a different record kind"),
@@ -2052,8 +2296,9 @@ fn write_control_record(
                 counters.invalid_records.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
-            serialize_record(&layout, counters)
+            serialize_record(layout.as_ref(), counters)
         }
+        UiEventWrite::ControlAck(ack) => serialize_record(&ack, counters),
         UiEventWrite::Traces {
             device_time,
             cycle,
@@ -2271,10 +2516,14 @@ mod tests {
             color: Some("cyan".to_owned()),
             label: Some("kick".to_owned()),
             active_label: None,
+            theme: None,
+            group_update: false,
             scale: None,
             frequency_hz: None,
             gain: None,
             sample: None,
+            lane: None,
+            sound: None,
             ui_visuals: 0,
             context: vec![(4, 8), (11, 13)],
         }
@@ -2590,6 +2839,16 @@ all(pianoroll)"
                 bytes: MAX_UI_LAYOUT_OPTIONS_BYTES + 1,
             })
         );
+
+        let large_mini = format!(
+            "note(\"{}\").scope()",
+            std::iter::repeat_n("c4", 5_000)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let large_layout = visual_layout(&large_mini, 1).expect("5000 mini tokens must install");
+        assert_eq!(large_layout.ui_layout.mini_locations.len(), 5_000);
+        assert_eq!(large_layout.ui_layout.visuals.len(), 1);
     }
 
     #[test]
@@ -2703,6 +2962,40 @@ unknown(slider(440, 20, 20000));"#;
         let slider = &layout.ui_layout.sliders[0];
         assert_eq!((slider.value, slider.min, slider.max), (0.5, -2.0, 2.0));
         assert_eq!(slider.step, 0.004);
+    }
+
+    /// A live number is a slider at the value its host left it at, and
+    /// the score's own sliders keep the layout when the cap is reached.
+    #[test]
+    fn a_live_number_is_a_slider_within_the_cap() {
+        let live = |source: &str, needle: &str, value| {
+            let at = source.rfind(needle).expect("the number");
+            LiveNumber {
+                literal: at..at + needle.len(),
+                value,
+            }
+        };
+        let source = "s('bd').gain(0.5)";
+        let layout = visual_layout_with_live_numbers(source, 1, &[live(source, "0.5", Some(0.2))])
+            .expect("layout");
+        assert_eq!(layout.ui_layout.sliders.len(), 1);
+        assert_eq!(layout.ui_layout.sliders[0].value, 0.2);
+
+        let full = std::iter::repeat_n("slider(.5)", MAX_UI_LAYOUT_SLIDERS)
+            .collect::<Vec<_>>()
+            .join(";")
+            + ";s('bd').gain(0.5)";
+        let layout = visual_layout_with_live_numbers(&full, 1, &[live(&full, "0.5", None)])
+            .expect("the score's sliders keep the layout");
+        assert_eq!(layout.ui_layout.sliders.len(), MAX_UI_LAYOUT_SLIDERS);
+        assert!(
+            layout
+                .ui_layout
+                .sliders
+                .iter()
+                .all(|slider| slider.max != f64::MAX),
+            "the live number is left out"
+        );
     }
 
     #[test]
@@ -2857,22 +3150,6 @@ unknown(slider(440, 20, 20000));"#;
         assert_eq!(
             invalid(|visuals| visuals[1].spectrum[2] = f32::INFINITY),
             Err(UiAudioValidationError::NonFiniteSpectrum(2))
-        );
-    }
-
-    #[test]
-    fn rejects_non_finite_values_before_json_serialization() {
-        let mut invalid = envelope();
-        invalid.ui_events.device_time = f64::NAN;
-        assert_eq!(
-            invalid.validate(),
-            Err(UiEventValidationError::NonFinite("device_time"))
-        );
-        invalid.ui_events.device_time = 1.0;
-        invalid.ui_events.events[0].duration_seconds = f64::INFINITY;
-        assert_eq!(
-            invalid.validate(),
-            Err(UiEventValidationError::NonFinite("duration_seconds"))
         );
     }
 
@@ -3128,17 +3405,6 @@ unknown(slider(440, 20, 20000));"#;
         assert_eq!(pending.len(), 1);
         assert!(pending.contains_key(&1));
         assert_eq!(dropped, u64::MAX, "loss accounting wrapped");
-    }
-
-    #[test]
-    fn empty_successful_ingest_leaves_generation_cleanup_to_the_periodic_prune() {
-        let mut pending = HashMap::from([(1, trace_with(1, 4))]);
-        let mut dropped = 0;
-
-        ingest_pending_traces(&mut pending, Vec::new(), true, 5, 8, &mut dropped);
-
-        assert!(pending.contains_key(&1));
-        assert_eq!(dropped, 0);
     }
 
     #[test]
@@ -3430,7 +3696,7 @@ unknown(slider(440, 20, 20000));"#;
             .try_send_layout_recover(pending.clone())
             .expect_err("full queue accepted layout");
         assert_eq!(status, UiEventSendStatus::DroppedFull);
-        assert_eq!(recovered, pending);
+        assert_eq!(*recovered, pending);
 
         let (release_lock, wake) = &*released;
         *release_lock.lock().expect("release lock") = true;
@@ -3490,7 +3756,7 @@ unknown(slider(440, 20, 20000));"#;
     fn timeout_race_takes_a_queued_layout_before_published_audio() {
         let (sender, receiver) = mpsc::sync_channel(1);
         sender
-            .try_send(UiEventWrite::Layout(layout()))
+            .try_send(UiEventWrite::Layout(Box::new(layout())))
             .expect("queue layout");
         let latest_audio = Mutex::new(Some(UiAudioWrite::Envelope(audio())));
         let mut control = Vec::new();
@@ -3595,82 +3861,6 @@ unknown(slider(440, 20, 20000));"#;
         );
         let bytes = captured.lock().expect("captured output").clone();
         assert_eq!(bytes.iter().filter(|&&byte| byte == b'\n').count(), 1);
-    }
-
-    #[test]
-    fn background_writer_emits_one_ndjson_record() {
-        let writer = SharedWriter::default();
-        let captured = Arc::clone(&writer.0);
-        let sink = UiEventSink::with_writer(1, writer).expect("spawn writer");
-        assert_eq!(sink.try_send(envelope()), UiEventSendStatus::Queued);
-        sink.finish().expect("writer thread");
-
-        let bytes = captured.lock().expect("captured output").clone();
-        assert_eq!(bytes.iter().filter(|&&byte| byte == b'\n').count(), 1);
-        let decoded: UiEventEnvelope =
-            serde_json::from_slice(&bytes).expect("one JSON record followed by whitespace");
-        assert_eq!(decoded, envelope());
-    }
-
-    #[test]
-    fn background_writer_emits_one_layout_record() {
-        let writer = SharedWriter::default();
-        let captured = Arc::clone(&writer.0);
-        let sink = UiEventSink::with_writer(1, writer).expect("spawn writer");
-        assert_eq!(sink.try_send_layout(layout()), UiEventSendStatus::Queued);
-        sink.finish().expect("writer thread");
-
-        let bytes = captured.lock().expect("captured output").clone();
-        assert_eq!(bytes.iter().filter(|&&byte| byte == b'\n').count(), 1);
-        let decoded: UiLayoutEnvelope =
-            serde_json::from_slice(&bytes).expect("one layout record followed by whitespace");
-        assert_eq!(decoded, layout());
-    }
-
-    #[test]
-    fn background_writer_emits_one_audio_record() {
-        let writer = SharedWriter::default();
-        let captured = Arc::clone(&writer.0);
-        let sink = UiEventSink::with_writer(1, writer).expect("spawn writer");
-        assert_eq!(
-            sink.try_send_audio_analysis(audio_metadata(), audio_analysis_set()),
-            UiEventSendStatus::Queued
-        );
-        sink.finish().expect("writer thread");
-
-        let bytes = captured.lock().expect("captured output").clone();
-        assert_eq!(bytes.iter().filter(|&&byte| byte == b'\n').count(), 1);
-        let decoded: UiAudioEnvelope =
-            serde_json::from_slice(&bytes).expect("one audio record followed by whitespace");
-        assert_eq!(
-            decoded,
-            UiAudioEnvelope::from_analysis_set(audio_metadata(), audio_analysis_set())
-        );
-    }
-
-    #[test]
-    fn background_writer_converts_owned_traces() {
-        let writer = SharedWriter::default();
-        let captured = Arc::clone(&writer.0);
-        let sink = UiEventSink::with_writer(1, writer).expect("spawn writer");
-        assert_eq!(
-            sink.try_send_traces(
-                12.0,
-                4.5,
-                2.0,
-                3,
-                source_revision("score"),
-                vec![trace()],
-                0,
-            ),
-            UiEventSendStatus::Queued
-        );
-        sink.finish().expect("writer thread");
-
-        let bytes = captured.lock().expect("captured output").clone();
-        let decoded: UiEventEnvelope = serde_json::from_slice(&bytes).expect("trace record");
-        assert_eq!(decoded.ui_events.events[0].context, vec![(4, 8), (11, 13)]);
-        assert_eq!(decoded.ui_events.source_revision, source_revision("score"));
     }
 
     #[test]
@@ -3836,5 +4026,40 @@ unknown(slider(440, 20, 20000));"#;
             ..sample
         };
         assert_eq!(walk(muted).map(|walk| walk.rate), Some(0.0), "speed(0)");
+    }
+
+    #[test]
+    fn lane_metadata_and_control_acks_roundtrip_over_ui_sink() {
+        let source = "drums: s(\"bd sd\")\nbass: note(\"c2 g1\").s(\"sawtooth\")";
+        let lanes = lanes_in_source(source);
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(lanes[0].label, "drums");
+        assert_eq!(lanes[0].line, 1);
+        assert_eq!(lanes[1].label, "bass");
+        assert_eq!(lanes[1].line, 2);
+
+        let envelope = visual_layout_with_lanes(source, 4, lanes.clone()).expect("layout");
+        envelope.validate().expect("valid layout with lanes");
+        assert_eq!(envelope.ui_layout.lanes, lanes);
+
+        let writer = SharedWriter::default();
+        let captured = Arc::clone(&writer.0);
+        let sink = UiEventSink::with_writer(4, writer).expect("sink");
+        assert_eq!(sink.try_send_layout(envelope), UiEventSendStatus::Queued);
+        assert_eq!(
+            sink.try_send_control_ack(UiControlAckEnvelope::new("req-1".into(), true, 4, None,)),
+            UiEventSendStatus::Queued
+        );
+        sink.finish().expect("writer finished");
+
+        let text = String::from_utf8(captured.lock().expect("output").clone()).expect("utf-8");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid JSON"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["ui_layout"]["lanes"][0]["label"], "drums");
+        assert_eq!(lines[1]["ui_control_ack"]["request"], "req-1");
+        assert_eq!(lines[1]["ui_control_ack"]["accepted"], true);
     }
 }

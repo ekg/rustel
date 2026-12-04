@@ -147,12 +147,14 @@ fn dispatch_builtin(app: &mut App, key: KeyEvent) -> Result<bool, RuntimeError> 
     // Vim p puts what was copied last. The clipboard answers the key, and
     // a yank or delete writes the register there, so a copied score and a
     // yanked line take the same road.
-    if !pending
+    let syncs_put_clipboard = !pending
         && key.kind == KeyEventKind::Press
         && key.modifiers.is_empty()
-        && matches!(key.code, KeyCode::Char('p' | 'P'))
-        && app.editor().vim_accepts_put()
-    {
+        && ((matches!(key.code, KeyCode::Char('p' | 'P')) && app.editor().vim_accepts_put())
+            || (key.code == KeyCode::Char('.')
+                && app.editor().vim_is_normal()
+                && app.editor().vim_last_change_is_put()));
+    if syncs_put_clipboard {
         let register = app.editor().vim_register().map(str::to_owned);
         let clipboard = app
             .clipboard
@@ -197,6 +199,15 @@ fn dispatch_builtin(app: &mut App, key: KeyEvent) -> Result<bool, RuntimeError> 
     if !handled && pending {
         app.scenes.current_mut().editor.vim_cancel_pending();
         handled = true;
+    }
+    // `:w` and `:wq` are the studio's to do: the editor only reads them.
+    match app.scenes.current_mut().editor.take_vim_request() {
+        Some(crate::editor::VimRequest::Write) => app.save_scene(),
+        Some(crate::editor::VimRequest::WriteClose) => {
+            app.save_scene();
+            app.close_scene();
+        }
+        None => {}
     }
     if !handled && let Some(command) = app.editor().vim_insert_command(key) {
         // Typing lets a clicked slider go, as it does outside Vim.
@@ -269,6 +280,56 @@ mod tests {
             };
             press(app, KeyCode::Char(character), modifiers);
         }
+    }
+
+    #[test]
+    fn colon_w_saves_under_the_title_and_plays_nothing() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = "// @title night drive\n$: s(\"bd\")\n";
+        let mut app = vim_app(directory.path(), source, "");
+        app.scenes.current_mut().refresh_dirty();
+        assert!(app.scenes.current().dirty);
+        let installs = app.next_request_id;
+
+        typed(&mut app, ":w");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.wait_for_saves();
+
+        let scene = app.scenes.current();
+        assert_eq!(scene.name(), "night drive");
+        assert_eq!(std::fs::read_to_string(&scene.path).unwrap(), source);
+        assert!(!scene.dirty);
+        assert_eq!(app.next_request_id, installs, "nothing was sent to play");
+    }
+
+    #[test]
+    fn colon_w_says_it_saved() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut app = vim_app(directory.path(), "$: s(\"cp\")\n", "");
+        app.scenes.current_mut().refresh_dirty();
+        let name = app.scenes.current().name();
+        typed(&mut app, ":w");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.status, format!("saved {name:?}"));
+    }
+
+    #[test]
+    fn colon_wq_saves_and_closes_the_tab() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut app = vim_app(directory.path(), "$: s(\"bd\")\n", "");
+        app.new_scene(false);
+        let source = "$: s(\"hh*8\")\n";
+        app.scenes.current_mut().editor = Editor::new(source).expect("editor");
+        app.sync_editor_keybindings();
+        app.scenes.current_mut().refresh_dirty();
+        let path = app.scenes.current().path.clone();
+        let scores = app.scenes.score_count();
+
+        typed(&mut app, ":wq");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert_eq!(app.scenes.score_count(), scores - 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
     }
 
     /// A mapped panel action runs as its chord does where the keyboard
@@ -374,6 +435,38 @@ mod tests {
         assert_eq!(run("// a\n// b\n", true, &keys), chord);
     }
 
+    /// The shipped `gcl` map shares its first keys with the `gc` operator,
+    /// so the keys go through the maps here.
+    #[test]
+    fn gc_comments_the_lines_of_a_motion_or_text_object() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = "a\nb\n\nc\nd\n";
+        for (keys, expected) in [
+            ("gcc", "// a\nb\n\nc\nd\n"),
+            ("2gcc", "// a\n// b\n\nc\nd\n"),
+            ("gcj", "// a\n// b\n\nc\nd\n"),
+            ("gc3j", "// a\n// b\n\n// c\nd\n"),
+            ("gcip", "// a\n// b\n\nc\nd\n"),
+            ("gcG", "// a\n// b\n\n// c\n// d\n"),
+            ("Ggcgg", "// a\n// b\n\n// c\n// d\n"),
+            ("gccgcc", source),
+            ("gcc3j.", "// a\nb\n\n// c\nd\n"),
+            ("gcipu", source),
+            // Another operator ends the command, and the text stays.
+            ("gcd", source),
+            ("dgc", source),
+        ] {
+            let mut app = vim_app(directory.path(), source, "");
+            typed(&mut app, keys);
+            assert_eq!(app.editor().source(), expected, "{keys}");
+            assert_eq!(
+                app.editor().vim_label().as_deref(),
+                Some("NORMAL"),
+                "{keys}"
+            );
+        }
+    }
+
     /// A yank is the newest copy even when the register already holds the
     /// same text: a copy made elsewhere in between must not win the put.
     #[test]
@@ -399,5 +492,100 @@ y
         );
         typed(&mut app, "p");
         assert_eq!(app.editor().source(), "x\nx\ny\n");
+    }
+
+    #[test]
+    fn copy_with_prebakes_runs_from_a_vim_action_mapping() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut app = vim_app(
+            directory.path(),
+            "$: n('0 1').sw()\n",
+            "nnoremap <Space>b <Action:copy-with-prebakes>\n",
+        );
+        app.persist_prebake(
+            PrebakeScope::Local,
+            "register('sw', (pat) => pat.gain(0.5))\n",
+        );
+        app.focus = Focus::Editor;
+        typed(&mut app, " b");
+
+        let copied = app.clipboard.get_text().expect("clipboard text");
+        assert!(copied.contains("register('sw', (pat) => pat.gain(0.5))"));
+        assert!(copied.ends_with("$: n('0 1').sw()\n"));
+        assert_eq!(app.status, "copied score with 1 prebake definition");
+    }
+
+    #[test]
+    fn format_and_visual_stack_lanes_work_in_vim_mode() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut app = vim_app(
+            directory.path(),
+            "$: s(\"bd\").gain( .8 )\n$: s(\"hh\").gain( .4 )\n$: s(\"cp\").gain( .2 )\n",
+            "nnoremap <Space>f <Action:format>\nvnoremap <Space>f <Action:format>\n",
+        );
+        app.focus = Focus::Editor;
+
+        // Mapped `<Action:format>` from Visual formats ONLY the selected lane root.
+        typed(&mut app, "V f");
+        assert_eq!(
+            app.editor().source(),
+            "$: s(\"bd\").gain(.8)\n$: s(\"hh\").gain( .4 )\n$: s(\"cp\").gain( .2 )\n"
+        );
+        assert_eq!(app.status, "formatted");
+        assert!(app.editor().vim_is_normal(), "returned to Normal mode");
+        assert_eq!(
+            app.editor().primary_selection().head.0,
+            0,
+            "the caret stays on its line, not on the one after the band"
+        );
+
+        // Vim linewise Visual over lanes 1 and 2 (`Vj`), then Ctrl+J -> Enter stacks them.
+        typed(&mut app, "Vj");
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        let (_, rows) = app
+            .smart_action_view()
+            .expect("quick action opens from Visual");
+        assert!(rows[0].contains("stack"), "{rows:?}");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            app.editor().source(),
+            "$: stack(\n  s(\"bd\").gain(.8),\n  s(\"hh\").gain( .4 ),\n)\n$: s(\"cp\").gain( .2 )\n"
+        );
+        assert!(app.editor().vim_is_normal(), "returned to Normal mode");
+
+        // Visual selection across the stack and lane 3 (`VG`) formats both roots.
+        typed(&mut app, "VG f");
+        assert_eq!(
+            app.editor().source(),
+            "$: stack(\n  s(\"bd\").gain(.8),\n  s(\"hh\").gain(.4),\n)\n\n$: s(\"cp\").gain(.2)\n"
+        );
+        assert_eq!(app.status, "formatted");
+        assert!(
+            app.editor().vim_is_normal(),
+            "returned to Normal after Visual format"
+        );
+
+        // In Normal it formats the whole score, and the caret stays on its code.
+        let moment = app.moment();
+        let end = app.editor().source().len();
+        let untidy = "$: s( \"bd\" )\n$: s( \"hh\" )\n";
+        app.scenes
+            .current_mut()
+            .editor
+            .apply_transaction(
+                Transaction::new(EditOrigin::Programmatic)
+                    .replace(Edit::new(ByteOffset(0)..ByteOffset(end), untidy)),
+                moment,
+            )
+            .expect("untidy score");
+        let caret = untidy.find("hh").unwrap();
+        app.editor_mut()
+            .set_selection(crate::editor::Selection::caret(ByteOffset(caret)))
+            .expect("caret on hh");
+        typed(&mut app, " f");
+        let source = app.editor().source();
+        assert_eq!(source, "$: s(\"bd\")\n\n$: s(\"hh\")\n");
+        assert!(source[app.editor().primary_selection().head.0..].starts_with("hh"));
+        assert!(app.editor().vim_is_normal(), "stayed in Normal mode");
     }
 }

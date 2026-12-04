@@ -37,7 +37,7 @@ impl ValueJson {
             Value::Undefined | Value::Null => Self::Null,
             Value::Bool(b) => Self::Bool(*b),
             Value::F64(n) => Self::Number(*n),
-            Value::Str(s) => Self::String(s.clone()),
+            Value::Str(s) => Self::String(s.to_string()),
             // A hap carrying a transformer is an intermediate of the join that
             // produced it; render its identity rather than dropping it.
             Value::Function(f) => Self::String(format!("{f:?}")),
@@ -73,8 +73,8 @@ pub struct HapJson {
 impl HapJson {
     pub fn from_hap(hap: &Hap) -> Self {
         Self {
-            whole: hap.whole.map(SpanJson::from_span),
-            part: SpanJson::from_span(hap.part),
+            whole: hap.whole().map(SpanJson::from_span),
+            part: SpanJson::from_span(hap.part()),
             value: ValueJson::from_value(&hap.value),
             context: hap.context.to_vec(),
             has_onset: hap.has_onset(),
@@ -93,9 +93,56 @@ pub struct QueryReport {
     pub end: String,
     pub source: String,
     pub haps: Vec<HapJson>,
-    /// A thrown query's message. The CLI prints the report, then exits non-zero.
+    /// A thrown query's message, or the failure that dropped every hap. The
+    /// CLI prints the report, then exits non-zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_threw: Option<String>,
+}
+
+/// A `note` or `freq` no voice can sound: see [`non_finite_pitch`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NonFinitePitch {
+    /// The control, `note` or `freq`.
+    pub(crate) name: &'static str,
+    /// NaN: a synth reads it as absent, and only a sample cannot play it.
+    pub(crate) sample_only: bool,
+}
+
+/// The pitch control of `value` that stops its voice, as on strudel.cc. An
+/// infinite `freq` stops every voice, and a finite one other than 0 leaves
+/// `note` unread. An infinite `note` stops every voice. NaN is falsy to a
+/// synth, which takes its default, and reaches a sample's playback rate,
+/// which refuses it. A talkit voice reads its own pitch.
+pub(crate) fn non_finite_pitch(value: &Value) -> Option<NonFinitePitch> {
+    let materialized;
+    let value = if matches!(value, Value::JsValue(_)) {
+        materialized = rustel_core::materialize_js_value(value);
+        &materialized
+    } else {
+        value
+    };
+    let object = value.as_object()?;
+    if object.get("talkit").is_some() {
+        return None;
+    }
+    let stops = |name, sample_only| Some(NonFinitePitch { name, sample_only });
+    let freq = object.get("freq").and_then(Value::as_f64);
+    let note = object.get("note").and_then(Value::as_f64);
+    match freq {
+        Some(freq) if freq.is_infinite() => return stops("freq", false),
+        Some(freq) if freq != 0.0 && !freq.is_nan() => return None,
+        _ => {}
+    }
+    if note.is_some_and(f64::is_infinite) {
+        return stops("note", false);
+    }
+    if freq.is_some_and(f64::is_nan) {
+        return stops("freq", true);
+    }
+    if note.is_some_and(f64::is_nan) {
+        return stops("note", true);
+    }
+    None
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -117,6 +164,12 @@ pub struct OnsetEventJson {
     pub cps: Option<f64>,
     pub value: ValueJson,
     pub value_show: String,
+    /// The `note` or `freq` that stops this onset's voice in a render. JSON
+    /// writes NaN and infinities as null, which a voice reads as no pitch.
+    /// A live update refuses such a score before it plays, and outputs that
+    /// are no voice read the value as JSON writes it.
+    #[serde(skip)]
+    pub(crate) non_finite_pitch: Option<NonFinitePitch>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ui_visuals: u64,
     /// `.log()`'s text, printed when this onset fires. Absent for the events
@@ -124,6 +177,14 @@ pub struct OnsetEventJson {
     /// them, so it stays out of the serialised form when empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_line: Option<String>,
+    /// True when `.onSchedule(fn, true)` or `.onTrigger(fn, true)` asked to
+    /// suppress local synth/sample audio for this onset.
+    #[serde(skip)]
+    pub(crate) suppress_local_audio: bool,
+    /// True for mid-note SuperDirt `.sdbus()` sub-part updates carrying only
+    /// `/c_set` control bus values without starting a new note.
+    #[serde(skip)]
+    pub(crate) is_part_update: bool,
 }
 
 impl OnsetEventJson {
@@ -131,6 +192,29 @@ impl OnsetEventJson {
     /// `session_cps`.
     pub fn cps_or(&self, session_cps: f64) -> f64 {
         self.cps.unwrap_or(session_cps)
+    }
+
+    /// Whether this is a `groupmod` update. It goes only to the native
+    /// engine, and it is no note.
+    pub fn is_group_update(&self) -> bool {
+        self.value.is_group_update()
+    }
+
+    /// Whether this onset was routed through `.superdirt()`.
+    pub fn is_superdirt(&self) -> bool {
+        matches!(
+            &self.value,
+            ValueJson::Raw(serde_json::Value::Object(map))
+                if map.get("superdirt").and_then(serde_json::Value::as_bool) == Some(true)
+        )
+    }
+}
+
+impl ValueJson {
+    /// See [`OnsetEventJson::is_group_update`].
+    pub(crate) fn is_group_update(&self) -> bool {
+        matches!(self, Self::Raw(value)
+            if value.get("dough").and_then(serde_json::Value::as_str) == Some("update_group"))
     }
 }
 
@@ -147,8 +231,8 @@ pub struct PlayReport {
     /// Device status for this operation (`not-requested` or `played`).
     pub device_audio: String,
     pub note: String,
-    /// The message from a query that threw, or from a lane whose throw a
-    /// stack contained, if one did.
+    /// The message from a query that threw, from a lane whose throw a stack
+    /// contained, or from a failure that dropped every note, if one did.
     ///
     /// A throw yields no haps, so the render succeeds and writes a file that
     /// is silent where the score is not. Carrying it lets the caller exit
@@ -218,6 +302,10 @@ pub struct RenderReport {
     /// with such a sample, and a value lost to too many values at one time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_lines: Vec<String>,
+    /// What the bounce says of each chord it could not voice. It is silent,
+    /// as on strudel.cc, which logs it and plays on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_chords: Vec<String>,
 }
 
 impl RenderReport {
@@ -256,4 +344,50 @@ pub struct BenchMetrics {
 
 pub fn fraction_label(f: Fraction) -> String {
     f.show()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn controls(entries: &[(&str, Value)]) -> Value {
+        let mut map = rustel_core::OrderedMap::default();
+        for (name, value) in entries {
+            map.insert((*name).into(), value.clone());
+        }
+        Value::Object(map)
+    }
+
+    /// The rules of strudel.cc, for a synth and for a sample.
+    #[test]
+    fn the_pitch_that_stops_a_voice_follows_strudel() {
+        let nan = Value::F64(f64::NAN);
+        let inf = Value::F64(f64::INFINITY);
+        let low = Value::F64(f64::NEG_INFINITY);
+        let stops = |name, sample_only| Some(NonFinitePitch { name, sample_only });
+        for (entries, judged) in [
+            (vec![("note", nan.clone())], stops("note", true)),
+            (vec![("note", low)], stops("note", false)),
+            (vec![("freq", inf.clone())], stops("freq", false)),
+            (
+                vec![("note", inf.clone()), ("freq", Value::F64(440.0))],
+                None,
+            ),
+            (
+                vec![("note", Value::F64(60.0)), ("freq", nan.clone())],
+                stops("freq", true),
+            ),
+            (
+                vec![("note", inf.clone()), ("freq", nan.clone())],
+                stops("note", false),
+            ),
+            (
+                vec![("note", nan.clone()), ("talkit", Value::Str("la".into()))],
+                None,
+            ),
+            (vec![("note", Value::F64(60.0)), ("gain", inf)], None),
+        ] {
+            assert_eq!(non_finite_pitch(&controls(&entries)), judged, "{entries:?}");
+        }
+    }
 }

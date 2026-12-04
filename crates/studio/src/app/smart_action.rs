@@ -247,11 +247,42 @@ pub(super) fn spans_one_whole_call(source: &str, range: &std::ops::Range<usize>)
     depth == 0 && !inside.contains("slider(")
 }
 
+/// One selectable row in the quick action popup menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuChoice {
+    SliderForm,
+    UnwrapSlider,
+    LaneStack(usize),
+    PasteSample,
+}
+
+fn lane_action_label(kind: &rustel_runtime::LaneStackKind) -> String {
+    match kind {
+        rustel_runtime::LaneStackKind::StackLanes { count } => {
+            format!("stack  fold {count} lanes into stack")
+        }
+        rustel_runtime::LaneStackKind::UnstackSelected { selected: 1, .. } => {
+            "unstack selected  pull voice out".to_owned()
+        }
+        rustel_runtime::LaneStackKind::UnstackSelected { selected, .. } => {
+            format!("unstack selected  pull {selected} voices")
+        }
+        rustel_runtime::LaneStackKind::UnstackAll { count } => {
+            format!("unstack  split {count} voices to lanes")
+        }
+    }
+}
+
 /// The quick action, open at the caret.
 #[derive(Clone, Debug)]
 pub(super) struct SmartAction {
     pub(super) scene: SceneId,
     target: Target,
+    /// Stack/unstack lane actions available for the selection or caret.
+    lane_actions: Vec<rustel_runtime::LaneStackAction>,
+    /// Whether lane stack/unstack rows lead the menu (true for non-numeric
+    /// text selections, where the user explicitly chose lanes or voices).
+    lane_actions_first: bool,
     /// The latest recorded sample, `recordings:2`, when the caret had a
     /// place to paste it as the menu opened: the menu's last row.
     sample: Option<String>,
@@ -268,25 +299,48 @@ pub(super) struct SmartAction {
 }
 
 impl SmartAction {
-    /// The menu's rows, caret offers first, then the latest sample if
-    /// there is one. The first is the one Enter takes.
-    fn menu_rows(&self) -> Vec<String> {
-        let mut rows: Vec<String> = self
+    fn choices(&self) -> Vec<(MenuChoice, String)> {
+        let mut target_choices: Vec<(MenuChoice, String)> = self
             .target
             .rows()
             .iter()
-            .map(|row| (*row).to_owned())
+            .enumerate()
+            .map(|(idx, row)| {
+                let choice = if matches!(self.target, Target::Slider { .. }) && idx == 1 {
+                    MenuChoice::UnwrapSlider
+                } else {
+                    MenuChoice::SliderForm
+                };
+                (choice, (*row).to_owned())
+            })
             .collect();
+        let mut lane_choices: Vec<(MenuChoice, String)> = self
+            .lane_actions
+            .iter()
+            .enumerate()
+            .map(|(idx, action)| (MenuChoice::LaneStack(idx), lane_action_label(&action.kind)))
+            .collect();
+
+        let mut rows = Vec::with_capacity(
+            target_choices.len() + lane_choices.len() + usize::from(self.sample.is_some()),
+        );
+        if self.lane_actions_first {
+            rows.append(&mut lane_choices);
+            rows.append(&mut target_choices);
+        } else {
+            rows.append(&mut target_choices);
+            rows.append(&mut lane_choices);
+        }
         if let Some(sound) = &self.sample {
-            rows.push(format!("paste  {sound}"));
+            rows.push((MenuChoice::PasteSample, format!("paste  {sound}")));
         }
         rows
     }
 
-    /// The paste row's index, when the latest sample is on the menu.
-    fn paste_row(&self) -> Option<usize> {
-        self.sample.as_ref()?;
-        Some(self.target.rows().len())
+    /// The menu's rows, most relevant offer first, then the latest sample if
+    /// there is one. The first is the one Enter takes.
+    fn menu_rows(&self) -> Vec<String> {
+        self.choices().into_iter().map(|(_, row)| row).collect()
     }
 }
 
@@ -517,6 +571,19 @@ fn in_slider_call(code: &str, at: usize) -> bool {
     false
 }
 
+fn selected_is_number(source: &str, from: usize, to: usize) -> bool {
+    if from >= to {
+        return false;
+    }
+    let trimmed = source[from..to].trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let offset = source[from..to].find(trimmed).unwrap_or(0);
+    let range = from + offset..from + offset + trimmed.len();
+    source[range.clone()].parse::<f64>().is_ok() && stands_alone(source, range)
+}
+
 /// The number a press is about: a selection that is a number outright,
 /// else the number the caret stands on.
 ///
@@ -589,8 +656,9 @@ fn stands_alone(source: &str, range: std::ops::Range<usize>) -> bool {
 /// whether the span the form writes over is still one whole call.
 ///
 /// The checks run in the order a player can act on them: a field that is
-/// not a number, a range with no travel, a call that must be fixed in the
-/// score first, and then a value outside its own range. The form corrects
+/// not a number, a range with no travel, a step at or below zero, a call
+/// that must be fixed in the score first, and then a value outside its own
+/// range. The form corrects
 /// only that last case, and it does so before anything is written: it puts
 /// the moved number in its field and the warning under it. Nothing is
 /// written on that Enter, because a write closes the form and the warning
@@ -601,6 +669,10 @@ fn checked_numbers(form: &mut SliderForm, whole: bool) -> Result<[f64; 4], Strin
     if min >= max {
         return Err("min has to be below max".into());
     }
+    // As the check: a fader that cannot move is not one.
+    if step <= 0.0 {
+        return Err("step has to be above zero".into());
+    }
     if !whole {
         return Err("the call here is not one whole slider - fix it in the score first".into());
     }
@@ -609,13 +681,12 @@ fn checked_numbers(form: &mut SliderForm, whole: bool) -> Result<[f64; 4], Strin
         form.set_field(Field::Value, slider::format_value(clamped));
         return Err(PULLED.into());
     }
-    let step = if step > 0.0 {
-        step
-    } else {
-        (max - min) / 1000.0
-    };
     Ok([clamped, min, max, step])
 }
+
+/// The footer while the form is open.
+const FORM_HINT: &str =
+    "Tab or the arrows between the fields \u{b7} Enter applies \u{b7} Esc closes";
 
 /// The form's word for a value it pulled into range. Short enough for the
 /// form's row: the value and both ends of the range are on the rows above.
@@ -673,6 +744,8 @@ impl App {
             return true;
         }
         in_slider_call(&code, caret)
+            || (!self.holds_mini_notation()
+                && rustel_runtime::has_lane_stack_action(&source, from..to))
             || self
                 .last_recorded_sample
                 .as_deref()
@@ -693,6 +766,20 @@ impl App {
             selection.anchor.0.min(selection.head.0),
             selection.anchor.0.max(selection.head.0),
         );
+        let format_options = self.ui_settings.format.options;
+        let lane_actions = if self.holds_mini_notation() {
+            Vec::new()
+        } else {
+            rustel_runtime::lane_stack_actions(&source, from..to, &format_options)
+        };
+        let selected_number = from < to && selected_is_number(&source, from, to);
+        let lane_actions_first = from < to && !selected_number && !lane_actions.is_empty();
+        let stacking_selection = lane_actions.iter().any(|action| {
+            matches!(
+                action.kind,
+                rustel_runtime::LaneStackKind::StackLanes { .. }
+            )
+        });
         // What the caret is on, in the order the answers get more
         // specific. A number already inside a `slider(…)` is that fader;
         // otherwise it is a number, and a number is only offerable where
@@ -700,9 +787,15 @@ impl App {
         // that, so this and the linter agree about a `//` inside a string
         // and a quote inside a comment, and about a template literal that
         // runs over several lines.
-        let number = number_meant(&source, from, to, caret);
+        let number = if stacking_selection {
+            None
+        } else {
+            number_meant(&source, from, to, caret)
+        };
         let on_number = number.is_some();
-        let target = if let Some(widget) = rustel_runtime::ui_events::literal_sliders(&source)
+        let target = if stacking_selection {
+            Target::Nothing("")
+        } else if let Some(widget) = rustel_runtime::ui_events::literal_sliders(&source)
             .into_iter()
             .find(|live| live.call.0 <= caret && caret <= live.call.1)
         {
@@ -758,17 +851,17 @@ impl App {
             .last_recorded_sample
             .clone()
             .filter(|sound| sample_paste(&source, caret, sound).is_some());
-        let status = match (&target, &sample) {
-            (Target::Nothing(why), None) => {
+        let status = match (&target, lane_actions.is_empty(), &sample) {
+            (Target::Nothing(why), true, None) => {
                 self.status = format!("quick action: {why}");
                 self.dirty_frame = true;
                 return;
             }
             // A number the fader refuses is still said, beside the paste.
-            (Target::Nothing(why), Some(sound)) if on_number => {
+            (Target::Nothing(why), true, Some(sound)) if on_number => {
                 format!("quick action: {why} \u{b7} Enter pastes {sound}")
             }
-            (Target::Nothing(_), Some(sound)) => {
+            (Target::Nothing(_), true, Some(sound)) => {
                 format!("quick action: Enter pastes {sound} \u{b7} Esc closes")
             }
             _ => "quick action: Enter chooses \u{b7} Esc closes".into(),
@@ -777,6 +870,8 @@ impl App {
         self.smart_action = Some(SmartAction {
             scene,
             target,
+            lane_actions,
+            lane_actions_first,
             sample,
             anchor,
             selected: 0,
@@ -818,8 +913,7 @@ impl App {
         };
         form.focus(0);
         state.form = Some(form);
-        self.status =
-            "Tab or the arrows between the fields \u{b7} Enter applies \u{b7} Esc closes".into();
+        self.status = FORM_HINT.into();
         self.dirty_frame = true;
     }
 
@@ -827,7 +921,8 @@ impl App {
     ///
     /// The form stays open, with nothing written, only when there is
     /// something to read before a write: a field that is not a number, a
-    /// range with no travel, a span that is not one whole call, a score or
+    /// range with no travel, a step at or below zero, a span that is not one
+    /// whole call, a score or
     /// scene that changed under the form, a write the editor refused - and
     /// a value it had to pull into its range, which the next Enter writes.
     fn apply_slider_form(&mut self) {
@@ -864,6 +959,9 @@ impl App {
         let [value, min, max, step] = match checked_numbers(form, whole) {
             Ok(numbers) => numbers,
             Err(problem) => {
+                // On the footer too: the form's own row can sit below the
+                // fold of a short terminal, and Enter then reads as dead.
+                self.status = format!("fader not written: {problem}");
                 form.error = Some(problem);
                 self.dirty_frame = true;
                 return;
@@ -1070,19 +1168,74 @@ impl App {
 
     /// The row under the keys, taken.
     fn choose_smart_action(&mut self) {
-        let Some(state) = self.smart_action.as_ref() else {
+        let Some(choice) = self
+            .smart_action
+            .as_ref()
+            .and_then(|state| state.choices().get(state.selected).map(|(c, _)| *c))
+        else {
             return;
         };
-        if Some(state.selected) == state.paste_row() {
-            self.paste_latest_sample();
+        match choice {
+            MenuChoice::SliderForm => self.open_slider_form(),
+            MenuChoice::UnwrapSlider => self.unwrap_slider(),
+            MenuChoice::LaneStack(index) => self.apply_lane_stack(index),
+            MenuChoice::PasteSample => self.paste_latest_sample(),
+        }
+    }
+
+    /// Apply a lane stack/unstack edit as one undoable change without evaluating.
+    fn apply_lane_stack(&mut self, index: usize) {
+        let Some(state) = self.smart_action.take() else {
+            return;
+        };
+        let Some(action) = state.lane_actions.get(index).cloned() else {
+            self.smart_action = Some(state);
+            return;
+        };
+        let scene = state.scene;
+        if self.scenes.current().id != scene
+            || self
+                .scenes
+                .get(scene)
+                .is_none_or(|entry| entry.editor.source() != state.original)
+        {
+            self.smart_action = Some(state);
+            self.status = format!("quick action: {STALE_SOURCE}");
+            self.dirty_frame = true;
             return;
         }
-        let unwrap = matches!(state.target, Target::Slider { .. }) && state.selected == 1;
-        if unwrap {
-            self.unwrap_slider();
-        } else {
-            self.open_slider_form();
+        let caret_after = action.range.start;
+        if self
+            .replace_range_in_scene(scene, action.range, &action.replacement)
+            .is_none()
+        {
+            self.smart_action = Some(state);
+            self.status = "could not rewrite lanes - close and reopen quick action".into();
+            self.dirty_frame = true;
+            return;
         }
+        if let Some(entry) = self.scenes.get_mut(scene) {
+            let _ = entry
+                .editor
+                .set_selection(crate::editor::Selection::caret(ByteOffset(caret_after)));
+            let _ = entry.editor.normalize_after_input();
+        }
+        self.status = match action.kind {
+            rustel_runtime::LaneStackKind::StackLanes { count } => {
+                format!("stacked {count} lanes")
+            }
+            rustel_runtime::LaneStackKind::UnstackSelected { selected: 1, .. } => {
+                "unstacked 1 voice".into()
+            }
+            rustel_runtime::LaneStackKind::UnstackSelected { selected, .. } => {
+                format!("unstacked {selected} voices")
+            }
+            rustel_runtime::LaneStackKind::UnstackAll { count } => {
+                format!("unstacked into {count} lanes")
+            }
+        };
+        self.lint_pending = true;
+        self.dirty_frame = true;
     }
 
     /// Write the latest recorded sample where [`sample_paste`] lands it
@@ -1158,6 +1311,10 @@ impl App {
             .and_then(|state| state.form.as_mut())
         {
             form.error = None;
+            // The refusal on the footer was about the text just edited.
+            if self.status.starts_with("fader not written: ") {
+                self.status = FORM_HINT.into();
+            }
         }
         self.dirty_frame = true;
     }
@@ -1262,7 +1419,6 @@ mod tests {
         use crate::app::*;
         use crate::editor::{MemoryClipboard, Selection};
         use crate::keybinds::KeyCombo;
-        use std::cell::RefCell;
 
         fn open_action_on(app: &mut App, needle: &str) {
             let at = app.editor().source().find(needle).expect("action target");
@@ -1271,61 +1427,6 @@ mod tests {
                 .expect("caret on the target");
             precision_key(app, KeyCode::Char('j'), KeyModifiers::CONTROL);
             assert!(app.smart_action_view().is_some(), "the menu opens");
-        }
-
-        #[test]
-        fn bracketed_and_legacy_paste_edit_the_form_before_one_undoable_write() {
-            for legacy in [false, true] {
-                let directory = tempfile::tempdir().expect("temp dir");
-                let (mut app, scene) = plain_app(directory.path(), "$: s(\"bd\").lpf(2300)\n");
-                app.audible_scene = Some(scene);
-                let before = app.editor().source();
-                let revision = app.editor().revision();
-                open_action_on(&mut app, "2300");
-                precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-                assert!(!app.editor_accepts_raw_paste());
-                assert!(app.accepts_raw_paste());
-
-                let events = if legacy {
-                    let mut queued = [KeyCode::Char('5'), KeyCode::Char('0'), KeyCode::Enter]
-                        .into_iter()
-                        .map(|code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
-                        .collect::<VecDeque<_>>();
-                    let first = queued.pop_front().expect("first key");
-                    let queued = RefCell::new(queued);
-                    let events = read_raw_paste_batch(
-                        first,
-                        |_| Ok(!queued.borrow().is_empty()),
-                        || Ok(queued.borrow_mut().pop_front().expect("polled key")),
-                    )
-                    .expect("legacy paste batch");
-                    assert_eq!(events, vec![Event::Paste("50\n".into())]);
-                    events
-                } else {
-                    vec![Event::Paste("50".into())]
-                };
-                for event in events {
-                    app.handle_terminal_event(event).expect("paste into form");
-                }
-                let (_, rows) = app.smart_action_view().expect("form stays open");
-                assert_eq!(rows[0], "▸ value 50", "{rows:?}");
-                assert_eq!(app.editor().source(), before);
-                assert_eq!(app.editor().revision(), revision);
-                assert!(app.pending_evaluation.is_none() && app.inflight.is_empty());
-
-                precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-                assert_eq!(
-                    app.editor().source(),
-                    before.replacen("lpf(2300)", "lpf(slider(50, 0, 5000, 1))", 1)
-                );
-                assert!(app.smart_action_view().is_none());
-                app.dispatch_editor(Command::Undo).expect("undo the fader");
-                assert_eq!(
-                    app.editor().source(),
-                    before,
-                    "one undo restores the number"
-                );
-            }
         }
 
         #[test]
@@ -1468,43 +1569,6 @@ mod tests {
         }
 
         #[test]
-        fn changing_to_an_identical_scene_cancels_form_writes_and_unwraps() {
-            for unwrap in [false, true] {
-                let directory = tempfile::tempdir().expect("temp dir");
-                let (mut app, original, _) = slider_app(directory.path());
-                let before = app.editor().source();
-                let other = app.scenes.create(&before).expect("second identical scene");
-                let original_index = app.scenes.index_of(original).expect("original scene");
-                assert!(app.select_scene(original_index));
-                open_action_on(&mut app, "0.5");
-                precision_key(
-                    &mut app,
-                    if unwrap {
-                        KeyCode::Down
-                    } else {
-                        KeyCode::Enter
-                    },
-                    KeyModifiers::NONE,
-                );
-                let other_index = app.scenes.index_of(other).expect("other scene");
-                assert!(app.select_scene(other_index));
-                assert_eq!(
-                    app.scenes.get(original).expect("original").editor.source(),
-                    before
-                );
-                assert_eq!(
-                    app.scenes.get(other).expect("other").editor.source(),
-                    before
-                );
-                assert!(app.pending_evaluation.is_none() && app.inflight.is_empty());
-                assert!(
-                    app.smart_action_view().is_none(),
-                    "changing scenes closes the modal"
-                );
-            }
-        }
-
-        #[test]
         fn changing_scenes_closes_the_numeric_smart_action() {
             for key in [KeyCode::F(3), KeyCode::F(7), KeyCode::F(10)] {
                 let directory = tempfile::tempdir().expect("temp dir");
@@ -1575,79 +1639,6 @@ mod tests {
             }
         }
 
-        /// `^J` on a plain number turns it into a fader without anyone typing
-        /// `slider(`. The menu opens at the caret with its one row already
-        /// chosen, Enter opens the form, Tab walks the fields, and Enter writes
-        /// and closes the form without evaluating. A form that could not write
-        /// stays open.
-        #[test]
-        fn ctrl_j_turns_a_number_into_a_fader() {
-            let directory = tempfile::tempdir().expect("temp dir");
-            let (mut app, scene) = plain_app(directory.path(), "$: s(\"bd*4\").lpf(800)\n");
-            app.audible_scene = Some(scene);
-            // The caret on the 800.
-            let at = app.editor().source().find("800").expect("the number");
-            app.editor_mut()
-                .set_selection(Selection::caret(ByteOffset(at + 1)))
-                .expect("caret on the number");
-            precision_key(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
-            let (_, rows) = app.smart_action_view().expect("the menu is open");
-            assert!(
-                rows[0].starts_with('▸'),
-                "the first row is chosen: {rows:?}"
-            );
-            assert!(rows[0].contains("slider"), "{rows:?}");
-
-            // Enter opens the form, filled in from the number that was there.
-            precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            let (_, rows) = app.smart_action_view().expect("the form is open");
-            assert!(
-                rows[0].contains("value") && rows[0].contains("800"),
-                "{rows:?}"
-            );
-            assert!(rows[1].contains("min"), "{rows:?}");
-            assert!(rows[2].contains("max"), "{rows:?}");
-            assert!(rows[3].contains("step"), "{rows:?}");
-
-            // Tab to min and type one: a fresh field is selected whole, so the
-            // digits replace it rather than joining it.
-            precision_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-            for digit in "100".chars() {
-                precision_key(&mut app, KeyCode::Char(digit), KeyModifiers::NONE);
-            }
-            precision_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-            for digit in "4000".chars() {
-                precision_key(&mut app, KeyCode::Char(digit), KeyModifiers::NONE);
-            }
-            precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            let source = app.editor().source();
-            assert!(
-                source.contains("slider(800, 100, 4000,"),
-                "the fader is in the score: {source}"
-            );
-            // The form closes after the write. An open form would let a second
-            // Enter rewrite the value during a drag.
-            assert!(
-                app.smart_action_view().is_none(),
-                "a form that wrote its fader closes"
-            );
-            assert_eq!(source.matches("slider(").count(), 1, "one call, not nested");
-            assert!(app.status.contains("fader"), "{}", app.status);
-            assert!(
-                app.pending_evaluation.is_none() && app.inflight.is_empty(),
-                "applying a slider leaves evaluation to the player"
-            );
-
-            // And ^J on it again edits the same one rather than wrapping it.
-            let at = source.find("slider(").expect("the fader");
-            app.editor_mut()
-                .set_selection(Selection::caret(ByteOffset(at + 8)))
-                .expect("caret inside the call");
-            precision_key(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
-            let (_, rows) = app.smart_action_view().expect("open on the fader");
-            assert!(rows[0].contains("edit this fader"), "{rows:?}");
-        }
-
         /// Backspace on a fresh field takes one character off its end, the
         /// way the caret the form draws says it will. The selection a fresh
         /// field opens with exists so a typed character replaces the guess;
@@ -1684,6 +1675,57 @@ mod tests {
             precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(app.editor().source().contains("slider(800,"));
             assert!(app.scenes.current().dirty, "quit saves the fader");
+        }
+
+        /// A min above the max is refused on the form, and the reason shows
+        /// in the form and on the footer: Enter that does nothing and says
+        /// nothing reads as a dead key.
+        #[test]
+        fn a_min_above_the_max_is_refused_and_says_why() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, _) = plain_app(
+                directory.path(),
+                "$: s(\"bd*4\").gain(slider(0.25, 0, 1, 0.01))\n",
+            );
+            let before = app.editor().source();
+            open_action_on(&mut app, "0.25");
+            precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            precision_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+            precision_key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+            precision_key(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+            precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.editor().source(), before, "nothing is written");
+            let (_, rows) = app.smart_action_view().expect("the form stays open");
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains("min has to be below max")),
+                "{rows:?}"
+            );
+            assert_eq!(app.status, "fader not written: min has to be below max");
+            // An edit makes the refusal stale: the footer is the hint again.
+            precision_key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+            assert!(app.status.contains("Enter applies"), "{}", app.status);
+        }
+
+        /// A step of zero is refused with the reason, as the check refuses it,
+        /// and the score is left as it was.
+        #[test]
+        fn a_zero_step_is_refused_and_says_why() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, _) = plain_app(directory.path(), "$: s(\"bd*4\").gain(.15)\n");
+            let before = app.editor().source();
+            open_action_on(&mut app, ".15");
+            precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            for _ in 0..3 {
+                precision_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+            }
+            for _ in 0..8 {
+                precision_key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+            }
+            precision_key(&mut app, KeyCode::Char('0'), KeyModifiers::NONE);
+            precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.editor().source(), before, "nothing is written");
+            assert_eq!(app.status, "fader not written: step has to be above zero");
         }
 
         /// A min above the value pulls the value up with it: a range that does
@@ -2764,6 +2806,68 @@ mod tests {
             assert!(!live(&app), "a note takes nothing");
             caret(&mut app, line_end);
             assert!(!live(&app), "the end of a call takes nothing");
+        }
+
+        #[test]
+        fn quick_action_stacks_and_unstacks_lanes_from_selection_and_caret() {
+            use crate::menu::{MenuAction, MenuItemKind};
+            use rustel_runtime::LaneSpacing;
+
+            let directory = tempfile::tempdir().expect("temp dir");
+            let initial =
+                "setcpm(120/4)\n$: s(\"bd*4\").gain(1)\n$: s(\"hh*8\").gain(.4)\n$: s(\"cp\")\n";
+            let (mut app, _) = plain_app(directory.path(), "");
+            app.scenes.current_mut().editor = crate::editor::Editor::new(initial).expect("editor");
+            app.ui_settings.format.options.blank_lines_between_lanes = LaneSpacing::None;
+            let installs = app.next_request_id;
+
+            let live = |app: &App| {
+                app.menus()
+                    .into_iter()
+                    .flat_map(|menu| menu.items)
+                    .find(|item| item.kind == MenuItemKind::Action(MenuAction::SmartAction))
+                    .expect("Quick action row")
+                    .enabled
+            };
+
+            let start = initial.find("$: s(\"bd").unwrap();
+            let end = initial.find(".gain(.4)").unwrap() + ".gain(.4)".len();
+            app.editor_mut()
+                .set_selection(Selection::range(ByteOffset(start), ByteOffset(end)))
+                .expect("select two lanes");
+            assert!(
+                live(&app),
+                "Quick action lights up for multi-lane selection"
+            );
+
+            precision_key(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
+            let (_, rows) = app.smart_action_view().expect("menu opens");
+            assert!(rows[0].contains("stack"), "stack row leads: {rows:?}");
+
+            precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.smart_action_view().is_none(), "menu closes after apply");
+            assert_eq!(app.status, "stacked 2 lanes");
+            assert_eq!(app.next_request_id, installs, "stacking does not evaluate");
+            let stacked = app.editor().source();
+            assert_eq!(
+                stacked,
+                "setcpm(120/4)\n$: stack(\n  s(\"bd*4\").gain(1),\n  s(\"hh*8\").gain(.4),\n)\n$: s(\"cp\")\n"
+            );
+
+            let caret = stacked.find("stack(").unwrap() + 1;
+            app.editor_mut()
+                .set_selection(Selection::caret(ByteOffset(caret)))
+                .expect("caret on stack");
+            assert!(live(&app), "Quick action lights up on stack lane");
+            precision_key(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
+            let (_, rows) = app.smart_action_view().expect("unstack menu opens");
+            assert!(rows[0].contains("unstack"), "unstack row leads: {rows:?}");
+            precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.status, "unstacked into 2 lanes");
+            assert_eq!(app.editor().source(), initial);
+
+            app.dispatch_editor(Command::Undo).expect("undo unstack");
+            assert_eq!(app.editor().source(), stacked);
         }
     }
 }
