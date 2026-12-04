@@ -55,6 +55,15 @@ export type StartOptions = {
   /** Audio output device name, or `silent` to run with no audio hardware;
    * omitted runs on the default device. */
   output?: string;
+  /** Folders `samples('local:...')` may read. Each becomes one
+   * `--allow-local-samples` flag: the CLI refuses a local sample path that
+   * is not under a granted root, so a set that names its own banks through
+   * a prebake needs the grant here. */
+  allowLocalSamples?: string[];
+  /** Setup script evaluated on the same heap before the score. Sample
+   * loading is allowed in a prebake, so this is how a set declares banks
+   * once instead of in every score. */
+  prebake?: string;
   /** How long `start` waits for the opening score; default 10 s. */
   readyTimeoutMs?: number;
 };
@@ -122,6 +131,27 @@ export type RustelStatus = {
 };
 
 type ExitInfo = { code: number | null; signal: string | null };
+
+/**
+ * The CLI arguments that play one score with the live protocol.
+ *
+ * Pure so the flag order and the optional flags can be asserted without a
+ * child process: the grants come before the prebake, and nothing is added for
+ * an option the caller left out.
+ */
+export function playArgs(scorePath: string, options: StartOptions = {}): string[] {
+  const args = ["play", scorePath, "--watch", "--score-events", "--no-save-session"];
+  if (options.output !== undefined) {
+    args.push("--output", options.output);
+  }
+  for (const root of options.allowLocalSamples ?? []) {
+    args.push("--allow-local-samples", root);
+  }
+  if (options.prebake !== undefined) {
+    args.push("--prebake", options.prebake);
+  }
+  return args;
+}
 
 /**
  * The first `.strudel` score of a set folder, in the order the studio opens
@@ -268,17 +298,9 @@ export class RustelProcess {
     this.generation = null;
     this.exit = null;
 
-    const args = [
-      "play",
-      this.scorePath,
-      "--watch",
-      "--score-events",
-      "--no-save-session",
-    ];
-    if (options.output !== undefined) {
-      args.push("--output", options.output);
-    }
-    const child = spawn(this.binary, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(this.binary, playArgs(this.scorePath, options), {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     this.child = child;
     this.startedAtMs = Date.now();
     // The protocol and the narration share stderr; stdout stays empty in

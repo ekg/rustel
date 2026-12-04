@@ -26,10 +26,51 @@ The `rustel` binary must be on `PATH`, or pass `binary` to `rustel_start`
 
 | Tool | What it does |
 | --- | --- |
-| `rustel_start` | Play a set folder. Its `.strudel` files are the set's scenes, in the order the studio opens them; the first one is played and watched. Resolves when the opening score is sounding. Options: `binary` (default `rustel` from `PATH`), `output` (a device name, or `silent` to run with no audio hardware). |
+| `rustel_start` | Play a set folder. Its `.strudel` files are the set's scenes, in the order the studio opens them; the first one is played and watched. Resolves when the opening score is sounding. Options: `binary` (default `rustel` from `PATH`), `output` (a device name, or `silent` to run with no audio hardware), `prebake` and `allowLocalSamples` (below), `sampleRoots` and `samplePacks` (below). |
 | `rustel_update` | Write the given score text to the watched file and report the engine's verdict: the save's index and decoded source when it installed, or the refusal reason when the lint gate rejected it (the last good score keeps playing either way). |
 | `rustel_stop` | Stop the set. One SIGINT stops playback and lets the tail ring out; a second SIGINT skips the wait; the child is killed only if it ignores both. |
 | `rustel_status` | Report the set: alive state, the last `score_active` (decoded source text), the current save index and engine generation, recent errors, and a bounded ring of recent stream events. |
+
+## Sample banks
+
+A score cannot read the filesystem, and `samples('local:...')` needs the CLI
+to have granted the folder. Two options close that gap, so a score can name a
+bank without carrying setup code of its own:
+
+```js
+rustel_start({ set: "~/sets/house", output: "silent",
+               allowLocalSamples: ["~/samples"],
+               prebake: "~/livecode/samples.js" })
+```
+
+`--prebake` is evaluated on the score's own heap before the score, and sample
+loading is allowed there; `--allow-local-samples` grants a folder (one flag per
+root). A prebake is static code: dynamic import is refused in native score
+code ("dynamic import is disabled in native score code"), so banks are named
+directly, or through a literal array and a loop.
+
+The host does the looking when you would rather not maintain that list:
+
+```js
+rustel_start({ set: "~/sets/house",
+               sampleRoots: ["~/samples"],            // scanned for bank folders
+               samplePacks: ["supercontinent", "estuary-samples"] })  // optional filter
+```
+
+Each folder under a root that holds audio is a bank named after it. The
+extension writes the prebake, grants every root, and reports what it did:
+
+```
+sample banks: 2 registered (estuary-samples, supercontinent)
+sample banks: 93 registered; skipped VCSL (2048 files, over the 2047-file limit);
+  /home/erik/sounds: 105 symlinked folder(s) not followed
+```
+
+Two engine rules are mirrored by discovery, so it cannot promise a bank that
+playback would refuse: a single `samples('local:...')` source may name at most
+2047 audio files (an oversized pack is skipped and reported), and a directory
+symlink is never traversed (counted and reported). A set's own `sessions/` and
+`exports/` folders and dot-folders are skipped, as the engine skips them.
 
 ## What the session hears
 

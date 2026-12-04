@@ -18,6 +18,7 @@ import {
   type StopOutcome,
   type UpdateOutcome,
 } from "./core/rustel.ts";
+import { scanSampleRoot, writePrebake } from "./core/samples.ts";
 import type { RustelEvent } from "./core/events.ts";
 
 /** Messages pushed into the session context are coalesced to at most one
@@ -244,6 +245,29 @@ const START_PARAMS = {
       description:
         "Audio output device name, or `silent` to run with no audio hardware; omit for the default device",
     },
+    allowLocalSamples: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "Folders a prebake's samples('local:...') may read; each becomes one --allow-local-samples grant. Paths resolve against the working directory",
+    },
+    prebake: {
+      type: "string",
+      description:
+        "Setup script evaluated before the score, where sample banks may be declared with samples('local:pack'). Paths resolve against the working directory",
+    },
+    sampleRoots: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "Folders to scan for sample banks. The extension writes a prebake naming each pack folder and grants every root, so a score plays those banks with no samples() call of its own. Packs above the engine's 2047-file per-source ceiling are skipped and reported",
+    },
+    samplePacks: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "With sampleRoots: only these pack folder names are registered, in this order",
+    },
   },
   required: ["set"],
   additionalProperties: false,
@@ -271,8 +295,12 @@ const NO_PARAMS = {
 /** Strip the @ prefix some models add to path arguments, and resolve against
  * the session's working directory. */
 function resolveSetPath(cwd: string | undefined, rawSet: string): string {
-  const trimmed = rawSet.startsWith("@") ? rawSet.slice(1) : rawSet;
-  return resolve(cwd ?? process.cwd(), trimmed);
+  return resolve(cwd ?? process.cwd(), stripAt(rawSet));
+}
+
+/** A leading `@` marks a path the caller means literally, not a mention. */
+function stripAt(raw: string): string {
+  return raw.startsWith("@") ? raw.slice(1) : raw;
 }
 
 export default function rustelExtension(pi: ExtensionAPI): void {
@@ -354,11 +382,50 @@ export default function rustelExtension(pi: ExtensionAPI): void {
         };
       }
       const setPath = resolveSetPath(ctx?.cwd, params.set);
+      const cwd = ctx?.cwd ?? process.cwd();
+      const roots = (params.sampleRoots ?? []).map((root: string) => resolve(cwd, stripAt(root)));
+      const grants = [
+        ...(params.allowLocalSamples ?? []).map((root: string) => resolve(cwd, stripAt(root))),
+        ...roots,
+      ];
+      // Discovered banks and no explicit prebake: write the one the set needs.
+      // An explicit prebake wins - the caller wrote it and knows better.
+      let prebake =
+        params.prebake === undefined ? undefined : resolve(cwd, stripAt(params.prebake));
+      let discovery: string | null = null;
+      if (roots.length > 0) {
+        const packs: string[] = [];
+        const skipped: string[] = [];
+        const symlinked: string[] = [];
+        const only: string[] | null = params.samplePacks ?? null;
+        for (const root of roots) {
+          const scan = scanSampleRoot(root);
+          if (scan.symlinkedDirectories > 0) {
+            symlinked.push(`${root}: ${scan.symlinkedDirectories} symlinked folder(s) not followed`);
+          }
+          for (const pack of scan.packs) {
+            if (only !== null && !only.includes(pack.name)) continue;
+            if (pack.tooBig) {
+              skipped.push(`${pack.name} (${pack.files} files, over the 2047-file limit)`);
+              continue;
+            }
+            if (!packs.includes(pack.name)) packs.push(pack.name);
+          }
+        }
+        if (prebake === undefined && packs.length > 0) {
+          prebake = writePrebake(packs);
+        }
+        discovery = `sample banks: ${packs.length} registered${packs.length > 0 ? ` (${packs.join(", ")})` : ""}`;
+        if (skipped.length > 0) discovery += `; skipped ${skipped.join(", ")}`;
+        if (symlinked.length > 0) discovery += `; ${symlinked.join("; ")}`;
+      }
       const set = new RustelProcess();
       try {
         await set.start(setPath, {
           binary: params.binary,
           output: params.output,
+          allowLocalSamples: grants,
+          prebake,
         });
       } catch (error) {
         return {
@@ -407,10 +474,10 @@ export default function rustelExtension(pi: ExtensionAPI): void {
         content: [
           {
             type: "text",
-            text: `playing ${status.scorePath} from set ${status.setPath} (pid ${status.pid}).\n${first}`,
+            text: `playing ${status.scorePath} from set ${status.setPath} (pid ${status.pid}).\n${first}${discovery === null ? "" : `\n${discovery}`}`,
           },
         ],
-        details: { status },
+        details: { status, discovery },
       };
     },
   });

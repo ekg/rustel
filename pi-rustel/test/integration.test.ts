@@ -4,12 +4,13 @@
  * skips when no rustel binary can be found. */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { RustelProcess } from "../src/core/rustel.ts";
+import { scanSampleRoot, writePrebake } from "../src/core/samples.ts";
 import factory from "../src/index.ts";
 
 /** The first candidate that answers `--version`: $RUSTEL_BIN, `rustel` from
@@ -210,6 +211,57 @@ test(
     } finally {
       await stop.execute("id", {}, undefined, undefined, { cwd: process.cwd() });
       rmSync(setPath, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "a prebake registers discovered banks so the score names none",
+  { skip: skipWhenAbsent },
+  async () => {
+    // A pack folder the engine will see as a bank, holding the one sample the
+    // set folder already has, so no network and no real library is needed.
+    const root = mkdtempSync(join(tmpdir(), "pi-rustel-samples-root-"));
+    const setPath = mkdtempSync(join(tmpdir(), "pi-rustel-samples-set-"));
+    const packSource = join(setPath, "kick.wav");
+    writeFileSync(packSource, "not decoded: the name only has to resolve");
+    mkdirSync(join(root, "kits"), { recursive: true });
+    writeFileSync(join(root, "kits", "k.wav"), "not decoded either");
+
+    // The score names the bank and never calls samples(): the prebake does.
+    const scorePath = join(setPath, "score.strudel");
+    writeFileSync(scorePath, 's("kits")\n');
+
+    const scan = scanSampleRoot(root);
+    assert.deepEqual(
+      scan.packs.map((pack) => pack.name),
+      ["kits"],
+      "discovery sees the pack the engine will name",
+    );
+    const prebake = writePrebake(scan.packs.map((pack) => pack.name));
+
+    const live = new RustelProcess();
+    try {
+      await live.start(setPath, {
+        binary: BINARY as string,
+        output: "silent",
+        allowLocalSamples: [root],
+        prebake,
+      });
+      const status = live.status();
+      assert.equal(status.running, true);
+      assert.equal(status.active?.source, 's("kits")\n');
+      // A bank the prebake registered resolves; an unregistered name does not.
+      const unknown = live
+        .status()
+        .recentErrors.map((error) => error.message)
+        .filter((message) => message.includes("kits"));
+      assert.deepEqual(unknown, [], `the prebake's bank must load, saw ${JSON.stringify(unknown)}`);
+    } finally {
+      await live.stop();
+      rmSync(setPath, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dirname(prebake), { recursive: true, force: true });
     }
   },
 );
