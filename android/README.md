@@ -109,7 +109,8 @@ score back into the editor and evaluates it through the same path the
 **Evaluate** button uses, so the diagnostics under the buttons show the
 rewritten score's engine output. On failure the diagnostics view shows
 the error text, which names the kind of failure (HTTP status, transport,
-malformed JSON, empty reply); the score in the editor is untouched. The
+malformed JSON, empty reply) with the key removed wherever the provider's
+own answer repeated it; the score in the editor is untouched. The
 **Ask** button is disabled while any native call is in flight, like the
 other buttons.
 

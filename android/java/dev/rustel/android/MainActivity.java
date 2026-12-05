@@ -15,7 +15,6 @@ import android.widget.Spinner;
 import android.widget.TextView;
 
 import org.json.JSONArray;
-import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -370,24 +369,33 @@ public final class MainActivity extends Activity {
 
     /**
      * Fill the picker from the native host's table: {@code custom} first,
-     * then one row per preset in the table's own order. A table that does
-     * not parse leaves the picker offering custom alone, which still works:
-     * the endpoint and model fields are typed.
+     * then one row per preset in the table's own order. Every way the table
+     * can fail to arrive - a reply that does not parse, the export's own
+     * {@code RuntimeException}, or a library that did not load - leaves the
+     * picker offering custom alone, which still works: the endpoint and model
+     * fields are typed. This is the first native call of a plain launch, so a
+     * failure here must not take the activity down.
      */
     private void loadProviders() {
-        providers.add(CUSTOM);
+        List<ProviderPreset> table = new ArrayList<>();
         try {
-            JSONArray table = new JSONArray(RustelHost.llmPresetsJson());
-            for (int index = 0; index < table.length(); index++) {
-                JSONObject row = table.getJSONObject(index);
-                providers.add(new ProviderPreset(
+            JSONArray presets = new JSONArray(RustelHost.llmPresetsJson());
+            for (int index = 0; index < presets.length(); index++) {
+                JSONObject row = presets.getJSONObject(index);
+                table.add(new ProviderPreset(
                         row.getString("id"), row.getString("label"),
                         row.getString("endpoint"), row.getString("model"),
                         row.getString("note"), row.getBoolean("needsKey")));
             }
-        } catch (JSONException error) {
-            Log.e(TAG, "the provider table did not parse", error);
+        } catch (Throwable error) {
+            // Throwable like `submit`'s catch: the native side throws
+            // RuntimeException, and a library that did not load throws an
+            // Error before any of this runs.
+            Log.e(TAG, "the provider table is not available", error);
+            table.clear();
         }
+        providers.add(CUSTOM);
+        providers.addAll(table);
         List<String> labels = new ArrayList<>();
         for (ProviderPreset preset : providers) {
             labels.add(preset.label);

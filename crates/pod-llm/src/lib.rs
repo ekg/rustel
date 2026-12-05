@@ -9,7 +9,9 @@
 //! [`clean_score`] strips a stray code fence and refuses empty output.
 //!
 //! The crate holds no key of its own: [`Endpoint`] carries the caller's key
-//! and sends it only in the `Authorization: Bearer` header of the request.
+//! and sends it only in the `Authorization: Bearer` header of the request. A
+//! failure is reported with the key taken out of it, so an endpoint that
+//! echoes the credential it was sent cannot put it in a caller's log.
 //!
 //! [`system_prompt`] assembles the other half of the request - the
 //! instructions, the language reference this build installs, and any
@@ -134,11 +136,15 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 /// The first bytes of an error body kept for diagnostics.
 const MAX_ERROR_BODY_BYTES: u64 = 512;
 
+/// What [`redact_key`] puts where the caller's key was.
+const KEY_PLACEHOLDER: &str = "[key removed]";
+
 /// Why a rewrite failed.
 #[derive(Debug)]
 pub enum PodLlmError {
     /// The endpoint answered with an HTTP error status. `body` carries the
-    /// first bytes of its reply, for the caller's diagnostics.
+    /// first bytes of its reply, for the caller's diagnostics, with the
+    /// caller's key removed wherever the reply repeated it.
     Http { status: u16, body: String },
     /// The request never completed: DNS, connect, TLS, or the timeout.
     Transport(String),
@@ -213,7 +219,19 @@ impl Endpoint {
     /// for the instructions alone), `user` names the current score and the
     /// requested change. Returns the cleaned assistant text, a complete
     /// score.
+    ///
+    /// Every failure leaves through [`redact_key`], so an endpoint that echoes
+    /// the request - a provider whose 401 quotes the key it was sent, or a
+    /// proxy that prints its headers - cannot put the key in the message a
+    /// caller logs or draws.
     pub fn rewrite(&self, system: &str, user: &str) -> Result<String, PodLlmError> {
+        self.request(system, user)
+            .map_err(|error| redact_key(error, &self.api_key))
+    }
+
+    /// The call [`Self::rewrite`] makes, before the key is taken out of a
+    /// failure.
+    fn request(&self, system: &str, user: &str) -> Result<String, PodLlmError> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         // ureq's default connect timeout is thirty seconds; set both ends of
         // the call to the same bound so no phase waits longer than the whole.
@@ -298,6 +316,35 @@ fn ureq_error(error: ureq::Error) -> PodLlmError {
             PodLlmError::Http { status, body }
         }
         ureq::Error::Transport(transport) => PodLlmError::Transport(transport.to_string()),
+    }
+}
+
+/// Takes every occurrence of `key` out of one failure, so the message a caller
+/// logs, draws in a footer or hands to a diag view never repeats the key.
+///
+/// The key can arrive back inside the endpoint's own answer: a provider that
+/// echoes the credential it was sent, or a proxy that quotes its headers. The
+/// replaced text is [`KEY_PLACEHOLDER`], so the player still sees that
+/// something was removed there. An empty key - the local-server spelling -
+/// replaces nothing: every position in a string is a boundary for an empty
+/// needle, which would shred the message instead of redacting it.
+fn redact_key(error: PodLlmError, key: &str) -> PodLlmError {
+    if key.is_empty() {
+        return error;
+    }
+    match error {
+        PodLlmError::Http { status, body } => PodLlmError::Http {
+            status,
+            body: body.replace(key, KEY_PLACEHOLDER),
+        },
+        PodLlmError::Transport(message) => {
+            PodLlmError::Transport(message.replace(key, KEY_PLACEHOLDER))
+        }
+        PodLlmError::MalformedJson(message) => {
+            PodLlmError::MalformedJson(message.replace(key, KEY_PLACEHOLDER))
+        }
+        // The remaining kinds carry no endpoint text.
+        other => other,
     }
 }
 
@@ -593,6 +640,67 @@ mod tests {
         assert!(
             matches!(error, PodLlmError::Http { status: 500, ref body } if body == "boom"),
             "the error names the status: {error:?}"
+        );
+    }
+
+    /// A provider may quote the credential it was sent in its refusal -
+    /// OpenAI and DeepSeek both echo part of it - and that text is what the
+    /// pod log, the footer and the Android diagnostics draw. Every occurrence
+    /// goes, and the rest of the answer stays.
+    #[test]
+    fn an_error_body_that_echoes_the_key_reports_it_without_the_key() {
+        let key = "sk-bogus-1234567890abcdef";
+        let echoed = serde_json::json!({
+            "error": {
+                "message": format!(
+                    "Incorrect API key provided: {key}. The request carried \
+                     Authorization: Bearer {key}"
+                ),
+            },
+        })
+        .to_string();
+        let (base, server) = serve_once(http_reply("HTTP/1.1 401 Unauthorized", &echoed));
+        let error = Endpoint::new(base, "test-model", key)
+            .rewrite("system text", "user text")
+            .expect_err("a 401 fails the rewrite");
+        server.join().expect("the mock server thread ends");
+        assert!(
+            matches!(error, PodLlmError::Http { status: 401, .. }),
+            "the error names the status: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            !message.contains(key),
+            "no run of the key is left in the message: {message}"
+        );
+        assert_eq!(
+            message.matches(KEY_PLACEHOLDER).count(),
+            2,
+            "both echoes are marked: {message}"
+        );
+        assert!(
+            message.contains("Incorrect API key provided"),
+            "the provider's own answer still reaches the player: {message}"
+        );
+    }
+
+    /// The keyless spelling - a local server - replaces nothing: an empty
+    /// needle matches everywhere and would shred the message.
+    #[test]
+    fn an_empty_key_leaves_the_error_text_as_it_is() {
+        let body = "a local server said: sk-something-else, and it is not ours";
+        let (base, server) = serve_once(http_reply("HTTP/1.1 500 Internal Server Error", body));
+        let error = Endpoint::new(base, "test-model", "")
+            .rewrite("system text", "user text")
+            .expect_err("a 500 fails the rewrite");
+        server.join().expect("the mock server thread ends");
+        assert!(
+            matches!(
+                error,
+                PodLlmError::Http { status: 500, ref body }
+                    if body == "a local server said: sk-something-else, and it is not ours"
+            ),
+            "the body is untouched: {error:?}"
         );
     }
 

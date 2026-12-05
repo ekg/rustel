@@ -487,7 +487,9 @@ ready to ask.
 
 The key is read once, when it is pasted, and never shown again: the row reads
 `set`, `not set` or `environment`, the prompt draws bullets while the key is
-typed, and no part of the stored key is printed anywhere. Press Enter on the
+typed, and no part of the stored key is printed anywhere. A failed ask shows
+the provider's own answer, with the key taken out of it, so a provider that
+echoes the credential it was sent cannot put it in the log. Press Enter on the
 key row and paste another to replace it. Press Enter on the empty prompt to
 take it away - clearing is the only way the stored key is removed - and Esc
 leaves it as it was.
@@ -503,6 +505,10 @@ leaves it as it was.
 | `together` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | |
 | `ollama` | `llama3.2` | a local server: no key is needed |
 | `lmstudio` | none | a local server: name the id of the model it has loaded |
+
+The provider row carries a one-line version of these notes, so that it fits one
+row on a wide sheet. The `lunaroute` entry above is the fuller text, including
+why a deep reasoning model can return no score.
 
 `custom`, the first rung and the default, is for anything else: it means the
 endpoint and model rows say exactly what you typed, and picks nothing. The two

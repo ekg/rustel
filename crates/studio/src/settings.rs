@@ -685,6 +685,12 @@ impl PodKind {
 /// keeps it as plain text.
 pub const LLM_KEY_ENV: &str = "RUSTEL_LLM_KEY";
 
+/// Serialises the tests that read or write [`LLM_KEY_ENV`]. The variable is
+/// process-wide, so a test that sets it would otherwise answer for a test
+/// running beside it.
+#[cfg(test)]
+pub(crate) static LLM_KEY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// How much of the language reference the llm pod's system message carries.
 ///
 /// The reference is what tells a model which names this engine installs and
@@ -2916,6 +2922,14 @@ pub fn llm_endpoint_row() -> usize {
     ROWS.iter()
         .position(|row| matches!(row, Row::LlmEndpoint))
         .expect("the llm endpoint row is on the first page")
+}
+
+/// The llm key row's place on the General page, for the tests that walk the
+/// sheet to it.
+pub fn llm_key_row() -> usize {
+    ROWS.iter()
+        .position(|row| matches!(row, Row::LlmApiKey))
+        .expect("the llm key row is on the first page")
 }
 
 /// The llm context row's place on the General page, for the tests that walk
@@ -9256,6 +9270,7 @@ mod tests {
     /// in effect does not read as a mystery.
     #[test]
     fn the_llm_key_row_says_only_whether_a_key_is_set() {
+        let _guard = LLM_KEY_ENV_LOCK.lock().unwrap();
         assert_eq!(llm_key_readout(""), "not set");
         assert_eq!(llm_key_readout("  \n"), "not set");
         // Whatever the key is, the row reads the same: no character of it
@@ -9274,9 +9289,8 @@ mod tests {
             !llm_key_readout(key).contains(&key[8..12]),
             "a run of the key reached the row"
         );
-        // SAFETY: process-global environment, mutated only here, while
-        // this test holds it; the suite runs one test at a time unless
-        // told otherwise, and no other test reads this variable.
+        // SAFETY: the process-global environment, with `LLM_KEY_ENV_LOCK`
+        // holding every other test that reads or writes it out.
         unsafe { std::env::set_var(LLM_KEY_ENV, "env-key") };
         assert_eq!(llm_key_readout("sk-abcdef123456"), "environment");
         assert_eq!(llm_key_readout(""), "environment");
@@ -9327,9 +9341,12 @@ mod tests {
             .find(|line| line.contains("llm provider"))
             .expect("the provider row");
         assert!(row.contains("Lunaroute"), "{row}");
+        let note = rustel_pod_llm::preset("lunaroute")
+            .expect("the lunaroute preset")
+            .note;
         assert!(
-            row.contains("glm-5.3-flash"),
-            "the preset's own note is on the row: {row}"
+            row.contains(note),
+            "the whole note is on the row, unclipped: {row}"
         );
         assert!(
             text.lines().any(|line| line.contains("gw.lunaroute")),

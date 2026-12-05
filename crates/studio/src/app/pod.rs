@@ -2824,9 +2824,9 @@ mod tests {
         /// preferences file.
         #[test]
         fn the_environment_key_wins_over_the_stored_one() {
-            // SAFETY: process-global environment, mutated only here, while
-            // this test holds it; the suite runs one test at a time unless
-            // told otherwise, and no other test reads this variable.
+            let _guard = crate::settings::LLM_KEY_ENV_LOCK.lock().unwrap();
+            // SAFETY: the process-global environment, with that lock holding
+            // every other test that reads or writes it out.
             unsafe { std::env::set_var(crate::settings::LLM_KEY_ENV, "env-key") };
             let (base, server) = serve_once(openai_reply("$: s(\"bd\")\n"));
             let (mut app, _directory) = llm_app();
@@ -2917,7 +2917,7 @@ mod tests {
 
             // The key's prompt keeps the key out of the status line.
             let sheet = app.settings_sheet.as_mut().expect("the sheet");
-            sheet.selected = crate::settings::llm_endpoint_row() + 2;
+            sheet.selected = crate::settings::llm_key_row();
             app.handle_settings_key(KeyCode::Enter, false, false);
             assert_eq!(
                 app.pod_prompt.as_ref().expect("the key prompt").kind,
@@ -3109,12 +3109,19 @@ mod tests {
         /// and an empty submit is the one way to clear it.
         #[test]
         fn the_key_prompt_masks_what_is_typed_and_an_empty_submit_clears_it() {
+            // The readout and `UiSettings::llm_key` answer from the
+            // environment first, so a key exported there would answer
+            // instead of the stored one wherever this test runs.
+            let _guard = crate::settings::LLM_KEY_ENV_LOCK.lock().unwrap();
+            // SAFETY: the process-global environment, with that lock holding
+            // every other test that reads or writes it out.
+            unsafe { std::env::remove_var(crate::settings::LLM_KEY_ENV) };
             let directory = tempfile::tempdir().expect("temp dir");
             let (mut app, _) = plain_app(directory.path(), "$: s(\"bd\")\n");
             app.ui_settings.llm_api_key = "sk-stored".into();
             app.toggle_settings_sheet();
             let sheet = app.settings_sheet.as_mut().expect("the sheet");
-            sheet.selected = crate::settings::llm_endpoint_row() + 2;
+            sheet.selected = crate::settings::llm_key_row();
             app.handle_settings_key(KeyCode::Enter, false, false);
             let prompt = app.pod_prompt.as_ref().expect("the key prompt");
             assert_eq!(prompt.kind, PodPromptKind::Key);
@@ -3146,7 +3153,7 @@ mod tests {
 
             // Enter on the empty prompt is the way to take the key away.
             let sheet = app.settings_sheet.as_mut().expect("the sheet");
-            sheet.selected = crate::settings::llm_endpoint_row() + 2;
+            sheet.selected = crate::settings::llm_key_row();
             app.handle_settings_key(KeyCode::Enter, false, false);
             assert_eq!(app.pod_prompt.as_ref().expect("the key prompt").text, "");
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -3160,6 +3167,12 @@ mod tests {
         /// than being refused.
         #[test]
         fn a_provider_that_needs_no_key_is_not_refused() {
+            // `UiSettings::llm_key` answers from the environment first, so a
+            // key exported there would answer for the local server too.
+            let _guard = crate::settings::LLM_KEY_ENV_LOCK.lock().unwrap();
+            // SAFETY: the process-global environment, with that lock holding
+            // every other test that reads or writes it out.
+            unsafe { std::env::remove_var(crate::settings::LLM_KEY_ENV) };
             let (base, server) = serve_once(openai_reply("$: s(\"bd\")\n"));
             let (mut app, _directory) = llm_app();
             app.ui_settings.pod_kind = PodKind::Llm;

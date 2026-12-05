@@ -48,9 +48,12 @@ pub const PROVIDERS: &[ProviderPreset] = &[
         endpoint: "https://gw.lunaroute.com/v1",
         model: "deepseek-4.1-flash",
         needs_key: true,
-        note: "Other models are selectable, for example glm-5.3-flash. A deep \
-               reasoning model can spend the 2048-token reply budget on its \
-               reasoning and return no score.",
+        // One line a wide sheet can hold: the sheet's wrapped block is
+        // dropped once the row itself has room for its longest explanation,
+        // so a longer note would be cut on that width. The 2048-token detail
+        // lives in docs/studio.md's table.
+        note: "Other models are selectable, for example glm-5.3-flash; a \
+               deep reasoning model can return no score.",
     },
     ProviderPreset {
         id: "openai",
@@ -307,6 +310,19 @@ mod tests {
             assert!(!preset.label.is_empty(), "{} has a label", preset.id);
             assert_eq!(preset.label.trim(), preset.label, "{}", preset.id);
             assert!(seen.insert(preset.label), "{} appears once", preset.label);
+        }
+    }
+
+    /// A note is text for one row: the sheet wraps it itself, so a run of
+    /// spaces or a newline inside it means a broken string literal, not
+    /// spacing the player asked for.
+    #[test]
+    fn notes_are_single_spaced_one_liners() {
+        for preset in presets() {
+            let note = preset.note;
+            assert_eq!(note.trim(), note, "{}: {note:?}", preset.id);
+            assert!(!note.contains('\n'), "{}: {note:?}", preset.id);
+            assert!(!note.contains("  "), "{}: {note:?}", preset.id);
         }
     }
 
