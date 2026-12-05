@@ -6,7 +6,8 @@ score, evaluate it, render it to a WAV file in the app's private storage,
 play it back, and ask an OpenAI-compatible model to rewrite the score.
 There is no Gradle involved; a shell script drives the SDK tools directly.
 
-The app is deliberately small: one `EditText` with a default score, an
+The app is deliberately small: one `EditText` with a default score, a
+**Provider** spinner that fills the model setup, an
 **Evaluate** button (score → engine diagnostics in a `TextView`), a
 **Render & Play** button (render 8 s of the installed score to
 `files/rustel-render.wav` and play it with `MediaPlayer`), a **Stop**
@@ -80,12 +81,26 @@ cat files/rustel-render.wav > render.wav` (the app is debuggable-signed, so
 
 ## Asking a model to rewrite the score
 
-Above the buttons sit three small fields - **endpoint** (the base URL
-ahead of `/chat/completions`, for example `https://api.openai.com/v1`),
-**model**, and **API key** - and a **prompt** field with an **Ask**
-button next to the score editor. Any OpenAI-compatible chat endpoint
-works: the hosted APIs, but also a local `ollama serve`, a `llama.cpp`
-server, or the mock server below.
+At the top of the model setup sits a **Provider** spinner: `custom` first,
+then the providers `rustel-pod-llm` offers, in the order the studio's
+provider row shows them - Lunaroute, OpenAI, DeepSeek, OpenRouter, Groq,
+Mistral, Together, Ollama and LM Studio. The list is not written in Java:
+the app asks the native library for it (`llmPresetsJson`), so a provider
+added to the Rust table reaches the app with no Java change.
+
+Picking a provider fills the **endpoint** and **model** fields below it and
+shows that provider's own note. Both fields stay editable, and they are
+what Ask sends, so any OpenAI-compatible chat endpoint still works: the
+hosted APIs, a local `ollama serve`, a `llama.cpp` server, a gateway of
+your own, or the mock server below. Pick `custom` to leave the fields
+exactly as typed, and type both.
+
+The **API key** field is a password field, and a key is pasted once: Ask
+takes it, stores it, empties the field, and the readout beside it says
+`set` from then on - no part of the key is drawn again, not even after a
+restart. **Clear** removes it, and the readout then says `not set`, or `no
+key needed` for a provider such as Ollama or LM Studio that answers without
+one. Pressing Ask with an empty key field reuses the stored key.
 
 **Ask** sends the current score and the prompt to the model through the
 `rustel-pod-llm` crate (the same client the studio's llm pod uses, with
@@ -104,7 +119,7 @@ one-line description, generated from the same tables the studio's reference
 panel reads. The **full reference** checkbox under the prompt chooses between
 that one-line sheet - unticked, the default, and what a fresh install sends -
 and the same sheet with every parameter's type and description. The choice
-is saved with the endpoint, model and key.
+is saved with the provider, endpoint, model and key.
 
 The reference is the same bytes on every call, and only the score and the
 prompt change between them, which is what a provider's prefix cache reuses:
@@ -114,11 +129,12 @@ the prefix, and the first call after that pays for the whole message again.
 
 Caveats:
 
-- **The endpoint, model and key are stored in plaintext** in the app's
-own `SharedPreferences` (`llm` file), because the app has no encrypted
-storage of its own. Anything with access to the app's private data (a
-rooted device, an `adb backup` on older devices) can read the key. Use a
-scrap key for experiments, or keep real keys off this debug-signed app.
+- **The provider, endpoint, model and key are stored in plaintext** in the
+app's own `SharedPreferences` (`llm` file), because the app has no
+encrypted storage of its own. Anything with access to the app's private
+data (a rooted device, an `adb backup` on older devices) can read the key.
+Use a scrap key for experiments, or keep real keys off this debug-signed
+app.
 - **Cleartext HTTP is allowed** (`android:usesCleartextTraffic` in the
 manifest), because the interesting local endpoints - the emulator's host
 loopback, a LAN `ollama` or `llama.cpp` server - are plain `http://`.
@@ -182,6 +198,29 @@ the `POST /chat/completions` request, and the dumped UI XML shows the score
 by the mock llm')` marker line) and the diagnostics `TextView` carrying the
 engine's evaluation of it - the same evidence a tap on **Ask** produces.
 
+### The headless provider check
+
+The picker has a headless run of its own: `dev.rustel.LLM_PROVIDER` names a
+preset id, and the activity selects that row at startup as if it had been
+tapped, so the pick leaves its evidence in logcat and in the UI dump.
+
+```sh
+adb shell am start -n dev.rustel.android/.MainActivity \
+    --es dev.rustel.LLM_PROVIDER ollama
+sleep 3
+adb logcat -d -s Rustel
+adb shell uiautomator dump /sdcard/provider-proof.xml
+adb pull /sdcard/provider-proof.xml
+```
+
+logcat then shows `provider: ollama endpoint 'http://localhost:11434/v1'
+model 'llama3.2', no key`, and the dump shows the spinner reading `Ollama`,
+the endpoint and model fields holding those values, the preset's note, and
+the key readout reading `no key needed`. The extra only prints what the
+picker does; add `--ez dev.rustel.LLM_AUTORUN true` to go on and press Ask
+with the picked provider - give `LLM_ENDPOINT` too if the picked provider is
+not the one you meant to call.
+
 ## Known limits
 
 - The **Stop** button stops the playback, not a render in progress:
@@ -194,3 +233,10 @@ engine's evaluation of it - the same evidence a tap on **Ask** produces.
 - **Ask is Mode A only**: one rewrite call per prompt, no agent loop. The
   agent pod (Mode B) remains the studio's Termux path
   (`docs/studio.md`); the app has no agent mode.
+- The provider row keeps naming the preset the setup started from after the
+  endpoint or model fields are edited by hand. The fields are what Ask
+  sends, and nothing watches them for drift, the same rule the studio's
+  provider row follows.
+- A provider picked in the spinner is saved by **Ask**, like the endpoint,
+  model and key: pick a provider, close the app, and the next start opens on
+  the setup that was last asked with.

@@ -5,21 +5,40 @@ import android.content.SharedPreferences;
 import android.media.MediaPlayer;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.View;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.Spinner;
 import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * The one-screen Rustel app: edit a score, evaluate it, render it to a WAV
- * file in the app's private storage, play that file, and ask an
- * OpenAI-compatible model to rewrite the score.
+ * The one-screen Rustel app: pick a provider and paste its key once, edit a
+ * score, evaluate it, render it to a WAV file in the app's private storage,
+ * play that file, and ask the model to rewrite the score.
+ *
+ * <p>The provider spinner is the native host's own table
+ * ({@link RustelHost#llmPresetsJson}) behind a leading {@code custom} row, so
+ * the Java side carries no second copy of the provider list. Picking a
+ * provider fills the endpoint and model fields, and both stay editable for
+ * any OpenAI-compatible endpoint the table does not name. The key is pasted
+ * once: it goes to the preferences and a {@code set} readout, and the field
+ * stays empty from then on, so no view draws a stored key again. {@code
+ * Clear} removes it.
  *
  * <p>Every native call runs on one background thread, one call at a time:
  * the native handle in {@code crates/android-host/src/jni.rs} borrows the
@@ -45,25 +64,40 @@ public final class MainActivity extends Activity {
     private static final String EXTRA_AUTORUN = "dev.rustel.AUTORUN";
 
     /** The intent extras of the headless LLM check: LLM_AUTORUN makes the
-     * activity run one Ask on its own, and the other three fill the
-     * endpoint, model and prompt fields first, so the whole flow leaves
-     * evidence in logcat without a touchscreen
-     * (see android/README.md). */
+     * activity run one Ask on its own, and the others fill the endpoint,
+     * model and prompt fields first, so the whole flow leaves evidence in
+     * logcat without a touchscreen (see android/README.md). */
     private static final String EXTRA_LLM_AUTORUN = "dev.rustel.LLM_AUTORUN";
     private static final String EXTRA_LLM_ENDPOINT = "dev.rustel.LLM_ENDPOINT";
     private static final String EXTRA_LLM_MODEL = "dev.rustel.LLM_MODEL";
     private static final String EXTRA_LLM_PROMPT = "dev.rustel.LLM_PROMPT";
 
-    /** The app's own preferences file for the LLM endpoint, model, key and
-     * reference switch. They are stored as plaintext; android/README.md
-     * carries the caveat. */
+    /** The intent extra that picks a provider from the picker at startup,
+     * by its preset id, so the headless check can prove the pick fills the
+     * endpoint and model fields without a touchscreen (see
+     * android/README.md). */
+    private static final String EXTRA_LLM_PROVIDER = "dev.rustel.LLM_PROVIDER";
+
+    /** The app's own preferences file for the chosen provider, endpoint,
+     * model, key and reference switch. They are stored as plaintext;
+     * android/README.md carries the caveat. */
     private static final String LLM_PREFS = "llm";
+    /** The preset id the setup started from, {@link #CUSTOM_PROVIDER} when
+     * the endpoint and model were typed. */
+    private static final String PREF_PROVIDER = "provider";
     private static final String PREF_ENDPOINT = "endpoint";
     private static final String PREF_MODEL = "model";
     private static final String PREF_KEY = "key";
     /** Whether the rewrite carries the full reference rather than the
      * compact one. Absent - the first run - reads as the compact default. */
     private static final String PREF_FULL_REFERENCE = "full_reference";
+
+    /**
+     * The picker's first row: no preset, the endpoint and model fields
+     * exactly as typed. Selecting it fills nothing, so a setup made before
+     * the table existed stays as it was.
+     */
+    private static final String CUSTOM_PROVIDER = "custom";
 
     /** How much of the installed score Render &amp; Play renders, in seconds. */
     private static final double RENDER_SECONDS = 8.0;
@@ -90,18 +124,84 @@ public final class MainActivity extends Activity {
      */
     private volatile String pendingScore;
 
+    private Spinner providerView;
     private EditText scoreView;
     private EditText endpointView;
     private EditText modelView;
     private EditText keyView;
     private EditText promptView;
     private CheckBox fullReferenceView;
+    private TextView noteView;
+    private TextView keyStateView;
     private TextView statusView;
     private TextView diagnosticsView;
     private Button evaluateButton;
     private Button askButton;
     private Button renderButton;
     private Button stopButton;
+    private Button clearKeyButton;
+
+    /** The key an earlier Ask stored, empty when there is none. It is never
+     * put into a view: the key field is for the one paste. */
+    private String storedKey = "";
+
+    /** The picker's rows: {@link #CUSTOM_PROVIDER} first, then the host's
+     * provider table in its own order. */
+    private final List<ProviderPreset> providers = new ArrayList<>();
+
+    /** The id of the picker row the app last showed. A selection change to
+     * the same id is the app restoring a saved setup, not the player picking
+     * a provider, so it must not overwrite the saved endpoint and model. */
+    private String shownProvider = CUSTOM_PROVIDER;
+
+    /** One row of the host's provider table, or the leading custom row. */
+    private static final class ProviderPreset {
+        final String id;
+        final String label;
+        final String endpoint;
+        final String model;
+        final String note;
+        final boolean needsKey;
+
+        ProviderPreset(String id, String label, String endpoint, String model,
+                       String note, boolean needsKey) {
+            this.id = id;
+            this.label = label;
+            this.endpoint = endpoint;
+            this.model = model;
+            this.note = note;
+            this.needsKey = needsKey;
+        }
+    }
+
+    /** The custom row: a setup typed by hand needs whatever key it needs. */
+    private static final ProviderPreset CUSTOM =
+            new ProviderPreset(CUSTOM_PROVIDER, "custom", "", "", "", true);
+
+    /**
+     * The picker's listener. A named class rather than an anonymous one:
+     * javac writes a {@code MethodParameters} attribute for the unnamed outer
+     * instance an inner class's constructor mandates, and the {@code d8} in
+     * this build toolchain fails on that entry.
+     */
+    private static final class ProviderSelection
+            implements AdapterView.OnItemSelectedListener {
+        private final MainActivity activity;
+
+        ProviderSelection(MainActivity activity) {
+            this.activity = activity;
+        }
+
+        @Override
+        public void onItemSelected(AdapterView<?> parent, View view,
+                                   int position, long id) {
+            activity.onProviderSelected(position);
+        }
+
+        @Override
+        public void onNothingSelected(AdapterView<?> parent) {
+        }
+    }
 
     /** True while the engine thread runs a call; only touched on the UI
      * thread. */
@@ -129,17 +229,21 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         scoreView = findViewById(R.id.score);
+        providerView = findViewById(R.id.llm_provider);
         endpointView = findViewById(R.id.llm_endpoint);
         modelView = findViewById(R.id.llm_model);
         keyView = findViewById(R.id.llm_key);
         promptView = findViewById(R.id.llm_prompt);
         fullReferenceView = findViewById(R.id.llm_full_reference);
+        noteView = findViewById(R.id.llm_note);
+        keyStateView = findViewById(R.id.llm_key_state);
         statusView = findViewById(R.id.status);
         diagnosticsView = findViewById(R.id.diagnostics);
         evaluateButton = findViewById(R.id.evaluate);
         askButton = findViewById(R.id.ask);
         renderButton = findViewById(R.id.render);
         stopButton = findViewById(R.id.stop);
+        clearKeyButton = findViewById(R.id.clear_key);
 
         scoreView.setText(DEFAULT_SCORE);
         loadLlmConfig();
@@ -147,6 +251,8 @@ public final class MainActivity extends Activity {
         evaluateButton.setOnClickListener(v -> evaluate());
 
         askButton.setOnClickListener(v -> ask());
+
+        clearKeyButton.setOnClickListener(v -> clearKey());
 
         renderButton.setOnClickListener(v -> renderAndPlay(scoreView.getText()
                 .toString(), "render & play"));
@@ -157,6 +263,11 @@ public final class MainActivity extends Activity {
 
         if (getIntent().getBooleanExtra(EXTRA_AUTORUN, false)) {
             renderAndPlay(DEFAULT_SCORE, "autorun");
+        }
+
+        String picked = getIntent().getStringExtra(EXTRA_LLM_PROVIDER);
+        if (picked != null && !picked.isEmpty()) {
+            selectProvider(picked, true);
         }
 
         if (getIntent().getBooleanExtra(EXTRA_LLM_AUTORUN, false)) {
@@ -179,13 +290,23 @@ public final class MainActivity extends Activity {
      * success the completion adopts the rewritten score and evaluates it
      * through {@link #evaluate()}; on failure the job's throw reports the
      * error text through the diagnostics view, like every other job.
+     *
+     * <p>A key pasted into the field is taken here, once: it goes to the
+     * preferences and the readout, and the field is emptied. With no paste,
+     * the key an earlier Ask stored is reused, so a provider needs its key
+     * typed once.
      */
     private void ask() {
         final String endpoint = fieldText(endpointView);
         final String model = fieldText(modelView);
-        final String key = fieldText(keyView);
+        final String pasted = fieldText(keyView);
+        if (!pasted.isEmpty()) {
+            storeKey(pasted);
+        }
+        final String key = storedKey;
         final String prompt = fieldText(promptView);
         final String score = scoreView.getText().toString();
+        final String provider = selectedProvider().id;
         if (endpoint.isEmpty() || model.isEmpty()) {
             statusView.setText(R.string.ask_failed);
             diagnosticsView.setText(R.string.llm_unconfigured);
@@ -193,7 +314,7 @@ public final class MainActivity extends Activity {
         }
         final int context = fullReferenceView.isChecked()
                 ? RustelHost.CONTEXT_FULL : RustelHost.CONTEXT_COMPACT;
-        saveLlmConfig(endpoint, model, key, context);
+        saveLlmConfig(provider, endpoint, model, key, context);
         Log.i(TAG, "ask: asking " + model + " at " + endpoint
                 + " with " + (context == RustelHost.CONTEXT_FULL
                         ? "the full reference" : "the compact reference"));
@@ -212,28 +333,166 @@ public final class MainActivity extends Activity {
         return view.getText().toString().trim();
     }
 
-    /** Fill the LLM config fields from the app's own preferences; Ask
-     * saves them back, so the endpoint, model and key survive restarts. */
+    /**
+     * Fill the picker and the LLM fields from the app's own preferences; Ask
+     * saves them back, so the provider, endpoint, model and key survive
+     * restarts.
+     */
     private void loadLlmConfig() {
+        loadProviders();
         SharedPreferences prefs = getSharedPreferences(LLM_PREFS, MODE_PRIVATE);
         endpointView.setText(prefs.getString(PREF_ENDPOINT, ""));
         modelView.setText(prefs.getString(PREF_MODEL, ""));
-        keyView.setText(prefs.getString(PREF_KEY, ""));
+        // The stored key stays out of the views: an earlier Ask already put
+        // it in the preferences, and only the readout says it is there.
+        storedKey = prefs.getString(PREF_KEY, "");
         // Absent on a first run, and absent reads as the compact default:
         // the box is unticked, which is what the studio sends by default.
         fullReferenceView.setChecked(
                 prefs.getBoolean(PREF_FULL_REFERENCE, false));
+        // The stored id names the preset the setup started from; an id the
+        // table no longer has, or none at all, reads as custom. Restoring
+        // keeps the saved endpoint and model rather than the preset's.
+        selectProvider(prefs.getString(PREF_PROVIDER, CUSTOM_PROVIDER), false);
     }
 
-    private void saveLlmConfig(String endpoint, String model, String key,
-                               int context) {
+    private void saveLlmConfig(String provider, String endpoint, String model,
+                               String key, int context) {
         getSharedPreferences(LLM_PREFS, MODE_PRIVATE).edit()
+                .putString(PREF_PROVIDER, provider)
                 .putString(PREF_ENDPOINT, endpoint)
                 .putString(PREF_MODEL, model)
                 .putString(PREF_KEY, key)
                 .putBoolean(PREF_FULL_REFERENCE,
                         context == RustelHost.CONTEXT_FULL)
                 .apply();
+    }
+
+    /**
+     * Fill the picker from the native host's table: {@code custom} first,
+     * then one row per preset in the table's own order. A table that does
+     * not parse leaves the picker offering custom alone, which still works:
+     * the endpoint and model fields are typed.
+     */
+    private void loadProviders() {
+        providers.add(CUSTOM);
+        try {
+            JSONArray table = new JSONArray(RustelHost.llmPresetsJson());
+            for (int index = 0; index < table.length(); index++) {
+                JSONObject row = table.getJSONObject(index);
+                providers.add(new ProviderPreset(
+                        row.getString("id"), row.getString("label"),
+                        row.getString("endpoint"), row.getString("model"),
+                        row.getString("note"), row.getBoolean("needsKey")));
+            }
+        } catch (JSONException error) {
+            Log.e(TAG, "the provider table did not parse", error);
+        }
+        List<String> labels = new ArrayList<>();
+        for (ProviderPreset preset : providers) {
+            labels.add(preset.label);
+        }
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, labels);
+        adapter.setDropDownViewResource(
+                android.R.layout.simple_spinner_dropdown_item);
+        providerView.setAdapter(adapter);
+        providerView.setOnItemSelectedListener(new ProviderSelection(this));
+    }
+
+    /** The picker's selection changed: fill the endpoint and model fields
+     * when the provider actually changed. Restoring a saved setup selects a
+     * row too, so its change lands here as well and keeps the saved
+     * endpoint and model. */
+    private void onProviderSelected(int position) {
+        ProviderPreset preset = providers.get(position);
+        showProvider(preset, !preset.id.equals(shownProvider));
+    }
+
+    /** The index of the picker row with {@code providerId}, or {@code -1}. */
+    private int indexOfProvider(String providerId) {
+        for (int index = 0; index < providers.size(); index++) {
+            if (providers.get(index).id.equals(providerId)) {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Select {@code providerId} in the picker. With {@code fill}, the
+     * endpoint and model fields take the preset's values, the way tapping
+     * its row does; without, they keep what was saved, which is what
+     * restoring a setup needs. An id the table does not have reads as
+     * custom.
+     */
+    private void selectProvider(String providerId, boolean fill) {
+        int index = Math.max(0, indexOfProvider(providerId));
+        providerView.setSelection(index);
+        showProvider(providers.get(index), fill);
+    }
+
+    /**
+     * Show one picker row: its note, the key readout, and - when a preset is
+     * picked - its endpoint and model in the fields. Custom fills nothing,
+     * so a hand-typed endpoint stays. The fields stay editable, and they are
+     * what Ask sends.
+     */
+    private void showProvider(ProviderPreset preset, boolean fill) {
+        if (fill && !CUSTOM_PROVIDER.equals(preset.id)) {
+            endpointView.setText(preset.endpoint);
+            modelView.setText(preset.model);
+        }
+        boolean changed = !preset.id.equals(shownProvider);
+        shownProvider = preset.id;
+        noteView.setText(preset.note);
+        updateKeyState();
+        if (changed) {
+            Log.i(TAG, "provider: " + preset.id + " endpoint '"
+                    + preset.endpoint + "' model '" + preset.model + "'"
+                    + (preset.needsKey ? "" : ", no key"));
+        }
+    }
+
+    /** The picker row that is selected, or custom when there is none. */
+    private ProviderPreset selectedProvider() {
+        int position = providerView.getSelectedItemPosition();
+        if (position < 0 || position >= providers.size()) {
+            return CUSTOM;
+        }
+        return providers.get(position);
+    }
+
+    /** Say whether a key is stored, without drawing any part of it. A
+     * provider that needs no key says so instead of "not set". */
+    private void updateKeyState() {
+        int text;
+        if (!storedKey.isEmpty()) {
+            text = R.string.llm_key_set;
+        } else if (!selectedProvider().needsKey) {
+            text = R.string.llm_key_not_needed;
+        } else {
+            text = R.string.llm_key_not_set;
+        }
+        keyStateView.setText(text);
+        clearKeyButton.setEnabled(!storedKey.isEmpty());
+    }
+
+    /** Take a key: it goes to the preferences and the readout, and the field
+     * is emptied, so no view holds a stored key again. */
+    private void storeKey(String key) {
+        storedKey = key;
+        keyView.setText("");
+        getSharedPreferences(LLM_PREFS, MODE_PRIVATE).edit()
+                .putString(PREF_KEY, key)
+                .apply();
+        updateKeyState();
+    }
+
+    /** Forget the stored key, leaving the endpoint and model in place. */
+    private void clearKey() {
+        storeKey("");
+        Log.i(TAG, "llm key cleared");
     }
 
     /** The headless LLM check: fill the endpoint, model and prompt from

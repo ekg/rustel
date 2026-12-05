@@ -63,6 +63,14 @@ public final class RustelHost {
     public static native String diagnosticsJson(long handle);
 
     /**
+     * The provider table as a JSON array string of
+     * {@code {id, label, endpoint, model, needsKey, note}} objects in picker
+     * order, read from the native host's own copy of the table. It touches
+     * no session, so it takes no handle and may run on any thread.
+     */
+    public static native String llmPresetsJson();
+
+    /**
      * Rewrites a score through one OpenAI-compatible chat call:
      * {@code endpoint} is the base URL ahead of {@code /chat/completions},
      * {@code context} is the language reference to send ({@link

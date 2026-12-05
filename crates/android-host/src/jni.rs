@@ -23,6 +23,10 @@
 //!     public static native void stop(long handle);
 //!     /** Drains pending diagnostics as a JSON array string. */
 //!     public static native String diagnosticsJson(long handle);
+//!     /** The provider table as a JSON array string of `{id, label,
+//!         endpoint, model, needsKey, note}` objects in picker order; no
+//!         session, so it takes no handle. */
+//!     public static native String llmPresetsJson();
 //!     /** Rewrites a score through one OpenAI-compatible chat call:
 //!         `endpoint` is the base URL ahead of /chat/completions, `context`
 //!         is the language reference to send (0 none, 1 the one-line
@@ -51,7 +55,7 @@ use jni::{
     sys::{jbyteArray, jdouble, jint, jlong, jstring},
 };
 
-use crate::{AndroidHost, llm_context_size};
+use crate::{AndroidHost, llm_context_size, llm_presets_json};
 
 /// Borrow the host a handle names, or throw and answer nothing. A zero or
 /// stale handle is a Java-side bug; the exports report it as an exception
@@ -192,6 +196,26 @@ pub extern "system" fn Java_dev_rustel_android_RustelHost_diagnosticsJson<'local
             Ok(string) => string.into_raw(),
             Err(_) => {
                 throw(&mut env, "the Java heap refused the diagnostics string");
+                std::ptr::null_mut()
+            }
+        },
+        Err(error) => {
+            throw(&mut env, &error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustel_android_RustelHost_llmPresetsJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    match llm_presets_json() {
+        Ok(json) => match env.new_string(json) {
+            Ok(string) => string.into_raw(),
+            Err(_) => {
+                throw(&mut env, "the Java heap refused the provider table string");
                 std::ptr::null_mut()
             }
         },

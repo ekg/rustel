@@ -1,6 +1,7 @@
 //! Rustel engine host for an Android app: evaluate a score, render it to
-//! WAV bytes in memory, stop, collect diagnostics, and ask an
-//! OpenAI-compatible model to rewrite the score.
+//! WAV bytes in memory, stop, collect diagnostics, ask an OpenAI-compatible
+//! model to rewrite the score, and hand the provider table to the app's
+//! picker.
 //!
 //! The crate is two layers. The core here is plain Rust with no Android
 //! configuration, so it builds and its tests run on the host. The JNI shim
@@ -185,6 +186,31 @@ impl AndroidHost {
             Err(_) => Err("the session worker exited mid-command".to_string()),
         }
     }
+}
+
+/// The provider table the app's picker shows, as one JSON array of
+/// `{"id", "label", "endpoint", "model", "needsKey", "note"}` objects in
+/// picker order. It is [`rustel_pod_llm::presets`], the table the studio's
+/// provider row offers, so the Java side carries no second copy of the list:
+/// a provider added there reaches the app with no Java change.
+///
+/// The call touches no session, so an app may make it on any thread.
+pub fn llm_presets_json() -> Result<String, String> {
+    let presets: Vec<serde_json::Value> = rustel_pod_llm::presets()
+        .iter()
+        .map(|preset| {
+            serde_json::json!({
+                "id": preset.id,
+                "label": preset.label,
+                "endpoint": preset.endpoint,
+                "model": preset.model,
+                "needsKey": preset.needs_key,
+                "note": preset.note,
+            })
+        })
+        .collect();
+    serde_json::to_string(&presets)
+        .map_err(|error| format!("could not serialise the provider table: {error}"))
 }
 
 impl Drop for AndroidHost {
@@ -552,5 +578,36 @@ mod tests {
         // The session never saw the failed call, and still answers.
         host.evaluate(r#"note("c4").s("sine")"#)
             .expect("the host still evaluates");
+    }
+
+    /// The app's picker reads the provider table through this export, so it
+    /// has to carry every preset in table order with the field names the
+    /// Java side looks up.
+    #[test]
+    fn the_provider_table_reaches_java_as_json() {
+        let json = llm_presets_json().expect("the table serialises");
+        let table: serde_json::Value = serde_json::from_str(&json).expect("the export is JSON");
+        let rows = table.as_array().expect("the export is an array");
+        let expected: Vec<&str> = rustel_pod_llm::presets()
+            .iter()
+            .map(|preset| preset.id)
+            .collect();
+        let ids: Vec<&str> = rows
+            .iter()
+            .map(|row| row["id"].as_str().expect("an id is text"))
+            .collect();
+        assert_eq!(ids, expected, "the picker order is the table's order");
+        for row in rows {
+            for field in ["label", "endpoint", "model", "note"] {
+                assert!(row[field].is_string(), "{field} is text: {row}");
+            }
+            assert!(row["needsKey"].is_boolean(), "needsKey is a flag: {row}");
+        }
+        let local = rows
+            .iter()
+            .find(|row| row["id"] == "lmstudio")
+            .expect("the local server is in the table");
+        assert_eq!(local["needsKey"], false, "a local server takes no key");
+        assert_eq!(local["model"], "", "its model is whatever is loaded");
     }
 }

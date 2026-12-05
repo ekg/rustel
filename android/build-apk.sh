@@ -76,9 +76,11 @@ for abi in "${ABIS[@]}"; do
         --manifest-path "$REPO_ROOT/Cargo.toml"
 done
 
-# 2. Clean staging.
+# 2. Clean staging. The class, dex and generated-source directories are
+#    cleared too: javac and the R.java generator only add files, so a class
+#    left from an earlier edit would otherwise be dexed again.
 STAGE="$OUT_DIR/stage"
-rm -rf "$STAGE"
+rm -rf "$STAGE" "$OUT_DIR/classes" "$OUT_DIR/dex" "$OUT_DIR/gen"
 mkdir -p "$STAGE/lib" "$OUT_DIR/classes" "$OUT_DIR/dex" "$OUT_DIR/gen"
 
 # 3. Resources and the manifest: aapt2 compiles and links them into the

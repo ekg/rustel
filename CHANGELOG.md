@@ -4,6 +4,8 @@
 
 - Studio: set up an llm provider from one settings row and paste the key once.
   The key is never shown again, and a provider on your own machine needs none.
+- Android: pick a provider from a list and paste its key once. The key stays
+  masked, and a provider on your own machine needs none.
 
 ## v0.1.13
 

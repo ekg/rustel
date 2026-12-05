@@ -7,9 +7,14 @@
     <string name="stop">Stop</string>
     <string name="status_idle">Ready.</string>
     <string name="diagnostics_idle">Diagnostics appear here after Evaluate.</string>
+    <string name="llm_provider_label">Provider</string>
     <string name="llm_endpoint_hint">LLM endpoint (base URL)</string>
     <string name="llm_model_hint">model</string>
-    <string name="llm_key_hint">API key</string>
+    <string name="llm_key_hint">API key (paste once)</string>
+    <string name="clear_key">Clear</string>
+    <string name="llm_key_set">set</string>
+    <string name="llm_key_not_set">not set</string>
+    <string name="llm_key_not_needed">no key needed</string>
     <string name="llm_prompt_hint">Ask a model to rewrite the score…</string>
     <string name="llm_full_reference">full reference</string>
     <string name="ask">Ask</string>
