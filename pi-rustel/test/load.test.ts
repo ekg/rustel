@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import factory from "../src/index.ts";
@@ -220,6 +220,41 @@ test("the check tool refuses honestly when the binary is missing", async () => {
   assert.equal(refused.isError, true);
   assert.match(refused.content[0].text, /could not run/);
   assert.match(refused.content[0].text, /\/nonexistent\/rustel/);
+});
+
+test("a leading ~ in a path argument resolves under the home directory", async () => {
+  const pi = stubPi();
+  await factory(pi as unknown as never);
+  const start = pi.tools.get("rustel_start");
+  const check = pi.tools.get("rustel_check");
+  assert.ok(start !== undefined && check !== undefined);
+
+  const missingSet = join(homedir(), "__pi_rustel_no_such_set__");
+  const refused = (await start.execute(
+    "id",
+    { set: "~/__pi_rustel_no_such_set__" },
+    undefined,
+    undefined,
+    { cwd: tmpdir() },
+  )) as { isError?: boolean; content: Array<{ type: string; text: string }> };
+  assert.equal(refused.isError, true);
+  assert.ok(
+    refused.content[0].text.includes(missingSet),
+    `the tilde is expanded, not taken as a folder name: ${refused.content[0].text}`,
+  );
+
+  const missingScore = join(homedir(), "__pi_rustel_no_such_score__.strudel");
+  const linted = (await check.execute(
+    "id",
+    { path: "~/__pi_rustel_no_such_score__.strudel" },
+    undefined,
+    undefined,
+    { cwd: tmpdir() },
+  )) as { content: Array<{ type: string; text: string }> };
+  assert.ok(
+    linted.content[0].text.includes(missingScore),
+    `the tilde is expanded for a lint path too: ${linted.content[0].text}`,
+  );
 });
 
 test("a start on a set folder that does not exist fails honestly", async () => {

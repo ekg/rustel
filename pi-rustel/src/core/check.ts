@@ -16,6 +16,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SCENE_EXTENSION } from "./rustel.ts";
 
+/** How long one lint may take before it is killed. The CLI itself waits up
+ * to 5 s per sample manifest, so this is generous but finite. */
+const CHECK_TIMEOUT_MS = 30_000;
+
 export type CheckOptions = {
   /** The rustel binary to run; the default is `rustel` from PATH. */
   binary?: string;
@@ -71,13 +75,20 @@ function runCheck(scorePath: string, options: CheckOptions): CheckOutcome {
   const binary = options.binary ?? "rustel";
   const result = spawnSync(binary, checkArgs(scorePath, options), {
     encoding: "utf8",
+    // The tool runs on the session's thread while a set may be playing, so a
+    // lint that hangs (a slow sample manifest fetch takes up to 5 s by
+    // itself) must give up rather than stall the stream reader.
+    timeout: CHECK_TIMEOUT_MS,
+    killSignal: "SIGKILL",
   });
   if (result.error !== undefined) {
     const code = (result.error as NodeJS.ErrnoException).code;
     throw new Error(
       code === "ENOENT"
         ? `the rustel binary could not run: ${binary} was not found on PATH; install rustel or pass binary`
-        : `the rustel binary could not run: ${binary} (${result.error.message})`,
+        : code === "ETIMEDOUT"
+          ? `the lint did not finish in ${CHECK_TIMEOUT_MS / 1_000} s: ${binary} check ${scorePath}`
+          : `the rustel binary could not run: ${binary} (${result.error.message})`,
     );
   }
   const stdout = (result.stdout ?? "").trim();

@@ -5,11 +5,11 @@ gives agents tools to live-code [Rustel](https://github.com/tzfm/rustel):
 play a set, rewrite the sounding score, and hear what the engine did with
 each save.
 
-The extension spawns `rustel play <first score of the set> --watch
---score-events --no-save-session` and parses the child's stderr. The
-`--watch` flag makes every save of the score file reload without restarting
-the audio stream; the engine's lint gate installs a good save and refuses a
-broken one, in which case the last good score keeps playing.
+The extension spawns `rustel play <the first score of the set, or the single
+score file> --watch --score-events --no-save-session` and parses the child's
+stderr. The `--watch` flag makes every save of the score file reload without
+restarting the audio stream; the engine's lint gate installs a good save and
+refuses a broken one, in which case the last good score keeps playing.
 
 ## Start here
 
@@ -34,8 +34,10 @@ rustel_update({ source: "..." })  // rewrite the sounding scene
 rustel_stop()                     // end the set
 ```
 
-`output: "silent"` runs with no audio device, which is the right choice on a
-machine with no speakers. `examples/hello/` in this package is such a set:
+A path argument may start with `~` (expanded to your home directory) and is
+then resolved against the session's working directory. `output: "silent"`
+runs with no audio device, which is the right choice on a machine with no
+speakers. `examples/hello/` in this package is such a set:
 two commented scenes using only built-in synths, so it plays as shipped -
 copy the folder somewhere writable and start it.
 
@@ -64,12 +66,12 @@ not move the code under a running session. `-e` (`--extension`) loads the
 package for one invocation and writes nothing. `pi list` shows what is
 configured and `pi remove <source>` removes it.
 
-A path in a settings file is **cwd-bound**: pi resolves it from the directory
-that holds that settings file, so a personal entry is stable everywhere while
-a project entry is not. `"../../rustel/pi-rustel"` in a project's
-`.pi/settings.json` works only for sessions started in that project, and is
-silently absent in every other directory. Use the personal file for tools
-that should follow you around.
+A relative path in a settings file resolves from the directory that holds
+that settings file, so a personal entry is stable everywhere while a project
+entry only exists for sessions that load that project.
+`"../../rustel/pi-rustel"` in a project's `.pi/settings.json` is read by
+sessions started in that project and silently absent in every other
+directory. Use the personal file for tools that should follow you around.
 
 A `git:` source names the repository, not the package inside it. This package
 is the `pi-rustel/` subdirectory of the Rust repository, so a `git:` install
@@ -77,9 +79,9 @@ points pi at that repository's root and loads no extension. Clone at the tag
 and install the directory, as above.
 
 Install **one** copy. Two copies pi does not recognize as the same package (a
-checkout and a clone, say) register the same six tool names twice, and pi
-refuses the duplicate (`Tool "rustel_start" is already registered`) rather
-than picking one.
+checkout and a clone, say) both load: pi reports `Tool "rustel_start"
+conflicts with <path>` and load order decides which copy answers, so the copy
+you just edited can be silently shadowed.
 
 The `rustel` binary must be on `PATH`, or pass `binary` to `rustel_start`
 (for example `~/.cargo/bin/rustel`). The extension has no npm dependencies.
@@ -174,7 +176,7 @@ A message that should start a turn is the user's call, not the set's.
 ## Process hygiene
 
 At most one rustel child exists per extension instance, and starting a
-second set is refused while one runs. The four tools are registered with
+second set is refused while one runs. The six tools are registered with
 pi's sequential execution mode, so calls in one assistant message run one
 at a time and cannot race the single child. The child is stopped by the
 `session_shutdown` handler when the session ends, so a set never outlives

@@ -48,6 +48,6 @@ A minimal scene, built-in synths only, so it plays with no samples and no networ
 ${MINIMAL_SCORE}
 Example set to copy: ${EXAMPLES_DIR} (two commented scenes, both play).
 Look names up with "rustel doc <name>"; "rustel reference --llm" is the whole language, "rustel --help" the commands.
-A score cannot read the filesystem: a local sample bank needs sampleRoots (or a prebake) on rustel_start, never a path in the score.
+A score cannot read the filesystem: a local sample bank needs sampleRoots (or a prebake plus allowLocalSamples) on rustel_start, never a path in the score.
 rustel_check lints a score without touching the sounding one; lint before rustel_update overwrites it.
 rustel_stop ends a set once the change you asked for is in.`;

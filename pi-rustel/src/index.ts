@@ -7,13 +7,14 @@
  * session ends. The spawn/parse/lifecycle core in ./core/ has no pi imports,
  * so another host could lift it unchanged.
  *
- * Install: a `packages` entry in `.pi/settings.json` (for example
- * `"../../rustel/pi-rustel"`, which resolves against that project's working
+ * Install: a `packages` entry in a settings file (for example
+ * `"../../rustel/pi-rustel"`, which resolves from that project's `.pi/`
  * directory), or run `pi -e pi-rustel/src/index.ts` for a quick test.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   RustelProcess,
   type RustelStatus,
@@ -334,8 +335,6 @@ const IDLE_STATUS = [
   "`rustel doc <name>` is the reference for any name a score uses; `rustel reference --llm` covers the whole language.",
 ].join("\n");
 
-/** Strip the @ prefix some models add to path arguments, and resolve against
- * the session's working directory. */
 /** The sentence a scan's report turns into, for a tool result line. */
 function describeSamples(report: SampleReport | null): string {
   if (report === null) {
@@ -357,13 +356,30 @@ function describeSamples(report: SampleReport | null): string {
   return `\n${parts.join("; ")}`;
 }
 
-function resolveSetPath(cwd: string | undefined, rawSet: string): string {
-  return resolve(cwd ?? process.cwd(), stripAt(rawSet));
-}
-
 /** A leading `@` marks a path the caller means literally, not a mention. */
 function stripAt(raw: string): string {
   return raw.startsWith("@") ? raw.slice(1) : raw;
+}
+
+/** Expand a leading `~` to the home directory. Callers write `~/sets/house`
+ * and `path.resolve` would otherwise take the tilde as a folder name. */
+function expandHome(rawPath: string): string {
+  if (rawPath === "~") {
+    return homedir();
+  }
+  return rawPath.startsWith("~/") ? join(homedir(), rawPath.slice(2)) : rawPath;
+}
+
+/** A path argument: without its `@`, with `~` expanded, resolved against the
+ * session's working directory. */
+function resolvePath(cwd: string | undefined, rawPath: string): string {
+  return resolve(cwd ?? process.cwd(), expandHome(stripAt(rawPath)));
+}
+
+/** A binary argument: `~` expanded and `@` stripped, but never resolved, so a
+ * bare `rustel` stays a PATH lookup. */
+function binaryPath(raw: string | undefined): string | undefined {
+  return raw === undefined ? undefined : expandHome(stripAt(raw));
 }
 
 export default function rustelExtension(pi: ExtensionAPI): void {
@@ -440,7 +456,7 @@ export default function rustelExtension(pi: ExtensionAPI): void {
     executionMode: "sequential",
     label: "Play a Rustel set",
     description:
-      "Play a Rustel set live: spawns `rustel play <score> --watch --score-events` on a set folder (a folder of songs whose .strudel files are scenes, each a complete score; the first plays) or on a single score file, so later rustel_update saves reload the sounding score without restarting audio. Resolves when the opening scene is sounding.",
+      "Play a Rustel set live: spawns `rustel play <score> --watch --score-events --no-save-session` (plus `--output`, `--allow-local-samples` and `--prebake` when you pass them) on a set folder (a folder of songs whose .strudel files are scenes, each a complete score; the first plays) or on a single score file, so later rustel_update saves reload the sounding score without restarting audio. Resolves when the opening scene is sounding.",
     promptSnippet:
       "Play a Rustel set live and follow score edits with rustel_update",
     promptGuidelines: [
@@ -457,17 +473,17 @@ export default function rustelExtension(pi: ExtensionAPI): void {
           isError: true,
         };
       }
-      const setPath = resolveSetPath(ctx?.cwd, params.set);
+      const setPath = resolvePath(ctx?.cwd, params.set);
       const cwd = ctx?.cwd ?? process.cwd();
       const resolveAll = (paths: string[] | undefined): string[] =>
-        (paths ?? []).map((path: string) => resolve(cwd, stripAt(path)));
+        (paths ?? []).map((path: string) => resolvePath(cwd, path));
       const set = new RustelProcess();
       try {
         await set.start(setPath, {
-          binary: params.binary,
+          binary: binaryPath(params.binary),
           output: params.output,
           allowLocalSamples: resolveAll(params.allowLocalSamples),
-          prebake: params.prebake === undefined ? undefined : resolve(cwd, stripAt(params.prebake)),
+          prebake: params.prebake === undefined ? undefined : resolvePath(cwd, params.prebake),
           sampleRoots: resolveAll(params.sampleRoots),
           samplePacks: params.samplePacks,
         });
@@ -573,15 +589,15 @@ export default function rustelExtension(pi: ExtensionAPI): void {
       const source = typeof params.source === "string" ? params.source : undefined;
       const path = typeof params.path === "string" ? params.path : undefined;
       const cwd = ctx?.cwd ?? process.cwd();
-      const options: CheckOptions = { binary: params.binary };
+      const options: CheckOptions = { binary: binaryPath(params.binary) };
       if (params.allowLocalSamples !== undefined) {
-        options.allowLocalSamples = resolve(cwd, stripAt(params.allowLocalSamples));
+        options.allowLocalSamples = resolvePath(cwd, params.allowLocalSamples);
       }
       const lint: (() => CheckOutcome) | null =
         source !== undefined && path === undefined
           ? () => checkScoreSource(source, options)
           : path !== undefined && source === undefined
-            ? () => checkScoreFile(resolve(cwd, stripAt(path)), options)
+            ? () => checkScoreFile(resolvePath(cwd, path), options)
             : null;
       if (lint === null) {
         return {
