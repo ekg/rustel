@@ -59,7 +59,7 @@ pi -e ~/src/rustel/pi-rustel          # one run, no settings written
 
 `pi install` writes a `packages` entry to `~/.pi/agent/settings.json`; `-l`
 (`--local`) writes it to the project's `.pi/settings.json` instead, and pi
-loads project packages only after project trust is granted. The personal
+loads project packages only after project trust is granted - and a run started with `--no-approve` skips exactly that, so a project-installed extension silently does not load (a personal install is unaffected). If the tools are missing in a guarded session, that flag is why. The personal
 entry applies in every directory, the project one only in its own. Pin the
 checkout to a tag or commit (`--branch v0.1.13`) so a later `pi update` does
 not move the code under a running session. `-e` (`--extension`) loads the
