@@ -622,10 +622,10 @@ export default function rustelExtension(pi: ExtensionAPI): void {
     executionMode: "sequential",
     label: "Stop the Rustel set",
     description:
-      "Stop the sounding set: one SIGINT stops playback and lets the tail ring out, a second SIGINT skips the wait, and the child is killed only if it ignores both.",
+      "Stop the sounding set: one SIGINT stops playback and lets the tail ring out, a second SIGINT skips the wait, and the child is killed only if it ignores both. A set left running keeps the audio output until the session ends.",
     promptSnippet: "Stop the live Rustel set started by rustel_start",
     promptGuidelines: [
-      "Use rustel_stop when the set should end; it also runs on session shutdown, so a set never outlives the session.",
+      "Use rustel_stop when the change the user asked for is in and you are done with the set; a set left running keeps the audio output, and it stops only when the session ends.",
     ],
     parameters: NO_PARAMS,
     async execute() {

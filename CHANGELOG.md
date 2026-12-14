@@ -6,6 +6,10 @@
   The key is never shown again, and a provider on your own machine needs none.
 - Android: pick a provider from a list and paste its key once. The key stays
   masked, and a provider on your own machine needs none.
+- pi-rustel: `pi install` is the documented route (personal, `-l`, and `-e`
+  are spelled out), the package ships a commented `examples/hello/` set that
+  the README and the injected crib both point at, and a cold session is told
+  to stop the set when the change it was asked for is in.
 
 ## v0.1.13
 

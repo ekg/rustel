@@ -1,8 +1,9 @@
 # pi-rustel
 
 A [pi](https://github.com/earendil-works/pi-coding-agent) extension that
-gives agents tools to live-code [Rustel](../README.md): play a set, rewrite
-the sounding score, and hear what the engine did with each save.
+gives agents tools to live-code [Rustel](https://github.com/tzfm/rustel):
+play a set, rewrite the sounding score, and hear what the engine did with
+each save.
 
 The extension spawns `rustel play <first score of the set> --watch
 --score-events --no-save-session` and parses the child's stderr. The
@@ -10,14 +11,75 @@ The extension spawns `rustel play <first score of the set> --watch
 the audio stream; the engine's lint gate installs a good save and refuses a
 broken one, in which case the last good score keeps playing.
 
+## Start here
+
+A score is a plain text file. Four lines are enough to hear something:
+
+```js
+setcpm(100 / 4)                          // 100 bpm in 4/4: one cycle per bar
+$: note("c2*4").s("sawtooth").lpf(600)   // bass, one note per beat
+$: note("c4 eb4 g4 bb4").s("triangle")   // chord tones, one per beat
+$: s("white*8").gain(0.05).hpf(6000)     // noise hat, built in
+```
+
+Two or more of those files in one folder make a **set** (the folder is the
+set; each `.strudel` file is one **scene**, a complete song). Then, from a
+session with the extension loaded:
+
+```js
+rustel_check({ source: "..." })   // lint without touching a set
+rustel_start({ set: "~/sets/hello", output: "silent" })  // the folder
+rustel_start({ set: "~/sets/hello/00-hello.strudel" })   // one score file
+rustel_update({ source: "..." })  // rewrite the sounding scene
+rustel_stop()                     // end the set
+```
+
+`output: "silent"` runs with no audio device, which is the right choice on a
+machine with no speakers. `examples/hello/` in this package is such a set:
+two commented scenes using only built-in synths, so it plays as shipped -
+copy the folder somewhere writable and start it.
+
+When a score uses a name you do not know, ask the binary: `rustel doc <name>`
+documents one name, `rustel reference --llm` the whole language, and
+`rustel --help` the commands.
+
 ## Install
 
-Copy or link this folder into `~/.pi/agent/extensions/` (or a project's
-`.pi/extensions/`), or point pi at the entry for a quick test:
+The extension is the `pi-rustel/` directory of the Rustel repository, so the
+supported route is to install that directory as a pi package:
 
 ```sh
-pi -e pi-rustel/src/index.ts
+git clone --branch v0.1.13 https://github.com/tzfm/rustel ~/src/rustel
+pi install ~/src/rustel/pi-rustel     # personal: ~/.pi/agent/settings.json
+pi install -l ~/src/rustel/pi-rustel  # project: .pi/settings.json
+pi -e ~/src/rustel/pi-rustel          # one run, no settings written
 ```
+
+`pi install` writes a `packages` entry to `~/.pi/agent/settings.json`; `-l`
+(`--local`) writes it to the project's `.pi/settings.json` instead, and pi
+loads project packages only after project trust is granted. The personal
+entry applies in every directory, the project one only in its own. Pin the
+checkout to a tag or commit (`--branch v0.1.13`) so a later `pi update` does
+not move the code under a running session. `-e` (`--extension`) loads the
+package for one invocation and writes nothing. `pi list` shows what is
+configured and `pi remove <source>` removes it.
+
+A path in a settings file is **cwd-bound**: pi resolves it from the directory
+that holds that settings file, so a personal entry is stable everywhere while
+a project entry is not. `"../../rustel/pi-rustel"` in a project's
+`.pi/settings.json` works only for sessions started in that project, and is
+silently absent in every other directory. Use the personal file for tools
+that should follow you around.
+
+A `git:` source names the repository, not the package inside it. This package
+is the `pi-rustel/` subdirectory of the Rust repository, so a `git:` install
+points pi at that repository's root and loads no extension. Clone at the tag
+and install the directory, as above.
+
+Install **one** copy. Two copies pi does not recognize as the same package (a
+checkout and a clone, say) register the same six tool names twice, and pi
+refuses the duplicate (`Tool "rustel_start" is already registered`) rather
+than picking one.
 
 The `rustel` binary must be on `PATH`, or pass `binary` to `rustel_start`
 (for example `~/.cargo/bin/rustel`). The extension has no npm dependencies.
@@ -35,11 +97,14 @@ The `rustel` binary must be on `PATH`, or pass `binary` to `rustel_start`
 
 Before a run starts, the extension also adds one `rustel` section to the
 system prompt (`before_agent_start`): what a set, a scene and a save index
-are, a six-line playable score that uses built-in synths only, `rustel doc
-<name>` and `rustel reference --llm` as the lookup path, the rule that a
-score cannot read the filesystem, and `rustel_check` as the lint before a
-save. Pi records prompt sections and diffs them, so the crib is patched in
-once rather than re-sent as a message every run.
+are, a six-line playable score that uses built-in synths only, the shipped
+`examples/hello/` set to copy, `rustel doc <name>` and `rustel reference
+--llm` as the lookup path, the rule that a score cannot read the filesystem,
+and `rustel_check` as the lint before a save. Pi records prompt sections and
+diffs them, so the crib is patched in once rather than re-sent as a message
+every run. The crib names the shipped example set by absolute path
+(`EXAMPLES_DIR`, derived from the module URL), so a cold session can copy it
+without knowing where the package was installed.
 
 ## Sample banks
 

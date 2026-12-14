@@ -7,7 +7,15 @@
  * `message` would be appended to the transcript on every run.
  */
 
+import { fileURLToPath } from "node:url";
+
 import { SCENE_EXTENSION } from "./core/rustel.ts";
+
+/** The shipped example set, named in the crib by absolute path so a cold
+ * session can copy it without knowing where the package was installed. */
+export const EXAMPLES_DIR = fileURLToPath(
+  new URL("../examples/hello", import.meta.url),
+);
 
 /** Tag of the injected section; Pi wraps it in `<rustel>…</rustel>`. */
 export const CRIB_TAG = "rustel";
@@ -38,6 +46,8 @@ save of the watched scene is a save index, and the newest good save is the sound
 rustel_start takes a set folder (its scenes are the songs) or a single .${SCORE_EXTENSIONS.join("/")} score file.
 A minimal scene, built-in synths only, so it plays with no samples and no network:
 ${MINIMAL_SCORE}
-Look names up with "rustel doc <name>"; "rustel reference --llm" is the whole language and "rustel --help" the commands.
-A score cannot read the filesystem, so a local sample bank needs sampleRoots (or a prebake) on rustel_start, never a path inside the score.
-rustel_check lints a score without touching the sounding one; lint before rustel_update overwrites it.`;
+Example set to copy: ${EXAMPLES_DIR} (two commented scenes, both play).
+Look names up with "rustel doc <name>"; "rustel reference --llm" is the whole language, "rustel --help" the commands.
+A score cannot read the filesystem: a local sample bank needs sampleRoots (or a prebake) on rustel_start, never a path in the score.
+rustel_check lints a score without touching the sounding one; lint before rustel_update overwrites it.
+rustel_stop ends a set once the change you asked for is in.`;

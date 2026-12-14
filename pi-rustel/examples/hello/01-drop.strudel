@@ -1,0 +1,14 @@
+// Scene 01-drop: a second scene in the same set.
+//
+// Same rules as 00-hello.strudel, with more movement: sixteen noise hats,
+// a two-chord alternation and a slower lead. A scene is a whole song, so
+// switching scenes switches everything - there is no shared track state.
+//
+// Try it with rustel_update: copy this whole file over the sounding scene.
+setcpm(100 / 4)
+
+$: note("c2*8").s("sawtooth").lpf(350).gain(0.9)          // driving bass
+$: note("[c4 eb4 g4 bb4] ~ [c4 f4 a4 c5] ~")              // chords alternate
+  .s("triangle").room(0.5).gain(0.6)
+$: s("white*16").gain(0.04).hpf(7000)                     // hat doubles up
+$: note("g5 ~ eb5 ~ c5 ~ bb4 ~").s("sine").slow(2)        // half-time lead

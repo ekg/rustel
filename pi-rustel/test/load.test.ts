@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import factory from "../src/index.ts";
-import { CRIB, CRIB_LIMIT, CRIB_TAG, MINIMAL_SCORE } from "../src/crib.ts";
+import { CRIB, CRIB_LIMIT, CRIB_TAG, EXAMPLES_DIR, MINIMAL_SCORE } from "../src/crib.ts";
 
 type RegisteredTool = {
   name: string;
@@ -124,7 +124,9 @@ test("the crib is one diffed section under the cap, with the minimal score", asy
   assert.match(crib, /rustel reference --llm/);
   assert.match(crib, /save index/);
   assert.match(crib, /cannot read the filesystem/);
+  assert.ok(crib.includes(EXAMPLES_DIR), "the shipped example set is named by path");
   assert.match(crib, /rustel_check/);
+  assert.match(crib, /rustel_stop/);
 });
 
 /** A stand-in for `rustel play`: it narrates the argv it was given and

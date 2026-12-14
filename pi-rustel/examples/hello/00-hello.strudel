@@ -1,0 +1,14 @@
+// Scene 00-hello: the smallest playable Rustel score.
+//
+// A set is a folder of scenes; each .strudel file here is one scene (a
+// complete score). This one uses built-in synths and noise only, so it plays
+// with no sample pack, no network and no filesystem access.
+//
+// `$:` starts one track. The pattern after it is that track's whole part.
+// Notes are letter + octave (c4, eb4, f#5); `~` is a rest and `*4` repeats.
+setcpm(100 / 4)                          // 100 bpm in 4/4: one cycle per bar
+
+$: note("c2*4").s("sawtooth").lpf(600)   // bass, one note per beat
+$: note("c4 eb4 g4 bb4").s("triangle")   // chord tones, one per beat
+$: s("white*8").gain(0.05).hpf(6000)     // noise hat, quiet and high
+$: note("c5 ~ ~ eb5").s("square").room(0.4).gain(0.4)  // a sparse lead

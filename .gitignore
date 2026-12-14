@@ -40,4 +40,6 @@ crates/runtime/tests/e2e/golden/*.actual
 !crates/runtime/examples/songs/*.strudel
 # Include curated built-in extension prebake assets.
 !crates/ext/assets/*.strudel
+# Include the example set the pi extension ships.
+!pi-rustel/examples/**/*.strudel
 rustel-set.json

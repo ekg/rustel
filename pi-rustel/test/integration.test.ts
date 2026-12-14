@@ -17,7 +17,9 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { RustelProcess } from "../src/core/rustel.ts";
+import { fileURLToPath } from "node:url";
+import { RustelProcess, SCENE_EXTENSION } from "../src/core/rustel.ts";
+import { checkScoreFile } from "../src/core/check.ts";
 import { prebakeSource, scanSampleRoot, writePrebake } from "../src/core/samples.ts";
 import { MINIMAL_SCORE } from "../src/crib.ts";
 import factory from "../src/index.ts";
@@ -439,6 +441,26 @@ test(
       await live.stop();
       rmSync(setPath, { recursive: true, force: true });
       rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "the shipped example set lints clean, one scene at a time",
+  { skip: skipWhenAbsent },
+  () => {
+    const examples = fileURLToPath(new URL("../examples/hello", import.meta.url));
+    const scenes = readdirSync(examples)
+      .filter((name) => name.endsWith(`.${SCENE_EXTENSION}`))
+      .sort();
+    assert.deepEqual(
+      scenes,
+      ["00-hello.strudel", "01-drop.strudel"],
+      "the example set ships the two scenes the README names",
+    );
+    for (const scene of scenes) {
+      const outcome = checkScoreFile(join(examples, scene), { binary: BINARY as string });
+      assert.equal(outcome.ok, true, `${scene}: ${outcome.findings}`);
     }
   },
 );
