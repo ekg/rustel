@@ -181,6 +181,29 @@ export function playArgs(scorePath: string, options: StartOptions = {}): string[
 }
 
 /**
+ * The score a `set` path plays. A single score file plays as itself - the
+ * CLI's own `rustel play <file>` form - and a set folder plays its first
+ * scene.
+ */
+export function scoreForSetPath(setPath: string): string {
+  let stats;
+  try {
+    stats = statSync(setPath);
+  } catch {
+    throw new Error(`the set path does not exist: ${setPath}`);
+  }
+  if (stats.isFile()) {
+    return setPath;
+  }
+  if (!stats.isDirectory()) {
+    throw new Error(
+      `a set is a folder of .${SCENE_EXTENSION} scenes or a single score file; this path is neither: ${setPath}`,
+    );
+  }
+  return firstScoreOfSet(setPath);
+}
+
+/**
  * The first `.strudel` score of a set folder, in the order the studio opens
  * scenes: file name, case-insensitive (crates/studio/src/scenes.rs,
  * `open_folder`).
@@ -194,7 +217,7 @@ export function firstScoreOfSet(setPath: string): string {
   }
   if (!stats.isDirectory()) {
     throw new Error(
-      `a set is a folder of .${SCENE_EXTENSION} scores; this path is not a folder: ${setPath}`,
+      `a set is a folder of .${SCENE_EXTENSION} scenes; this path is not a folder: ${setPath}`,
     );
   }
   const scores = readdirSync(setPath, { withFileTypes: true })
@@ -330,15 +353,16 @@ export class RustelProcess {
 
   /**
    * Spawn the set and wait for its opening `score_active` line, so a caller
-   * that gets a resolved promise knows the set is really playing. Throws
-   * when the set folder holds no score, the binary cannot run, or the child
-   * dies before the opening line.
+   * that gets a resolved promise knows the set is really playing. `setPath`
+   * is a set folder or a single score file. Throws when the folder holds no
+   * score, the path is neither, the binary cannot run, or the child dies
+   * before the opening line.
    */
   async start(setPath: string, options: StartOptions = {}): Promise<void> {
     if (this.running) {
       throw new Error("this instance already runs a set; stop it before starting another");
     }
-    this.scorePath = firstScoreOfSet(setPath);
+    this.scorePath = scoreForSetPath(setPath);
     this.setPath = setPath;
     this.binary = options.binary ?? "rustel";
     this.ring.clear();

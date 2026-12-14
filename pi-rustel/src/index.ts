@@ -1,13 +1,15 @@
 /**
  * pi-rustel: a pi extension that gives agents tools to live-code Rustel.
  *
- * This file is the thin pi-facing layer: it registers the five `rustel_*`
- * tools, turns the core's stream events into session context messages, and
- * stops the child when the session ends. The spawn/parse/lifecycle core in
- * ./core/ has no pi imports, so another host could lift it unchanged.
+ * This file is the thin pi-facing layer: it registers the six `rustel_*`
+ * tools, turns the core's stream events into session context messages, adds
+ * the one-page crib to the system prompt, and stops the child when the
+ * session ends. The spawn/parse/lifecycle core in ./core/ has no pi imports,
+ * so another host could lift it unchanged.
  *
- * Install: copy or link this folder into `~/.pi/agent/extensions/`, or run
- * `pi -e pi-rustel/src/index.ts` for a quick test.
+ * Install: a `packages` entry in `.pi/settings.json` (for example
+ * `"../../rustel/pi-rustel"`, which resolves against that project's working
+ * directory), or run `pi -e pi-rustel/src/index.ts` for a quick test.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -19,6 +21,13 @@ import {
   type UpdateOutcome,
   type SampleReport,
 } from "./core/rustel.ts";
+import {
+  checkScoreFile,
+  checkScoreSource,
+  type CheckOptions,
+  type CheckOutcome,
+} from "./core/check.ts";
+import { CRIB, CRIB_TAG } from "./crib.ts";
 import type { RustelEvent } from "./core/events.ts";
 
 /** Messages pushed into the session context are coalesced to at most one
@@ -234,7 +243,7 @@ const START_PARAMS = {
     set: {
       type: "string",
       description:
-        "Path of the set folder to play; its .strudel files are the set's scenes and the first one is played",
+        "A set folder (its .strudel files are scenes, complete scores; the first plays) or a single .strudel/.rustel score file (that file plays)",
     },
     binary: {
       type: "string",
@@ -249,18 +258,18 @@ const START_PARAMS = {
       type: "array",
       items: { type: "string" },
       description:
-        "Folders a prebake's samples('local:...') may read; each becomes one --allow-local-samples grant. Paths resolve against the working directory",
+        "Folders a score's samples('local:...') may read once granted; each becomes one --allow-local-samples grant. A score cannot read the filesystem on its own, so a local bank needs the grant here. Paths resolve against the working directory",
     },
     prebake: {
       type: "string",
       description:
-        "Setup script evaluated before the score, where sample banks may be declared with samples('local:pack'). Paths resolve against the working directory",
+        "Setup script run before the score on the same heap, where sample banks may be declared with samples('local:pack'). Paths resolve against the working directory",
     },
     sampleRoots: {
       type: "array",
       items: { type: "string" },
       description:
-        "Folders to scan for sample banks. The extension writes a prebake naming each pack folder and grants every root, so a score plays those banks with no samples() call of its own. Packs above the engine's 2047-file per-source ceiling are skipped and reported",
+        "Folders to scan for sample banks (a bank is a folder of audio files a score names by pack). The extension writes a prebake naming each pack folder and grants every root, so a score plays those banks with no samples() call of its own. Packs above the engine's 2047-file per-source ceiling are skipped and reported",
     },
     samplePacks: {
       type: "array",
@@ -270,6 +279,31 @@ const START_PARAMS = {
     },
   },
   required: ["set"],
+  additionalProperties: false,
+} as const;
+
+const CHECK_PARAMS = {
+  type: "object",
+  properties: {
+    source: {
+      type: "string",
+      description:
+        "Score source to lint; it is written to a temporary file, so no set's score is created or touched",
+    },
+    path: {
+      type: "string",
+      description: "Path of a score file to lint, instead of source; the file is read, never written",
+    },
+    binary: {
+      type: "string",
+      description: "rustel binary to run; default `rustel` from PATH",
+    },
+    allowLocalSamples: {
+      type: "string",
+      description:
+        "One folder a grant lets the score's samples('local:...') read; `rustel check` takes a single --allow-local-samples root, and without it a local bank is reported as refused",
+    },
+  },
   additionalProperties: false,
 } as const;
 
@@ -291,6 +325,14 @@ const NO_PARAMS = {
   properties: {},
   additionalProperties: false,
 } as const;
+
+/** What `rustel_status` says before any set ran: the entry path, that the
+ * extension is loaded, and where the language is documented. */
+const IDLE_STATUS = [
+  "no set has run in this session; the pi-rustel extension is loaded.",
+  "Start one with rustel_start: `set` is a set folder (its .strudel files are scenes, the first plays) or a single .strudel/.rustel score file.",
+  "`rustel doc <name>` is the reference for any name a score uses; `rustel reference --llm` covers the whole language.",
+].join("\n");
 
 /** Strip the @ prefix some models add to path arguments, and resolve against
  * the session's working directory. */
@@ -369,6 +411,18 @@ export default function rustelExtension(pi: ExtensionAPI): void {
       : null;
   });
 
+  // A section of the system prompt, not a message: Pi keeps the sections in
+  // the transcript, diffs them against what the model already has, and
+  // patches only the changed one - so the crib costs nothing after its first
+  // run. A returned message would be appended to the transcript every run.
+  pi.on("before_agent_start", (event) => {
+    const options = event.systemPromptOptions;
+    if (options === undefined) {
+      return;
+    }
+    options.sections = { ...options.sections, [CRIB_TAG]: CRIB };
+  });
+
   // Idempotent: stop() reports "not-running" when there is nothing to stop.
   pi.on("session_shutdown", async () => {
     await live?.stop();
@@ -379,18 +433,19 @@ export default function rustelExtension(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "rustel_start",
-    // The four tools share one rustel child and the session's single
+    // The six tools share one rustel child and the session's single
     // `live`, so they must run one at a time; pi's default is parallel
     // execution, which would let two starts race past `ensureNotRunning`
     // and orphan the first child.
     executionMode: "sequential",
     label: "Play a Rustel set",
     description:
-      "Play a Rustel set live: spawns `rustel play <first score of the set> --watch --score-events` so later rustel_update calls reload the sounding score without restarting audio. Resolves when the opening score is sounding.",
+      "Play a Rustel set live: spawns `rustel play <score> --watch --score-events` on a set folder (a folder of songs whose .strudel files are scenes, each a complete score; the first plays) or on a single score file, so later rustel_update saves reload the sounding score without restarting audio. Resolves when the opening scene is sounding.",
     promptSnippet:
       "Play a Rustel set live and follow score edits with rustel_update",
     promptGuidelines: [
-      "Use rustel_start to play a Rustel set folder, then rustel_update to rewrite the sounding score; do not spawn rustel through bash when these tools are available.",
+      "Use rustel_start to play a Rustel set - a set folder (its .strudel files are scenes, complete scores; the first plays) or a single score file - then rustel_update to rewrite the sounding score; do not spawn rustel through bash when these tools are available.",
+      "Reach for rustel_check to lint a score before starting a set, and for `rustel doc <name>` when a score uses a name you do not know.",
     ],
     parameters: START_PARAMS,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -459,11 +514,15 @@ export default function rustelExtension(pi: ExtensionAPI): void {
         status.active?.decodeError === undefined
           ? `save ${status.active?.index} is sounding:\n${status.active?.source}`
           : `save ${status.active?.index} is sounding, but its source could not be decoded (${status.active?.decodeError})`;
+      const playing =
+        status.scorePath === status.setPath
+          ? `playing the score file ${status.scorePath}`
+          : `playing ${status.scorePath} from set ${status.setPath}`;
       return {
         content: [
           {
             type: "text",
-            text: `playing ${status.scorePath} from set ${status.setPath} (pid ${status.pid}).\n${first}${describeSamples(set.sampleReport())}`,
+            text: `${playing} (pid ${status.pid}).\n${first}${describeSamples(set.sampleReport())}`,
           },
         ],
         details: { status, samples: set.sampleReport() },
@@ -476,10 +535,10 @@ export default function rustelExtension(pi: ExtensionAPI): void {
     executionMode: "sequential",
     label: "Rewrite the sounding score",
     description:
-      "Write a new score to the watched file. The engine lints it: an installed save becomes the sounding score, a broken one is refused and the last good score keeps playing. Returns the verdict.",
+      "Write a new score to the watched scene file and report the engine's verdict: the save index (each save of the watched scene is one) that is now sounding, or the refusal reason, in which case the last good score keeps playing.",
     promptSnippet: "Rewrite the sounding Rustel score and report the verdict",
     promptGuidelines: [
-      "Use rustel_update with the complete new score source; a broken score is refused and the previous score keeps playing, so fix the reported reason and try again.",
+      "Use rustel_update with the complete new score source; a broken score is refused and the sounding score keeps playing, so fix the reported reason and try again, or lint the candidate with rustel_check first.",
     ],
     parameters: UPDATE_PARAMS,
     async execute(_toolCallId, params) {
@@ -500,11 +559,70 @@ export default function rustelExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    name: "rustel_check",
+    executionMode: "sequential",
+    label: "Lint a Rustel score",
+    description:
+      "Lint a score with `rustel check` without touching any set: syntax, mini-notation, and the names it uses (scales, notes, chords, sounds, banks). Give source (written to a temporary file) or path (a score file, read only). Works with no set running, and a sounding set keeps playing whatever it says.",
+    promptSnippet: "Lint a score without touching the sounding set",
+    promptGuidelines: [
+      "Use rustel_check to lint a score before rustel_update overwrites the sounding one; it needs no set running and never writes a score file.",
+    ],
+    parameters: CHECK_PARAMS,
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const source = typeof params.source === "string" ? params.source : undefined;
+      const path = typeof params.path === "string" ? params.path : undefined;
+      const cwd = ctx?.cwd ?? process.cwd();
+      const options: CheckOptions = { binary: params.binary };
+      if (params.allowLocalSamples !== undefined) {
+        options.allowLocalSamples = resolve(cwd, stripAt(params.allowLocalSamples));
+      }
+      const lint: (() => CheckOutcome) | null =
+        source !== undefined && path === undefined
+          ? () => checkScoreSource(source, options)
+          : path !== undefined && source === undefined
+            ? () => checkScoreFile(resolve(cwd, stripAt(path)), options)
+            : null;
+      if (lint === null) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "give exactly one of source (the score text) or path (a score file) to lint",
+            },
+          ],
+          details: { outcome: "invalid-arguments" },
+          isError: true,
+        };
+      }
+      let outcome: CheckOutcome;
+      try {
+        outcome = lint();
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: String(error) }],
+          details: { outcome: "check-failed" },
+          isError: true,
+        };
+      }
+      const what =
+        source === undefined ? outcome.scorePath : "the given score source";
+      const verdict = outcome.ok
+        ? `${what} lints clean; nothing that was sounding was touched.`
+        : `${what} has findings; nothing that was sounding was touched.`;
+      return {
+        content: [{ type: "text", text: `${verdict}\n${outcome.findings}` }],
+        details: { outcome: outcome.ok ? "clean" : "findings", check: outcome },
+      };
+    },
+  });
+
+  pi.registerTool({
     name: "rustel_stop",
     executionMode: "sequential",
     label: "Stop the Rustel set",
     description:
-      "Stop the live set: one SIGINT stops playback and lets the tail ring out, a second SIGINT skips the wait, and the child is killed only if it ignores both.",
+      "Stop the sounding set: one SIGINT stops playback and lets the tail ring out, a second SIGINT skips the wait, and the child is killed only if it ignores both.",
     promptSnippet: "Stop the live Rustel set started by rustel_start",
     promptGuidelines: [
       "Use rustel_stop when the set should end; it also runs on session shutdown, so a set never outlives the session.",
@@ -533,7 +651,7 @@ export default function rustelExtension(pi: ExtensionAPI): void {
     executionMode: "sequential",
     label: "Report the live Rustel set",
     description:
-      "Report the live set: whether it runs, the sounding score's decoded source and save index, recent errors, and a bounded ring of recent stream events.",
+      "Report the live set: whether it runs, the sounding score (the newest save that installed) with its decoded source and save index, recent errors, and a bounded ring of recent stream events.",
     promptSnippet: "Report the live Rustel set and its recent events",
     promptGuidelines: [
       "Use rustel_status to check the set instead of polling files or processes.",
@@ -547,7 +665,7 @@ export default function rustelExtension(pi: ExtensionAPI): void {
             type: "text",
             text:
               status === null
-                ? "no set was ever started in this session"
+                ? IDLE_STATUS
                 : renderStatus(status),
           },
         ],
@@ -561,7 +679,7 @@ export default function rustelExtension(pi: ExtensionAPI): void {
     executionMode: "sequential",
     label: "Re-read the sample folders",
     description:
-      "Re-scan the sampleRoots this set was started with and rewrite the prebake it runs, so a pack that appeared in a root joins the playing set without stopping audio. Reports the banks registered, any pack over the engine's 2047-file per-source limit, and any symlinked folder not followed.",
+      "Re-scan the sampleRoots this set was started with and rewrite the prebake (the setup script run before the score) it runs, so a pack that appeared in a root becomes a bank on the playing set without stopping audio. Reports the banks registered, any pack over the engine's 2047-file per-source limit, and any symlinked folder not followed.",
     promptSnippet: "Pull newly added sample packs into the running set",
     promptGuidelines: [
       "Use rustel_samples after adding a sample pack, instead of restarting the set.",

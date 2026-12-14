@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { BoundedLog } from "../src/core/bounded.ts";
-import { firstScoreOfSet, verdictFrom, writeScoreFile, RustelProcess } from "../src/core/rustel.ts";
+import { firstScoreOfSet, playArgs, scoreForSetPath, verdictFrom, writeScoreFile, RustelProcess } from "../src/core/rustel.ts";
 
 function tempSet(): string {
   return mkdtempSync(join(tmpdir(), "pi-rustel-test-"));
@@ -39,6 +39,43 @@ test("a set without scenes, a missing folder and a file are refused", () => {
   } finally {
     rmSync(set, { recursive: true, force: true });
   }
+});
+
+test("a single score file is the score of its own set and is passed as the play target", () => {
+  const dir = tempSet();
+  try {
+    const score = join(dir, "205-sick-beat.rustel");
+    writeFileSync(score, 's("bd*4")\n');
+    assert.equal(scoreForSetPath(score), score);
+    // This is the argv `RustelProcess.start` builds: `playArgs` over the
+    // score `scoreForSetPath` resolved, so a file start watches that file.
+    assert.deepEqual(playArgs(scoreForSetPath(score), {}), [
+      "play",
+      score,
+      "--watch",
+      "--score-events",
+      "--no-save-session",
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a set folder still plays its first scene", () => {
+  const set = tempSet();
+  try {
+    writeFileSync(join(set, "b.strudel"), "// b");
+    writeFileSync(join(set, "a.strudel"), "// a");
+    assert.equal(scoreForSetPath(set), join(set, "a.strudel"));
+  } finally {
+    rmSync(set, { recursive: true, force: true });
+  }
+});
+
+test("a path that is neither a file nor a folder is refused", () => {
+  // /dev/null is a device: it exists, and it is neither form a set takes.
+  assert.throws(() => scoreForSetPath("/dev/null"), /neither/);
+  assert.throws(() => scoreForSetPath("/nonexistent/set"), /does not exist/);
 });
 
 test("a save that raises the index installs", () => {

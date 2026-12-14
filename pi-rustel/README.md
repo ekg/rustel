@@ -26,11 +26,20 @@ The `rustel` binary must be on `PATH`, or pass `binary` to `rustel_start`
 
 | Tool | What it does |
 | --- | --- |
-| `rustel_start` | Play a set folder. Its `.strudel` files are the set's scenes, in the order the studio opens them; the first one is played and watched. Resolves when the opening score is sounding. Options: `binary` (default `rustel` from `PATH`), `output` (a device name, or `silent` to run with no audio hardware), `prebake` and `allowLocalSamples` (below), `sampleRoots` and `samplePacks` (below). |
+| `rustel_start` | Play a set. A **set** is a folder of songs; each `.strudel` file is one **scene** (a complete score), in the order the studio opens them, and the first one is played and watched. A single `.strudel`/`.rustel` score file also starts, as a one-scene set. Each save of the watched scene is a **save index**; the newest good save is the **sounding** score. Resolves when the opening score is sounding. Options: `binary` (default `rustel` from `PATH`), `output` (a device name, or `silent` to run with no audio hardware), `prebake` and `allowLocalSamples` (below), `sampleRoots` and `samplePacks` (below). |
+| `rustel_check` | Lint a score with `rustel check` and report its findings, without touching the set that is playing. Takes `source` (written to a temp file in the OS temp dir) or `path` (a score file, read only), so it works with no set running and never writes a watched score. `allowLocalSamples` grants one folder for a score that imports a local bank. |
 | `rustel_update` | Write the given score text to the watched file and report the engine's verdict: the save's index and decoded source when it installed, or the refusal reason when the lint gate rejected it (the last good score keeps playing either way). |
 | `rustel_stop` | Stop the set. One SIGINT stops playback and lets the tail ring out; a second SIGINT skips the wait; the child is killed only if it ignores both. |
 | `rustel_samples` | Re-scan the `sampleRoots` the set was started with and rewrite the prebake it runs. The CLI watches the prebake as well as the score, so setup re-runs on the playing set: a pack that appeared after the set started becomes a bank without stopping audio. Reports the banks registered, packs over the engine's 2047-file limit, and symlinked folders not followed. |
-| `rustel_status` | Report the set: alive state, the last `score_active` (decoded source text), the current save index and engine generation, recent errors, and a bounded ring of recent stream events. |
+| `rustel_status` | Report the set: alive state, the last `score_active` (decoded source text), the current save index and engine generation, recent errors, and a bounded ring of recent stream events. Before any set ran it names the entry path and points at `rustel doc`. |
+
+Before a run starts, the extension also adds one `rustel` section to the
+system prompt (`before_agent_start`): what a set, a scene and a save index
+are, a six-line playable score that uses built-in synths only, `rustel doc
+<name>` and `rustel reference --llm` as the lookup path, the rule that a
+score cannot read the filesystem, and `rustel_check` as the lint before a
+save. Pi records prompt sections and diffs them, so the crib is patched in
+once rather than re-sent as a message every run.
 
 ## Sample banks
 

@@ -8,6 +8,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -18,6 +19,7 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { RustelProcess } from "../src/core/rustel.ts";
 import { prebakeSource, scanSampleRoot, writePrebake } from "../src/core/samples.ts";
+import { MINIMAL_SCORE } from "../src/crib.ts";
 import factory from "../src/index.ts";
 
 /** Write a 100 ms 440 Hz tone as a 16-bit PCM WAV, so a bank that names it
@@ -244,11 +246,97 @@ test(
       const reported = await status.execute("id", {}, undefined, undefined, {
         cwd: process.cwd(),
       });
-      assert.match(reported.content[0].text, /no set was ever started/);
+      assert.match(reported.content[0].text, /no set has run/);
       await stop.execute("id", {}, undefined, undefined, { cwd: process.cwd() });
     } finally {
       await stop.execute("id", {}, undefined, undefined, { cwd: process.cwd() });
       rmSync(setPath, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "a single score file is played as its own set",
+  { skip: skipWhenAbsent },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-rustel-file-set-"));
+    const scorePath = join(dir, "205-sick-beat.rustel");
+    writeFileSync(scorePath, MINIMAL_SCORE);
+    const live = new RustelProcess();
+    try {
+      await live.start(scorePath, { binary: BINARY as string, output: "silent" });
+      const status = live.status();
+      assert.equal(status.running, true);
+      assert.equal(status.setPath, scorePath, "the file is the set it plays");
+      assert.equal(status.scorePath, scorePath, "the file is the watched score");
+      assert.equal(status.active?.index, 1);
+      // The watch follows the same file, so a save reloads it.
+      const installed = await live.update('s("bd*4").slow(2)\n');
+      assert.ok(installed.outcome === "installed", JSON.stringify(installed));
+      assert.equal(installed.index, 2);
+      assert.equal(readFileSync(scorePath, "utf8"), 's("bd*4").slow(2)\n');
+    } finally {
+      await live.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "rustel_check lints a good score and a broken one with no set running",
+  { skip: skipWhenAbsent },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-rustel-check-"));
+    const pi = stubPi();
+    factory(pi as unknown as never);
+    const check = pi.tools.get("rustel_check");
+    const status = pi.tools.get("rustel_status");
+    assert.ok(check !== undefined && status !== undefined);
+    try {
+      // A source lint goes through a temp file of its own creation.
+      const good = await check.execute(
+        "id",
+        { source: MINIMAL_SCORE, binary: BINARY },
+        undefined,
+        undefined,
+        { cwd: dir },
+      );
+      assert.equal(good.isError, undefined, good.content[0].text);
+      assert.match(good.content[0].text, /lints clean/);
+      assert.deepEqual(readdirSync(dir), [], "a source lint writes nothing into the set folder");
+
+      const broken = await check.execute(
+        "id",
+        { source: 's("bd*4\n', binary: BINARY },
+        undefined,
+        undefined,
+        { cwd: dir },
+      );
+      assert.equal(broken.isError, undefined, "findings are the answer, not a tool failure");
+      assert.match(broken.content[0].text, /has findings/);
+      assert.match(broken.content[0].text, /syntax/);
+      assert.deepEqual(readdirSync(dir), [], "a broken candidate is not left behind");
+
+      // A path lint reads the file and never writes it.
+      const scorePath = join(dir, "score.strudel");
+      writeFileSync(scorePath, 's("bd")\n');
+      const linted = await check.execute(
+        "id",
+        { path: scorePath, binary: BINARY },
+        undefined,
+        undefined,
+        { cwd: dir },
+      );
+      assert.equal(linted.isError, undefined, linted.content[0].text);
+      assert.match(linted.content[0].text, /lints clean/);
+      assert.equal(readFileSync(scorePath, "utf8"), 's("bd")\n', "the score is untouched");
+      assert.deepEqual(readdirSync(dir), ["score.strudel"], "the lint created no file either");
+
+      // None of that started or ended a set.
+      const reported = await status.execute("id", {}, undefined, undefined, { cwd: dir });
+      assert.match(reported.content[0].text, /no set has run/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   },
 );
